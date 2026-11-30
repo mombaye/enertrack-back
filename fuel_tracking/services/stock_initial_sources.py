@@ -779,8 +779,6 @@ def _line_month_n1(cand: dict, r: dict, d0: str) -> dict | None:
 # Alerte App Fuel du bloc mensuel : consigne du fichier Output App Fuel d'Ops (mise en forme de la colonne CB « Delta conso
 # mois N Vs N-1 ») : vert si −200 L < Delta < 200 L, rouge foncé si Delta ≥ 200 L ou Delta ≤ −200 L (hausse ou baisse).
 SEUIL_ALERTE_MENSUELLE_L = 200.0
-
-
 def monthly_alert(delta, est, eq, mois_n: str | None, mois_n1: str | None, var=None) -> tuple:
     """(alerte, motif court, détail en langage clair) du bloc mensuel ; Delta absent : (None, None, None).
     Variation de stock négative : « Variation négative » prioritaire (décision du 26/11/2026), l'estimation du mois en découle."""
@@ -854,10 +852,31 @@ def targets_sf(month: str | None) -> tuple[dict[str, float], str | None]:
     return vals, err
 
 
-def target_alert(delta, est, tgt, mois_n: str | None, var=None) -> tuple:
-    """(alerte, motif court, détail en langage clair) du bloc « Vs TARGET » ; Delta = Target − Estimation ; absent : None."""
+# Seuil de tolérance du bloc « Vs TARGET » choisi à l'écran (liste déroulante de la colonne « Seuil de tolérance Alerte (L) »,
+# appliqué à TOUS les sites) : mêmes formules que la partie ANALYSE VARIATION DE STOCK (code « <minimum L>_<pourcentage> » →
+# max(minimum ; pourcentage × |Fuel target [L/mois]|)), base = target du mois au lieu de la conso théorique. Défaut : 200 L fixe,
+# consigne du fichier Output App Fuel (colonne CG) — en attente de la confirmation du Fuel Manager. Liste : SEUILS_TARGET (définie
+# après SEUILS_ALERTE).
+
+
+def seuil_target(code: str | None) -> tuple[str, float, float]:
+    """Code de seuil du bloc « Vs TARGET » → (code retenu, minimum en L, pourcentage en fraction)."""
+    code = code if code in SEUILS_TARGET else SEUIL_TARGET_DEFAUT
+    mini, pct = code.split("_")
+    return code, float(mini), float(pct) / 100
+
+
+def seuils_target_options(code: str | None) -> dict:
+    """Liste déroulante du bloc « Vs TARGET » : seuil appliqué + choix possibles."""
+    return {"code": seuil_target(code)[0], "defaut": SEUIL_TARGET_DEFAUT,
+            "options": [{"code": k, "libelle": v} for k, v in SEUILS_TARGET.items()]}
+
+
+def target_alert(delta, est, tgt, mois_n: str | None, var=None, s: float = SEUIL_ALERTE_MENSUELLE_L,
+                 formule: str | None = None) -> tuple:
+    """(alerte, motif court, détail en langage clair) du bloc « Vs TARGET » ; Delta = Target − Estimation ; absent : None.
+    `s` = tolérance en L (seuil choisi à l'écran), `formule` = son calcul (ex. « max(50 L ; 5 % × 725 L) »)."""
     n = (mois_n or "mois en cours").lower()
-    s = SEUIL_ALERTE_MENSUELLE_L
     if var is not None and float(var) < 0:
         return (ALERTE_VAR_NEGATIVE, f"variation de stock négative ({_l0(float(var))}) : estimation de {n} non comparable",
                 f"La variation de stock de la période est négative ({_l0(float(var))}) : l'estimation de {n} qui en découle n'a pas "
@@ -865,19 +884,21 @@ def target_alert(delta, est, tgt, mois_n: str | None, var=None) -> tuple:
     if delta is None:
         return None, None, None
     ok = abs(delta) < s
-    motif = f"écart {abs(delta):.0f} L {'<' if ok else '≥'} seuil {s:g} L (Target − Estimation {n})"
+    st = _l0(s) + (f" ({formule})" if formule and not formule.endswith("L fixe") else "")
+    motif = f"écart {abs(delta):.0f} L {'<' if ok else '≥'} seuil {st} (Target − Estimation {n})"
     if ok:
         return (ALERTE_CONFORME, motif, f"Conso estimée de {n} ({_l0(est)}) proche du target ({_l0(tgt)}) : écart de "
-                f"{_l0(abs(delta))}, sous le seuil de {s:g} L. Rien à faire.")
+                f"{_l0(abs(delta))}, sous le seuil de {st}. Rien à faire.")
     if delta < 0:
         return (ALERTE_ECART, motif, f"Conso estimée de {n} ({_l0(est)}) au-dessus du target ({_l0(tgt)}) de {_l0(abs(delta))}, "
-                f"seuil {s:g} L. À vérifier : vol ou fuite, stock relevé faux, mouvement mal saisi dans ENOC, GE trop sollicité "
+                f"seuil {st}. À vérifier : vol ou fuite, stock relevé faux, mouvement mal saisi dans ENOC, GE trop sollicité "
                 "(coupures Grid, panne solaire ou batteries) ou target à revoir.")
     return (ALERTE_ECART, motif, f"Conso estimée de {n} ({_l0(est)}) en dessous du target ({_l0(tgt)}) de {_l0(delta)}, seuil "
-            f"{s:g} L. À vérifier : stock relevé faux, livraison non saisie dans ENOC, GE à l'arrêt ou en panne, ou target à revoir.")
+            f"{st}. À vérifier : stock relevé faux, livraison non saisie dans ENOC, GE à l'arrêt ou en panne, ou target à revoir.")
 
 
-def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = None, calc: dict | None = None) -> dict:
+def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = None, calc: dict | None = None,
+                    seuil: str | None = None) -> dict:
     """Bloc « ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs TARGET » (formules du fichier Output App Fuel, CE → CH) :
       - target_mois_l = Fuel target [L/mois] : Snowflake MTH_FUEL_TARGET du mois N, sinon target calculé du fichier
         Fuel & Grid Targets (redevance fuel « Oui » : KPIs par site sinon abaque, ÷ 12 ; redevance « 0 » : pas de target),
@@ -914,7 +935,12 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
     delta_motif = None if delta is not None else " ; ".join(x for x in (
         t_m is None and f"target n.d. ({motif})", est is None and f"estimation du mois n.d. ({am.get('conso_moyenne_motif') or am.get('delta_motif') or 'n.d.'})") if x)
     var = (r.get("analyse_variation") or {}).get("variation_l")
-    alerte, alerte_motif, alerte_detail = target_alert(delta, est, t_m, month_label(m), var)
+    s_code, mini, pct = seuil_target(seuil)
+    tol = round(max(mini, pct * abs(t_m)), 3) if t_m is not None else None
+    formule = _seuil_formule(mini, pct, t_m) if t_m is not None else None
+    tol_formule = f"{formule} = {_l0(tol)}" if tol is not None else None
+    alerte, alerte_motif, alerte_detail = target_alert(delta, est, t_m, month_label(m), var,
+                                                       tol if tol is not None else SEUIL_ALERTE_MENSUELLE_L, formule)
     # Typologie / Puissance facturées : onglet « Akt Inv. Senegal » du fichier Fuel & Grid Targets en vigueur pour le mois
     # (affichées même sans target : redevance 0, non calculable) ; aucun fichier ou site absent : n.d. avec la raison.
     if calc is None:
@@ -931,7 +957,9 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
             "puissance_facturee_motif": fact_motif or (None if puis_f is not None else "Puissance Facturée vide dans le fichier"),
             "target_l_j": t_j, "target_mois_l": t_m, "target_source": src, "target_motif": motif, "jours_mois_n": jm,
             "mois_n_libelle": month_label(m), "estimation_mois_l": est, "delta_l": delta, "delta_motif": delta_motif,
-            "seuil_alerte_l": SEUIL_ALERTE_MENSUELLE_L, "alerte": alerte, "alerte_motif": alerte_motif or delta_motif,
+            "seuil_alerte_l": tol, "tolerance_l": tol, "tolerance_formule": tol_formule, "seuil_code": s_code,
+            "tolerance_motif": None if tol is not None else f"target n.d. ({motif})" if motif else "target n.d.",
+            "alerte": alerte, "alerte_motif": alerte_motif or delta_motif,
             "alerte_detail": alerte_detail or (f"Calcul impossible : {delta_motif}." if delta_motif else None)}
 
 
@@ -1318,6 +1346,12 @@ def seuil_alerte(code: str | None) -> tuple[str, float, float]:
     return code, float(mini), float(pct) / 100
 
 
+SEUIL_TARGET_DEFAUT = "200_0"
+SEUILS_TARGET = {"200_0": "200 L fixe — consigne du fichier Output App Fuel",
+                 **{k: v.replace(" — règle du process", "").replace("de la conso théorique", "du target")
+                    for k, v in SEUILS_ALERTE.items()}}
+
+
 def seuils_alerte_options(code: str | None) -> dict:
     """Liste déroulante de l'écran : seuil appliqué + choix possibles."""
     return {"code": seuil_alerte(code)[0], "defaut": SEUIL_ALERTE_DEFAUT,
@@ -1490,9 +1524,10 @@ def _rect_power(facts, nb_jours: int) -> dict:
             "p_rect_source": src, "p_rect_motif": motif}
 
 
-def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> str | None:
+def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil_target: str | None = None) -> str | None:
     """Ajoute à chaque ligne du tableau les blocs « inventaire » et « stock_initial_sources ». Retourne un message si Snowflake a échoué.
-    `seuil` : seuil de tolérance de l'Alerte App Fuel choisi à l'écran (SEUILS_ALERTE), appliqué à toutes les lignes."""
+    `seuil` : seuil de tolérance de l'Alerte App Fuel choisi à l'écran (SEUILS_ALERTE), appliqué à toutes les lignes ;
+    `seuil_target` : seuil de tolérance du bloc « Vs TARGET » (SEUILS_TARGET, mêmes formules, base = target du mois)."""
     from core.models import Site
 
     from fuel_tracking.models import FuelSiteInventory as INV
@@ -1656,7 +1691,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
             from fuel_tracking.services.fuel_targets_calc import targets_for
 
             tsf[mk] = (*targets_sf(mk), targets_for(mk))
-        r["analyse_target"] = target_analysis(r, lines, *tsf[mk])
+        r["analyse_target"] = target_analysis(r, lines, *tsf[mk], seuil=seuil_target)
     return err
 
 
@@ -1749,12 +1784,12 @@ TOTAL_OUI = {"analyse_variation": {"grande_difference": ("Oui", "Non"),
              "analyse_target": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)}}
 
 
-def enriched_copy(rows: list[dict], seuil: str | None = None) -> list[dict]:
+def enriched_copy(rows: list[dict], seuil: str | None = None, seuil_target: str | None = None) -> list[dict]:
     """Copie des lignes enrichie comme à l'affichage (cache uniquement, aucun appel Snowflake / ENOC) ; lignes d'origine intactes."""
     import copy
 
     rows = copy.deepcopy(rows)
-    enrich(rows, fetch=False, seuil=seuil)
+    enrich(rows, fetch=False, seuil=seuil, seuil_target=seuil_target)
     return rows
 
 

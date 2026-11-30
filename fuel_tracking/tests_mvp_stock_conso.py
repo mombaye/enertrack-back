@@ -1909,7 +1909,7 @@ class TotalsRowTests(MvpBase):
 
         from fuel_tracking.services import stock_initial_sources as S
 
-        def fake_enrich(rows, fetch=True, seuil=None):
+        def fake_enrich(rows, fetch=True, seuil=None, **_seuils):
             vals = [(100.0, [20.0, 30.0], 5.5), (None, None, None), (250.5, [30.0], 2.0)]
             for r, (t, kva, h) in zip(rows, vals):
                 r["stock_initial_sources"] = {"terrain_l": t}
@@ -2640,7 +2640,7 @@ class StockVsTheoreticalTests(MvpBase):
 
         from fuel_tracking.services import stock_initial_sources as S
 
-        def fake_enrich(rows, fetch=True, seuil=None):
+        def fake_enrich(rows, fetch=True, seuil=None, **_seuils):
             for r, (v, d, g) in zip(rows, [(600.0, 150.0, "Oui"), (300.0, -20.0, "Non"), (None, None, None)]):
                 r["analyse_variation"] = {"variation_l": v, "delta_l": d, "grande_difference": g, "conso_theorique_retenue_l": None}
 
@@ -2727,7 +2727,7 @@ class AlerteAppFuelTests(MvpBase):
 
         from fuel_tracking.services import stock_initial_sources as S
 
-        def fake_enrich(rows, fetch=True, seuil=None):
+        def fake_enrich(rows, fetch=True, seuil=None, **_seuils):
             for r, v in zip(rows, ["En écart", "Conforme", None, "En écart", "Variation négative"]):
                 r["analyse_variation"] = {"alerte": v}
 
@@ -2857,6 +2857,33 @@ class TargetAnalysisTests(SimpleTestCase):
         self.assertEqual(a["alerte"], "En écart")
         a = S.target_analysis(self.row(est=-300.0, var=-300.0), lines, {}, None)
         self.assertEqual(a["alerte"], "Variation négative")
+
+    def test_seuil_target_choisi_a_l_ecran(self):
+        """Même liste de formules que la partie variation, base = Fuel target [L/mois] ; défaut 200 L fixe (consigne Ops)."""
+        from fuel_tracking.services import stock_initial_sources as S
+
+        lines = {"KLK_0497": {"fin": {"target_mensuel_l": 1400.0}}}
+        a = S.target_analysis(self.row(est=1650.0), lines, {}, None)              # écart 250 L
+        self.assertEqual((a["tolerance_l"], a["seuil_code"], a["alerte"]), (200.0, "200_0", "En écart"))   # défaut : consigne Ops
+        a = S.target_analysis(self.row(est=1650.0), lines, {}, None, seuil="50_10")   # max(50 ; 10 % × 1 400) = 140 L
+        self.assertEqual((a["tolerance_l"], a["alerte"]), (140.0, "En écart"))
+        self.assertTrue(a["tolerance_formule"].startswith("max(50 L ; 10 % × 1"), a["tolerance_formule"])
+        a = S.target_analysis(self.row(est=1650.0), lines, {}, None, seuil="0_10")    # 10 % × 1 400 = 140 L
+        self.assertEqual(a["tolerance_l"], 140.0)
+        a = S.target_analysis(self.row(est=1500.0), lines, {}, None, seuil="100_5")   # max(100 ; 70) = 100 L, écart 100 L
+        self.assertEqual((a["tolerance_l"], a["alerte"]), (100.0, "En écart"))
+        a = S.target_analysis(self.row(est=1450.0), lines, {}, None, seuil="100_5")   # écart 50 L
+        self.assertEqual(a["alerte"], "Conforme")
+        self.assertIn("sous le seuil de 100 L (max(100 L ; 5 % × 1", a["alerte_detail"])
+        a = S.target_analysis(self.row(est=1650.0), lines, {}, None, seuil="xx")      # code inconnu : défaut
+        self.assertEqual(a["seuil_code"], "200_0")
+        a = S.target_analysis(self.row(), {}, {}, None, seuil="50_5")                 # target n.d. : seuil n.d.
+        self.assertEqual((a["tolerance_l"], a["alerte"]), (None, None))
+        self.assertIn("target n.d.", a["tolerance_motif"])
+        o = S.seuils_target_options("50_5")
+        self.assertEqual((o["code"], o["defaut"], o["options"][0]["code"]), ("50_5", "200_0", "200_0"))
+        self.assertIn({"code": "50_5", "libelle": "max(50 L ; 5 % du target)"}, o["options"])
+        self.assertEqual(len(o["options"]), len(S.SEUILS_ALERTE) + 1)
 
     def test_lecture_onglet_akt_inv(self):
         from fuel_tracking.services import closing_targets as CT
