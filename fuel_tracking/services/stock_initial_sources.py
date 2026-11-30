@@ -779,11 +779,13 @@ def _line_month_n1(cand: dict, r: dict, d0: str) -> dict | None:
 # Alerte App Fuel du bloc mensuel : consigne du fichier Output App Fuel d'Ops (mise en forme de la colonne CB « Delta conso
 # mois N Vs N-1 ») : vert si −200 L < Delta < 200 L, rouge foncé si Delta ≥ 200 L ou Delta ≤ −200 L (hausse ou baisse).
 SEUIL_ALERTE_MENSUELLE_L = 200.0
-def monthly_alert(delta, est, eq, mois_n: str | None, mois_n1: str | None, var=None) -> tuple:
+def monthly_alert(delta, est, eq, mois_n: str | None, mois_n1: str | None, var=None, s: float = SEUIL_ALERTE_MENSUELLE_L,
+                  formule: str | None = None) -> tuple:
     """(alerte, motif court, détail en langage clair) du bloc mensuel ; Delta absent : (None, None, None).
-    Variation de stock négative : « Variation négative » prioritaire (décision du 26/11/2026), l'estimation du mois en découle."""
+    Variation de stock négative : « Variation négative » prioritaire (décision du 26/11/2026), l'estimation du mois en découle.
+    `s` = tolérance en L (seuil choisi à l'écran, défaut 200 L), `formule` = son calcul (ex. « max(50 L ; 5 % × 620 L) »)."""
     n, n1 = (mois_n or "mois en cours").lower(), (mois_n1 or "mois précédent").lower()
-    s = SEUIL_ALERTE_MENSUELLE_L
+    st = _l0(s) + (f" ({formule})" if formule and not formule.endswith("L fixe") else "")
     if var is not None and float(var) < 0:
         return (ALERTE_VAR_NEGATIVE, f"variation de stock négative ({_l0(float(var))}) : estimation de {n} non comparable",
                 f"La variation de stock de la période est négative ({_l0(float(var))}) : l'estimation de {n} qui en découle n'a pas "
@@ -791,16 +793,16 @@ def monthly_alert(delta, est, eq, mois_n: str | None, mois_n1: str | None, var=N
     if delta is None:
         return None, None, None
     ok = abs(delta) < s
-    motif = f"écart {abs(delta):.0f} L {'<' if ok else '≥'} seuil {s:g} L (Delta {n} Vs {n1})"
+    motif = f"écart {abs(delta):.0f} L {'<' if ok else '≥'} seuil {st} (Delta {n} Vs {n1})"
     if ok:
         return (ALERTE_CONFORME, motif, f"Conso estimée de {n} ({_l0(est)}) proche de l'équivalent de {n1} ({_l0(eq)}) : "
-                f"écart de {_l0(abs(delta))}, sous le seuil de {s:g} L. Rien à faire.")
+                f"écart de {_l0(abs(delta))}, sous le seuil de {st}. Rien à faire.")
     if delta > 0:
         return (ALERTE_ECART, motif, f"Conso estimée de {n} ({_l0(est)}) supérieure de {_l0(delta)} à l'équivalent de {n1} "
-                f"({_l0(eq)}), seuil {s:g} L. À vérifier : vol ou fuite, stock relevé faux, mouvement mal saisi dans ENOC, "
+                f"({_l0(eq)}), seuil {st}. À vérifier : vol ou fuite, stock relevé faux, mouvement mal saisi dans ENOC, "
                 "ou hausse réelle du fonctionnement du GE (coupures Grid, panne solaire).")
     return (ALERTE_ECART, motif, f"Conso estimée de {n} ({_l0(est)}) inférieure de {_l0(abs(delta))} à l'équivalent de {n1} "
-            f"({_l0(eq)}), seuil {s:g} L. À vérifier : stock relevé faux, livraison non saisie dans ENOC, GE à l'arrêt ou en "
+            f"({_l0(eq)}), seuil {st}. À vérifier : stock relevé faux, livraison non saisie dans ENOC, GE à l'arrêt ou en "
             "panne, ou site davantage alimenté par le Grid.")
 
 
@@ -870,6 +872,24 @@ def seuils_target_options(code: str | None) -> dict:
     """Liste déroulante du bloc « Vs TARGET » : seuil appliqué + choix possibles."""
     return {"code": seuil_target(code)[0], "defaut": SEUIL_TARGET_DEFAUT,
             "options": [{"code": k, "libelle": v} for k, v in SEUILS_TARGET.items()]}
+
+
+# Seuil de tolérance du bloc « Vs mois précédent » choisi à l'écran (même principe que le bloc « Vs TARGET ») : mêmes formules
+# que la partie ANALYSE VARIATION DE STOCK, base = Equivalent conso mois N-1 (la référence comparée). Défaut : 200 L fixe,
+# consigne du fichier Output App Fuel (colonne CB) — en attente de la confirmation du Fuel Manager. Liste : SEUILS_MENSUELS.
+
+
+def seuil_mensuel(code: str | None) -> tuple[str, float, float]:
+    """Code de seuil du bloc « Vs mois précédent » → (code retenu, minimum en L, pourcentage en fraction)."""
+    code = code if code in SEUILS_MENSUELS else SEUIL_MENSUEL_DEFAUT
+    mini, pct = code.split("_")
+    return code, float(mini), float(pct) / 100
+
+
+def seuils_mensuels_options(code: str | None) -> dict:
+    """Liste déroulante du bloc « Vs mois précédent » : seuil appliqué + choix possibles."""
+    return {"code": seuil_mensuel(code)[0], "defaut": SEUIL_MENSUEL_DEFAUT,
+            "options": [{"code": k, "libelle": v} for k, v in SEUILS_MENSUELS.items()]}
 
 
 def target_alert(delta, est, tgt, mois_n: str | None, var=None, s: float = SEUIL_ALERTE_MENSUELLE_L,
@@ -963,7 +983,7 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
             "alerte_detail": alerte_detail or (f"Calcul impossible : {delta_motif}." if delta_motif else None)}
 
 
-def monthly_analysis(r: dict, lines: dict) -> dict:
+def monthly_analysis(r: dict, lines: dict, seuil: str | None = None) -> dict:
     """Bloc « ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs CONSOMMATION FUEL MOIS PRÉCÉDENT » (formules du fichier Output
     App Fuel d'Ops, colonnes BX → CB) :
       - nb_jours = Date de Relevé Finale − Date de Relevé Initiale (mêmes dates que tout le tableau) ;
@@ -971,7 +991,8 @@ def monthly_analysis(r: dict, lines: dict) -> dict:
       - estimation_mois_l = conso_moyenne_l_j × jours du mois N (mois de la période affichée) ;
       - equivalent_n1_l = Qtité cons considérée de la ligne de closing du mois N-1 ÷ ses jours × jours du mois N ;
       - delta_l = estimation_mois_l − equivalent_n1_l ;
-      - alerte (Alerte App Fuel) : « Conforme » si |Delta| < 200 L, « En écart » sinon, « Variation négative » prioritaire
+      - tolerance_l = seuil choisi à l'écran (SEUILS_MENSUELS, base = equivalent_n1_l ; défaut 200 L fixe) ;
+      - alerte (Alerte App Fuel) : « Conforme » si |Delta| < seuil, « En écart » sinon, « Variation négative » prioritaire
         (voir monthly_alert).
     Donnée absente : null avec sa raison (jamais 0, contrairement au fichier d'Ops)."""
     m = period_month(r)
@@ -1004,8 +1025,14 @@ def monthly_analysis(r: dict, lines: dict) -> dict:
     delta = round(est - eq, 3) if est is not None and eq is not None else None
     delta_motif = None if delta is not None else " ; ".join(x for x in (
         est is None and f"estimation du mois n.d. ({moy_motif})", eq is None and f"équivalent N-1 n.d. ({eq_motif})") if x)
-    alerte, alerte_motif, alerte_detail = monthly_alert(delta, est, eq, month_label(m), month_label(m1), var)
-    return {"nb_jours": nb, "seuil_alerte_l": SEUIL_ALERTE_MENSUELLE_L, "alerte": alerte, "alerte_motif": alerte_motif or delta_motif,
+    s_code, mini, pct = seuil_mensuel(seuil)
+    tol = round(max(mini, pct * abs(eq)), 3) if eq is not None else None
+    formule = _seuil_formule(mini, pct, eq) if eq is not None else None
+    alerte, alerte_motif, alerte_detail = monthly_alert(delta, est, eq, month_label(m), month_label(m1), var,
+                                                        tol if tol is not None else SEUIL_ALERTE_MENSUELLE_L, formule)
+    return {"nb_jours": nb, "seuil_alerte_l": tol, "tolerance_l": tol, "seuil_code": s_code,
+            "tolerance_formule": f"{formule} = {_l0(tol)}" if tol is not None else None,
+            "tolerance_motif": None if tol is not None else f"équivalent N-1 n.d. ({eq_motif})", "alerte": alerte, "alerte_motif": alerte_motif or delta_motif,
             "alerte_detail": alerte_detail or (f"Calcul impossible : {delta_motif}." if delta_motif else None),
 "conso_moyenne_l_j": moy, "conso_moyenne_motif": moy_motif,
             "mois_n": m.strftime("%Y-%m") if m else None, "mois_n_libelle": month_label(m), "jours_mois_n": jm,
@@ -1350,6 +1377,10 @@ SEUIL_TARGET_DEFAUT = "200_0"
 SEUILS_TARGET = {"200_0": "200 L fixe — consigne du fichier Output App Fuel",
                  **{k: v.replace(" — règle du process", "").replace("de la conso théorique", "du target")
                     for k, v in SEUILS_ALERTE.items()}}
+SEUIL_MENSUEL_DEFAUT = "200_0"
+SEUILS_MENSUELS = {"200_0": "200 L fixe — consigne du fichier Output App Fuel",
+                   **{k: v.replace(" — règle du process", "").replace("de la conso théorique", "de l'équivalent N-1")
+                      for k, v in SEUILS_ALERTE.items()}}
 
 
 def seuils_alerte_options(code: str | None) -> dict:
@@ -1524,10 +1555,12 @@ def _rect_power(facts, nb_jours: int) -> dict:
             "p_rect_source": src, "p_rect_motif": motif}
 
 
-def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil_target: str | None = None) -> str | None:
+def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil_target: str | None = None,
+           seuil_mensuel: str | None = None) -> str | None:
     """Ajoute à chaque ligne du tableau les blocs « inventaire » et « stock_initial_sources ». Retourne un message si Snowflake a échoué.
     `seuil` : seuil de tolérance de l'Alerte App Fuel choisi à l'écran (SEUILS_ALERTE), appliqué à toutes les lignes ;
-    `seuil_target` : seuil de tolérance du bloc « Vs TARGET » (SEUILS_TARGET, mêmes formules, base = target du mois)."""
+    `seuil_target` : seuil de tolérance du bloc « Vs TARGET » (SEUILS_TARGET, mêmes formules, base = target du mois) ;
+    `seuil_mensuel` : seuil du bloc « Vs mois précédent » (SEUILS_MENSUELS, mêmes formules, base = équivalent N-1)."""
     from core.models import Site
 
     from fuel_tracking.models import FuelSiteInventory as INV
@@ -1684,7 +1717,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         e.update(retained_estimation(e))
         refuel_double_count(r, counted or {})   # niveau après refueling retenu : refueling aligné sur le relevé
         r["analyse_variation"] = stock_vs_theoretical(r, seuil)
-        r["analyse_mensuelle"] = monthly_analysis(r, lines)
+        r["analyse_mensuelle"] = monthly_analysis(r, lines, seuil=seuil_mensuel)
         pm = period_month(r)
         mk = pm.strftime("%Y-%m") if pm else None
         if mk not in tsf:
@@ -1784,12 +1817,13 @@ TOTAL_OUI = {"analyse_variation": {"grande_difference": ("Oui", "Non"),
              "analyse_target": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)}}
 
 
-def enriched_copy(rows: list[dict], seuil: str | None = None, seuil_target: str | None = None) -> list[dict]:
+def enriched_copy(rows: list[dict], seuil: str | None = None, seuil_target: str | None = None,
+                  seuil_mensuel: str | None = None) -> list[dict]:
     """Copie des lignes enrichie comme à l'affichage (cache uniquement, aucun appel Snowflake / ENOC) ; lignes d'origine intactes."""
     import copy
 
     rows = copy.deepcopy(rows)
-    enrich(rows, fetch=False, seuil=seuil, seuil_target=seuil_target)
+    enrich(rows, fetch=False, seuil=seuil, seuil_target=seuil_target, seuil_mensuel=seuil_mensuel)
     return rows
 
 

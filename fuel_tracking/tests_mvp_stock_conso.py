@@ -2776,6 +2776,38 @@ class MonthlyAnalysisTests(MvpBase):
         self.assertEqual(S.monthly_alert(-50.0, -620.0, 570.0, "OCTOBRE 2026", "SEPTEMBRE 2026", var=-620.0)[0], "Variation négative")
         self.assertEqual(S.monthly_alert(None, None, 570.0, "OCTOBRE 2026", "SEPTEMBRE 2026"), (None, None, None))
 
+    def test_seuil_mensuel_choisi_a_l_ecran(self):
+        """Même liste de formules que la partie variation, base = Equivalent conso mois N-1 ; défaut 200 L fixe (consigne Ops)."""
+        from fuel_tracking.services import stock_initial_sources as S
+
+        def lines(c1):   # équivalent N-1 = c1 ÷ 31 × 31 = c1
+            return {"S_1": {"fin": {"periode": ["2026-09-30", "2026-10-31"]},
+                            "n1": {"periode": ["2026-08-31", "2026-10-01"], "conso_closing_l": c1}}}
+        a = S.monthly_analysis(self.row(var=1643.0), lines(1400.0))                  # 53 L/j × 31 − 1 400 = 243 L
+        self.assertEqual((a["equivalent_n1_l"], a["delta_l"]), (1400.0, 243.0))
+        self.assertEqual((a["tolerance_l"], a["seuil_code"], a["alerte"]), (200.0, "200_0", "En écart"))   # défaut : consigne Ops
+        self.assertEqual(a["tolerance_formule"], "200 L fixe = 200 L")
+        a = S.monthly_analysis(self.row(var=1643.0), lines(1400.0), seuil="50_10")   # max(50 ; 10 % × 1 400) = 140 L
+        self.assertEqual((a["tolerance_l"], a["seuil_alerte_l"], a["alerte"]), (140.0, 140.0, "En écart"))
+        self.assertTrue(a["tolerance_formule"].startswith("max(50 L ; 10 % × 1"), a["tolerance_formule"])
+        self.assertIn("seuil 140 L (max(50 L ; 10 % × 1", a["alerte_motif"])
+        a = S.monthly_analysis(self.row(var=1519.0), lines(1400.0), seuil="100_5")   # max(100 ; 70) = 100 L, écart 119 L
+        self.assertEqual((a["tolerance_l"], a["alerte"]), (100.0, "En écart"))
+        a = S.monthly_analysis(self.row(var=1488.0), lines(1400.0), seuil="100_5")   # écart 88 L
+        self.assertEqual(a["alerte"], "Conforme")
+        a = S.monthly_analysis(self.row(var=1643.0), lines(1400.0), seuil="0_10")    # 10 % × 1 400 = 140 L
+        self.assertEqual(a["tolerance_l"], 140.0)
+        a = S.monthly_analysis(self.row(var=-50.0), lines(1400.0), seuil="0_10")     # variation négative : prioritaire
+        self.assertEqual(a["alerte"], "Variation négative")
+        self.assertEqual(S.monthly_analysis(self.row(var=1643.0), lines(1400.0), seuil="xx")["seuil_code"], "200_0")
+        a = S.monthly_analysis(self.row(), {"S_1": {"fin": {"periode": ["2026-09-30", "2026-10-31"]}, "n1": None}}, seuil="50_5")
+        self.assertEqual((a["tolerance_l"], a["alerte"]), (None, None))              # équivalent N-1 n.d. : seuil n.d.
+        self.assertIn("équivalent N-1 n.d.", a["tolerance_motif"])
+        o = S.seuils_mensuels_options("50_5")
+        self.assertEqual((o["code"], o["defaut"], o["options"][0]["code"]), ("50_5", "200_0", "200_0"))
+        self.assertIn({"code": "50_5", "libelle": "max(50 L ; 5 % de l'équivalent N-1)"}, o["options"])
+        self.assertEqual(len(o["options"]), len(S.SEUILS_ALERTE) + 1)
+
     def test_absent_jamais_zero(self):
         from fuel_tracking.services import stock_initial_sources as S
 

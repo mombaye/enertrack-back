@@ -68,10 +68,12 @@ class ConsommationsView(APIView):
         # Les valeurs Snowflake / ENOC déjà en cache s'affichent tout de suite ; celles qui manquent sont lues EN TÂCHE DE FOND
         # (au-delà de SYNC_MAX paires) : la page ne reste jamais bloquée sur une source externe lente.
         data["avertissement_sources"], data["sources_en_attente"] = _enrich_page(data["rows"], **_seuils(p))
-        from fuel_tracking.services.stock_initial_sources import seuils_alerte_options, seuils_target_options
+        from fuel_tracking.services.stock_initial_sources import (seuils_alerte_options, seuils_mensuels_options,
+                                                                    seuils_target_options)
 
         data["seuil_alerte"] = seuils_alerte_options(p.get("seuil"))   # liste déroulante « Seuil de tolérance Alerte »
         data["seuil_alerte_target"] = seuils_target_options(p.get("seuil_target"))   # liste déroulante du bloc Vs TARGET
+        data["seuil_alerte_mensuel"] = seuils_mensuels_options(p.get("seuil_mensuel"))   # liste du bloc Vs mois précédent
         from fuel_tracking.services.stock_initial_sources import monthly_labels
 
         data["analyse_mensuelle"] = monthly_labels(d_from, d_to)   # mois N / N-1 des en-têtes (jamais figés)
@@ -123,11 +125,13 @@ BUILD_TTL = 6 * 3600   # la clé contient la version des données : un recalcul 
 
 
 def _seuils(p) -> dict:
-    """Seuils de tolérance choisis à l'écran : variation de stock (seuil) et bloc mensuel Vs TARGET (seuil_target)."""
-    return {"seuil": p.get("seuil"), "seuil_target": p.get("seuil_target")}
+    """Seuils de tolérance choisis à l'écran : variation de stock (seuil), bloc Vs TARGET (seuil_target) et bloc
+    Vs mois précédent (seuil_mensuel)."""
+    return {"seuil": p.get("seuil"), "seuil_target": p.get("seuil_target"), "seuil_mensuel": p.get("seuil_mensuel")}
 
 
-def _enrich_page(rows, seuil: str | None = None, seuil_target: str | None = None) -> tuple[str | None, int]:
+def _enrich_page(rows, seuil: str | None = None, seuil_target: str | None = None,
+                 seuil_mensuel: str | None = None) -> tuple[str | None, int]:
     """(message sources, nombre de sites dont les valeurs Snowflake / ENOC sont en cours de lecture)."""
     from django.core.cache import cache
 
@@ -141,7 +145,7 @@ def _enrich_page(rows, seuil: str | None = None, seuil_target: str | None = None
         ge_pending = 0 if G.cached() else len(rows)
     miss = S.missing_pairs(S.row_pairs(rows))
     if len(miss) <= SYNC_MAX:
-        return S.enrich(rows, seuil=seuil, seuil_target=seuil_target), ge_pending
+        return S.enrich(rows, seuil=seuil, seuil_target=seuil_target, seuil_mensuel=seuil_mensuel), ge_pending
     try:
         from fuel_tracking.tasks import warm_stock_initial_sources
 
@@ -149,9 +153,9 @@ def _enrich_page(rows, seuil: str | None = None, seuil_target: str | None = None
         if cache.add(lock, 1, 120):   # une seule lecture en cours pour les mêmes sites
             warm_stock_initial_sources.delay([[s, d.isoformat()] for s, d in sorted(miss)])
     except Exception:  # noqa: BLE001 — pas de file Celery : lecture directe (comportement d'avant)
-        return S.enrich(rows, seuil=seuil, seuil_target=seuil_target), 0
+        return S.enrich(rows, seuil=seuil, seuil_target=seuil_target, seuil_mensuel=seuil_mensuel), 0
     # valeurs déjà en cache affichées tout de suite ; le reste arrive au prochain rafraîchissement (l'interface relance seule)
-    return S.enrich(rows, fetch=False, seuil=seuil, seuil_target=seuil_target), max(ge_pending, len(S.missing_pairs(S.row_pairs(rows))))
+    return S.enrich(rows, fetch=False, seuil=seuil, seuil_target=seuil_target, seuil_mensuel=seuil_mensuel), max(ge_pending, len(S.missing_pairs(S.row_pairs(rows))))
 
 
 def warm_cache(months: int = 2) -> list[dict]:
@@ -200,7 +204,7 @@ def _cached_totals(d_from, d_to, p, rows):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-totaux-v18:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v19:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -241,7 +245,7 @@ def _cached_index(d_from, d_to, p, rows):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-colonnes-v18:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-colonnes-v19:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -286,7 +290,7 @@ def _cached_build(d_from, d_to, p):
 
     from django.core.cache import cache
 
-    params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne", "seuil", "seuil_target")}
+    params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne", "seuil", "seuil_target", "seuil_mensuel")}
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version()], default=str)
     key = "fuel-conso-build-v3:" + hashlib.sha1(raw.encode()).hexdigest()
     data = cache.get(key)
