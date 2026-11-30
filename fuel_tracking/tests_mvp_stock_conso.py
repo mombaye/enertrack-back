@@ -2928,11 +2928,14 @@ class TargetCalcTests(SimpleTestCase):
 
         row = TargetAnalysisTests.row
         calc = {"fichier": "Targets.xlsx", "date_facture": "2026-10-01", "sites": {
-            "KLK_0497": {"target_mensuel_l": 724.8333333, "methode": TC.M_KPI},
-            "ZIG_0349": {"target_mensuel_l": None, "motif": TC.MOTIF_NON_FACTUREE}}}
+            "KLK_0497": {"target_mensuel_l": 724.8333333, "methode": TC.M_KPI, "typologie_facturee": "A_Ax_S6", "puissance_facturee": 1000.0},
+            "ZIG_0349": {"target_mensuel_l": None, "motif": TC.MOTIF_NON_FACTUREE, "typologie_facturee": "A_Ax_S6",
+                         "puissance_facturee": 1000.0}}}
         closing = {"KLK_0497": {"fin": {"target_mensuel_l": 999.0}}, "ZIG_0349": {"fin": {"target_mensuel_l": 500.0}}}
         a = S.target_analysis(row(), closing, {}, None, calc)
         self.assertAlmostEqual(a["target_mois_l"], 724.833, places=3)                    # calculé avant le closing
+        self.assertEqual((a["typologie_facturee"], a["puissance_facturee"]), ("A_Ax_S6", 1000.0))
+        self.assertIn("Akt Inv. Senegal", a["facturation_source"])
         self.assertTrue(a["target_source"].startswith(TC.SRC_CALC))
         a = S.target_analysis(row(), closing, {"KLK_0497": 1550.0}, None, calc)
         self.assertEqual(a["target_mois_l"], 1550.0)                                     # Snowflake reste prioritaire
@@ -2940,9 +2943,14 @@ class TargetCalcTests(SimpleTestCase):
         a = S.target_analysis(z, closing, {}, None, calc)
         self.assertEqual((a["target_mois_l"], a["delta_l"], a["alerte"]), (None, None, None))   # pas de repli sur le closing
         self.assertIn("pas de paiement de la Sonatel", a["target_motif"])
+        self.assertEqual((a["typologie_facturee"], a["puissance_facturee"]), ("A_Ax_S6", 1000.0))   # affichées même sans target
         o = dict(row(), site_id="OTH_0001")
         a = S.target_analysis(o, {"OTH_0001": {"fin": {"target_mensuel_l": 300.0}}}, {}, None, calc)
         self.assertEqual(a["target_mois_l"], 300.0)                                      # site absent du fichier : closing
+        self.assertEqual((a["typologie_facturee"], a["puissance_facturee"]), (None, None))
+        self.assertIn("site absent du fichier Fuel & Grid Targets", a["typologie_facturee_motif"])
+        a = S.target_analysis(row(), {}, {}, None, None)
+        self.assertIn("aucun fichier Fuel & Grid Targets importé applicable à 2026-10", a["puissance_facturee_motif"])
 
 
 class TargetCalcImportTests(TmpRootMixin, TestCase):

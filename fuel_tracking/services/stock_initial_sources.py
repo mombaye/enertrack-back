@@ -915,7 +915,21 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
         t_m is None and f"target n.d. ({motif})", est is None and f"estimation du mois n.d. ({am.get('conso_moyenne_motif') or am.get('delta_motif') or 'n.d.'})") if x)
     var = (r.get("analyse_variation") or {}).get("variation_l")
     alerte, alerte_motif, alerte_detail = target_alert(delta, est, t_m, month_label(m), var)
-    return {"target_l_j": t_j, "target_mois_l": t_m, "target_source": src, "target_motif": motif, "jours_mois_n": jm,
+    # Typologie / Puissance facturées : onglet « Akt Inv. Senegal » du fichier Fuel & Grid Targets en vigueur pour le mois
+    # (affichées même sans target : redevance 0, non calculable) ; aucun fichier ou site absent : n.d. avec la raison.
+    if calc is None:
+        fact_motif = f"aucun fichier Fuel & Grid Targets importé applicable à {m:%Y-%m}" if m else "mois de la période n.d."
+    elif tc is None:
+        fact_motif = f"site absent du fichier Fuel & Grid Targets ({calc.get('fichier')})"
+    else:
+        fact_motif = None
+    typo_f = (tc or {}).get("typologie_facturee")
+    puis_f = (tc or {}).get("puissance_facturee")
+    fact_src = f"{calc.get('fichier')} — Akt Inv. Senegal, date facture {calc.get('date_facture')}" if tc is not None else None
+    return {"typologie_facturee": typo_f, "puissance_facturee": puis_f, "facturation_source": fact_src,
+            "typologie_facturee_motif": fact_motif or (None if typo_f else "Typologie facturée vide dans le fichier"),
+            "puissance_facturee_motif": fact_motif or (None if puis_f is not None else "Puissance Facturée vide dans le fichier"),
+            "target_l_j": t_j, "target_mois_l": t_m, "target_source": src, "target_motif": motif, "jours_mois_n": jm,
             "mois_n_libelle": month_label(m), "estimation_mois_l": est, "delta_l": delta, "delta_motif": delta_motif,
             "seuil_alerte_l": SEUIL_ALERTE_MENSUELLE_L, "alerte": alerte, "alerte_motif": alerte_motif or delta_motif,
             "alerte_detail": alerte_detail or (f"Calcul impossible : {delta_motif}." if delta_motif else None)}
