@@ -2847,6 +2847,24 @@ class EnocReadingRefuelTests(SimpleTestCase):
         self.assertEqual((r["litres"], r["releve"]["type"]), (6.0, "avant"))   # après 16 L ≠ 6 + 200 : écarté ; rejetée ignorée
         self.assertIn("niveau après écarté", r["ecartes"][0])
 
+    def test_compteur_garde_sans_niveau(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        t = datetime(2026, 9, 30, 9, 0)
+        # niveau avant absent, compteur avant 4 210 h ; niveau après 0 L sans cm, compteur après 4 212,5 h
+        sans = self.mov(requested_at=t, generator_hourmeter_before_h=4210, actual_operation_at=t + timedelta(hours=3),
+                        tank_level_after_l=0, actual_quantity_l=150, generator_hourmeter_after_h=4212.5)
+        r = S.enoc_reading(None, S.refuel_readings([sans])[("MBR_1018", t.date())])
+        self.assertEqual((r["litres"], r["source"]), (None, None))                       # aucun niveau utilisable : jamais 0
+        self.assertEqual((r["compteur"], r["source_compteur"], r["releve_compteur"]["type"]), (4212.5, S.SRC_REFUEL, "apres"))
+        # niveau après incohérent : niveau écarté, compteur après gardé
+        bad = self.mov(id=2, requested_at=t, tank_level_before_l=6, actual_operation_at=t + timedelta(hours=2), tank_level_after_l=16,
+                       actual_quantity_l=200, generator_hourmeter_after_h=880)
+        r = S.enoc_reading(None, S.refuel_readings([bad])[("MBR_1018", t.date())])
+        self.assertEqual((r["litres"], r["releve"]["type"], r["compteur"]), (6.0, "avant", 880.0))
+        # compteur 0 h et niveau absent : rien
+        self.assertEqual(S.refuel_readings([self.mov(id=3, requested_at=t, generator_hourmeter_before_h=0)]), {})
+
     def test_double_comptage(self):
         from fuel_tracking.services import stock_initial_sources as S
 

@@ -403,6 +403,7 @@ def refuel_readings(movs) -> dict:
       - niveau / compteur APRÈS de l'opération clôturée, à l'heure du refueling (écarté s'il contredit avant + quantité
         ajoutée de plus de REFUEL_COHERENCE_L) ;
       - demande validée non clôturée : niveau avant + quantité approuvée, à la date de refueling prévue (« estimé »).
+    Le compteur est une mesure indépendante du niveau : gardé même si le niveau est absent, à 0 L sans cm ou incohérent.
     Demandes rejetées / annulées : ignorées. Compteur 0 h : valeur par défaut, ignorée."""
     from django.utils import timezone
 
@@ -420,10 +421,12 @@ def refuel_readings(movs) -> dict:
         site, ref, fam = m.get("site_id_resolved"), m.get("enoc_reference"), m.get("type_family")
         base = {"ref": ref, "mouvement": m.get("id"), "famille": fam}
         avant = _level_ok(m.get("tank_level_before_l"), m.get("tank_level_before_cm"))
+        cpt_avant = hm(m.get("generator_hourmeter_before_h"))
         if m.get("tank_level_before_l") is not None and avant is None:
             put(site, loc(m.get("requested_at")), type="ecarte", motif=f"niveau avant 0 L sans hauteur ({ref})", **base)
-        elif avant is not None:
-            put(site, loc(m.get("requested_at")), type="avant", litres=avant, compteur=hm(m.get("generator_hourmeter_before_h")), **base)
+        # compteur = mesure indépendante du niveau : gardé même si le niveau est absent ou écarté
+        if avant is not None or cpt_avant is not None:
+            put(site, loc(m.get("requested_at")), type="avant", litres=avant, compteur=cpt_avant, **base)
         t_op = loc(m.get("actual_operation_at"))
         qty = _f(m.get("actual_quantity_l"))
         if t_op is not None:
@@ -432,8 +435,9 @@ def refuel_readings(movs) -> dict:
                 put(site, t_op, type="ecarte", motif=(f"niveau après {apres:g} L ≠ avant {avant:g} L + ajoutée {qty:g} L ({ref}) : "
                                                      "niveau après écarté"), **base)
                 apres = None
-            if apres is not None:
-                put(site, t_op, type="apres", litres=apres, compteur=hm(m.get("generator_hourmeter_after_h")), quantite_l=qty, **base)
+            cpt_apres = hm(m.get("generator_hourmeter_after_h"))
+            if apres is not None or cpt_apres is not None:
+                put(site, t_op, type="apres", litres=apres, compteur=cpt_apres, quantite_l=qty, **base)
         elif str(m.get("raw_status") or "").lower() in REFUEL_APPROVED and avant is not None and _f(m.get("approved_quantity_l")) is not None:
             appr = _f(m.get("approved_quantity_l"))
             put(site, loc(m.get("planned_at") or m.get("approved_at")), type="apres_estime", litres=round(avant + appr, 3), compteur=None,
