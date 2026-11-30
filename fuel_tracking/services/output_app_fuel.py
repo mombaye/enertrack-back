@@ -27,6 +27,7 @@ SOURCE_FINAL_SKIP = "site sans ge et sans cuve"
 ESTIMATE_SOURCE = "estimation energy desk"
 ESTIMATION_MODE = "ESTIMATION_ENERGY_DESK_RESERVE"
 FILE_LABEL = "Output App Fuel"
+SRC_TARGET = "Fichier Output App Fuel (Fuel target [L/mois])"
 
 
 def _norm(v) -> str:
@@ -64,6 +65,7 @@ def find_header(rows) -> tuple[int, dict] | tuple[None, None]:
             "cph_source": _col(h, "source de donnée estimation conso fuel théorique"),
             "fabricant_ge": next((i for i, x in enumerate(h) if x in ("fabriquant ge", "fabricant ge")), None),
             "type_ge": h.index("type de ge") if "type de ge" in h else None,
+            "target_mois": _col(h, "fuel target [l/mois]"),
         }
         if None in (idx["stock_initial"], idx["stock_final"], idx["source_finale"]):
             continue
@@ -97,7 +99,7 @@ def parse_rows(rows) -> list[dict]:
             "conso_theorique_ops_l": num("cph_l"), "source_conso_theorique_ops": get("cph_source"),
             "compteur_terrain_initial_h": num("compteur_initial") if idx.get("compteur_initial") is not None and idx["compteur_initial"] < idx["date_finale"] else None,
             "stock_terrain_final_l": num("stock_final_terrain"), "compteur_terrain_final_h": num("compteur_final"),
-            "temps_marche_terrain_h": num("tm_terrain"),
+            "temps_marche_terrain_h": num("tm_terrain"), "target_mensuel_l": num("target_mois"),
             **_ge_labels([(get("fabricant_ge"), get("type_ge"))]),
         })
     return out
@@ -185,7 +187,9 @@ def process_output_file(batch, rows, file_name: str, resolver, tanks_of) -> dict
                    "compteur_terrain_initial_h": r.get("compteur_terrain_initial_h"),
                    "stock_terrain_final_l": r.get("stock_terrain_final_l"), "compteur_terrain_final_h": r.get("compteur_terrain_final_h"),
                    "temps_marche_terrain_h": r.get("temps_marche_terrain_h"),
-                   "fabricant_ge": r.get("fabricant_ge"), "type_ge": r.get("type_ge")}
+                   "fabricant_ge": r.get("fabricant_ge"), "type_ge": r.get("type_ge"),
+                   **({"target_mensuel_l": r["target_mensuel_l"], "target_source": SRC_TARGET}
+                      if r.get("target_mensuel_l") is not None else {})}
         for kind, value, d in (("initial", r["stock_initial_l"], r["date_initiale"]), ("final", r["stock_final_l"], r["date_finale"])):
             if value is None or d is None:
                 stats["stocks_absents"] += 1

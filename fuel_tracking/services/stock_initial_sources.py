@@ -806,6 +806,121 @@ def monthly_alert(delta, est, eq, mois_n: str | None, mois_n1: str | None, var=N
             "panne, ou site davantage alimenté par le Grid.")
 
 
+# ── ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs TARGET (colonnes CE → CH du fichier Output App Fuel d'Ops) ─────────────
+# Source du target (décision du 01/12/2026) : Snowflake FACT_ENERGY_TARGETS_MTH.MTH_FUEL_TARGET du mois N s'il est renseigné,
+# sinon le target du fichier de clôture du mois (onglet « Akt Inv. Senegal » ou colonne « Fuel target [L/mois] »).
+# Delta = Target − Estimation (comme Ops : négatif = consommation au-dessus du target) ; target 0 comparé comme Ops ;
+# alerte : |Delta| < 200 L conforme (mise en forme de la colonne CG du fichier).
+SRC_TARGET_SF = "Snowflake FACT_ENERGY_TARGETS_MTH (MTH_FUEL_TARGET)"
+TARGET_SF_TTL_OK, TARGET_SF_TTL_ERR = 6 * 3600, 600
+PREFIX_TARGET_SF = "fuel-si:target-sf:v1"
+
+
+def _fetch_targets_sf(month: str) -> tuple[dict[str, float], str | None]:
+    """{SITE_ID: MTH_FUEL_TARGET} du mois AAAA-MM, Sénégal, valeurs renseignées seulement (SELECT seulement)."""
+    from fuel_tracking.services import fuel_daily_facts_snowflake as M
+
+    try:
+        conn = M._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(f"""SELECT UPPER(SITE_ID), MTH_FUEL_TARGET FROM {M.PROD}.FACT_ENERGY_TARGETS_MTH
+                            WHERE MONTH_YEAR = %(m)s AND COUNTRY = 'Senegal' AND MTH_FUEL_TARGET IS NOT NULL""", {"m": month})
+            raw = cur.fetchall()
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 — Snowflake indisponible : target du fichier de clôture, avec message
+        logger.warning("Targets fuel Snowflake non lus : %s", type(e).__name__)
+        return {}, "Snowflake indisponible : target fuel lu dans le fichier de clôture."
+    return {sid: float(v) for sid, v in raw if sid and v is not None}, None
+
+
+def targets_sf(month: str | None) -> tuple[dict[str, float], str | None]:
+    """Targets Snowflake du mois, en cache 6 h (10 min après une erreur) : une seule requête par mois pour tous les sites."""
+    if not month:
+        return {}, None
+    key = f"{PREFIX_TARGET_SF}:{month}"
+    try:
+        got = cache.get(key)
+    except Exception:  # noqa: BLE001
+        got = None
+    if isinstance(got, dict):
+        return got.get("v") or {}, got.get("err")
+    vals, err = _fetch_targets_sf(month)
+    try:
+        cache.set(key, {"v": vals, "err": err}, TARGET_SF_TTL_ERR if err else TARGET_SF_TTL_OK)
+    except Exception:  # noqa: BLE001
+        pass
+    return vals, err
+
+
+def target_alert(delta, est, tgt, mois_n: str | None, var=None) -> tuple:
+    """(alerte, motif court, détail en langage clair) du bloc « Vs TARGET » ; Delta = Target − Estimation ; absent : None."""
+    n = (mois_n or "mois en cours").lower()
+    s = SEUIL_ALERTE_MENSUELLE_L
+    if var is not None and float(var) < 0:
+        return (ALERTE_VAR_NEGATIVE, f"variation de stock négative ({_l0(float(var))}) : estimation de {n} non comparable",
+                f"La variation de stock de la période est négative ({_l0(float(var))}) : l'estimation de {n} qui en découle n'a pas "
+                "de sens. Corriger d'abord le stock (début ou fin) ou la livraison manquante dans ENOC.")
+    if delta is None:
+        return None, None, None
+    ok = abs(delta) < s
+    motif = f"écart {abs(delta):.0f} L {'<' if ok else '≥'} seuil {s:g} L (Target − Estimation {n})"
+    if ok:
+        return (ALERTE_CONFORME, motif, f"Conso estimée de {n} ({_l0(est)}) proche du target ({_l0(tgt)}) : écart de "
+                f"{_l0(abs(delta))}, sous le seuil de {s:g} L. Rien à faire.")
+    if delta < 0:
+        return (ALERTE_ECART, motif, f"Conso estimée de {n} ({_l0(est)}) au-dessus du target ({_l0(tgt)}) de {_l0(abs(delta))}, "
+                f"seuil {s:g} L. À vérifier : vol ou fuite, stock relevé faux, mouvement mal saisi dans ENOC, GE trop sollicité "
+                "(coupures Grid, panne solaire ou batteries) ou target à revoir.")
+    return (ALERTE_ECART, motif, f"Conso estimée de {n} ({_l0(est)}) en dessous du target ({_l0(tgt)}) de {_l0(delta)}, seuil "
+            f"{s:g} L. À vérifier : stock relevé faux, livraison non saisie dans ENOC, GE à l'arrêt ou en panne, ou target à revoir.")
+
+
+def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = None, calc: dict | None = None) -> dict:
+    """Bloc « ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs TARGET » (formules du fichier Output App Fuel, CE → CH) :
+      - target_mois_l = Fuel target [L/mois] : Snowflake MTH_FUEL_TARGET du mois N, sinon target calculé du fichier
+        Fuel & Grid Targets (redevance fuel « Oui » : KPIs par site sinon abaque, ÷ 12 ; redevance « 0 » : pas de target),
+        sinon (site absent de ce fichier) target du fichier de clôture ;
+      - target_l_j = Fuel target [L/jr] = target_mois_l ÷ jours du mois N ;
+      - delta_l = target_mois_l − estimation_mois_l (Estimation Consommation Mois N du bloc mensuel) ;
+      - alerte : « Conforme » si |Delta| < 200 L, « En écart » sinon, « Variation négative » prioritaire.
+    Donnée absente : null avec sa raison (jamais 0)."""
+    m = period_month(r)
+    jm = month_days(m) if m else None
+    am = r.get("analyse_mensuelle") or {}
+    est = am.get("estimation_mois_l")
+    fin = (lines.get(r["site_id"]) or {}).get("fin") or {}
+    v_sf = (sf or {}).get(r["site_id"].upper())
+    tc = ((calc or {}).get("sites") or {}).get(r["site_id"].upper())
+    if v_sf is not None:
+        tgt, src, motif = float(v_sf), f"{SRC_TARGET_SF}, {m:%Y-%m}", None
+    elif tc is not None:
+        from fuel_tracking.services.fuel_targets_calc import SRC_CALC
+
+        tgt = float(tc["target_mensuel_l"]) if tc.get("target_mensuel_l") is not None else None
+        src = (f"{SRC_CALC} ({tc.get('methode')}) — {calc.get('fichier')}, date facture {calc.get('date_facture')}"
+               if tgt is not None else None)
+        motif = None if tgt is not None else (tc.get("motif") or "target non calculé") + f" — {calc.get('fichier')}"
+    elif fin.get("target_mensuel_l") is not None:
+        tgt, src, motif = float(fin["target_mensuel_l"]), f"{fin.get('target_source') or 'Fichier de clôture'} — {fin.get('fichier') or 'Closing'}", None
+    else:
+        tgt, src = None, None
+        motif = (f"target fuel absent de Snowflake pour {m:%Y-%m} et du fichier de clôture du mois" if m else "mois de la période n.d.") \
+            + (f" ({sf_err})" if sf_err else "")
+    t_j = round(tgt / jm, 6) if tgt is not None and jm else None
+    t_m = round(t_j * jm, 3) if t_j is not None else None
+    delta = round(t_m - est, 3) if t_m is not None and est is not None else None
+    delta_motif = None if delta is not None else " ; ".join(x for x in (
+        t_m is None and f"target n.d. ({motif})", est is None and f"estimation du mois n.d. ({am.get('conso_moyenne_motif') or am.get('delta_motif') or 'n.d.'})") if x)
+    var = (r.get("analyse_variation") or {}).get("variation_l")
+    alerte, alerte_motif, alerte_detail = target_alert(delta, est, t_m, month_label(m), var)
+    return {"target_l_j": t_j, "target_mois_l": t_m, "target_source": src, "target_motif": motif, "jours_mois_n": jm,
+            "mois_n_libelle": month_label(m), "estimation_mois_l": est, "delta_l": delta, "delta_motif": delta_motif,
+            "seuil_alerte_l": SEUIL_ALERTE_MENSUELLE_L, "alerte": alerte, "alerte_motif": alerte_motif or delta_motif,
+            "alerte_detail": alerte_detail or (f"Calcul impossible : {delta_motif}." if delta_motif else None)}
+
+
 def monthly_analysis(r: dict, lines: dict) -> dict:
     """Bloc « ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs CONSOMMATION FUEL MOIS PRÉCÉDENT » (formules du fichier Output
     App Fuel d'Ops, colonnes BX → CB) :
@@ -1399,6 +1514,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
     refuels = _refuel_readings(pairs)   # niveaux avant / après refueling (copie ENOC en base)
     sf, err = _snowflake_points(pairs, fetch)
     fiab, ferr = _fms_reliabilities(pairs, fetch)   # affichage seulement : n'entre dans aucun calcul
+    tsf: dict = {}   # mois AAAA-MM → (targets Snowflake, erreur) : une requête par mois, en cache 6 h
     err = " ".join(m for m in (err, gerr, ferr) if m) or None
     for r in rows:
         s = sites.get(r["site_id"].upper()) or {}
@@ -1520,6 +1636,13 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
         refuel_double_count(r, counted or {})   # niveau après refueling retenu : refueling aligné sur le relevé
         r["analyse_variation"] = stock_vs_theoretical(r, seuil)
         r["analyse_mensuelle"] = monthly_analysis(r, lines)
+        pm = period_month(r)
+        mk = pm.strftime("%Y-%m") if pm else None
+        if mk not in tsf:
+            from fuel_tracking.services.fuel_targets_calc import targets_for
+
+            tsf[mk] = (*targets_sf(mk), targets_for(mk))
+        r["analyse_target"] = target_analysis(r, lines, *tsf[mk])
     return err
 
 
@@ -1601,13 +1724,15 @@ TOTAL_FIELDS = {
                              "conso_theorique_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l"),
     "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l"),
     "analyse_mensuelle": ("conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l"),
+    "analyse_target": ("target_l_j", "target_mois_l", "delta_l"),
 }
 # Colonnes texte : « total » = nombre de sites renseignés (case vide / « n.d. » non comptée)
 TOTAL_COUNTS = {"estimation_theorique": ("fabricant_ge", "type_ge", "source_ge", "tm_source", "p_retenue_source")}
 # Colonnes à deux valeurs : « total » = nombre de sites avec la valeur signalée (1ʳᵉ), `sites` = nombre de sites renseignés
 TOTAL_OUI = {"analyse_variation": {"grande_difference": ("Oui", "Non"),
                                    "alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)},
-             "analyse_mensuelle": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)}}
+             "analyse_mensuelle": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)},
+             "analyse_target": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)}}
 
 
 def enriched_copy(rows: list[dict], seuil: str | None = None) -> list[dict]:

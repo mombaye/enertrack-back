@@ -706,6 +706,11 @@ def _process_closing_stocks(batch, file_bytes: bytes, file_name: str, resolver) 
         data, _diag = closing_stock_rows(rows)
         stats["kpis_closing"] = parse_kpis(rows)   # bloc de KPI de l'en-tête, tel quel (mois de référence)
     site_ids = {resolver.resolve(r["site"]) for r in data} - {None}
+    # target fuel mensuel du site (onglet « Akt Inv. Senegal ») : contexte de la ligne, 2ᵉ source du bloc « Vs TARGET »
+    from fuel_tracking.services import closing_targets as CT
+
+    targets = CT.closing_file_targets(file_bytes, file_name)
+    stats["targets_akt"] = sum(1 for v in targets.values() if v is not None)
     tanks = R.site_tanks(site_ids)
     existing = dict(Obs.objects.filter(source_type="CLOSING", site_id__in=site_ids).values_list("source_event_id", "pk"))
     for r in data:
@@ -733,7 +738,8 @@ def _process_closing_stocks(batch, file_bytes: bytes, file_name: str, resolver) 
                        "compteur_terrain_initial_h": r.get("compteur_terrain_initial_h"),
                        "stock_terrain_final_l": r.get("stock_terrain_final_l"), "compteur_terrain_final_h": r.get("compteur_terrain_final_h"),
                        "stock_initial_l": r["stock_initial_l"], "stock_final_l": r["stock_final_l"], "ligne": r["ligne"],
-                       "fabricant_ge": r.get("fabricant_ge"), "type_ge": r.get("type_ge")}
+                       "fabricant_ge": r.get("fabricant_ge"), "type_ge": r.get("type_ge"),
+                       **CT.target_context(targets, r["site"], site_id)}
             if event_id in existing:
                 Obs.objects.filter(pk=existing[event_id]).update(source_context=context)  # complète le contexte d'un stock déjà importé
                 stats["doublons"] += 1

@@ -29,17 +29,20 @@ _FIAB_PATCH = None
 
 
 def setUpModule():
-    global _FIAB_PATCH
+    global _FIAB_PATCH, _TGT_PATCH
     from unittest import mock as _mock
 
     from fuel_tracking.services import stock_initial_sources as _S
 
     _FIAB_PATCH = _mock.patch.object(_S, "_fetch_fms_reliability", return_value=({}, None))
     _FIAB_PATCH.start()
+    _TGT_PATCH = _mock.patch.object(_S, "_fetch_targets_sf", return_value=({}, None))   # aucun Snowflake réel pendant les tests
+    _TGT_PATCH.start()
 
 
 def tearDownModule():
     _FIAB_PATCH.stop()
+    _TGT_PATCH.stop()
 
 
 class MvpBase(BalanceBase):
@@ -2810,6 +2813,190 @@ class MonthlyAnalysisTests(MvpBase):
         n1 = S._line_month_n1(cand, self.row(), "2026-10-01")
         self.assertEqual((n1["conso_closing_l"], n1["periode"]), (2.0, ["2026-08-30", "2026-10-01"]))   # finit au relevé initial
         self.assertIsNone(S._line_month_n1({("2026-10-01", "2026-10-31"): {}}, self.row(), "2026-10-01"))
+
+
+class TargetAnalysisTests(SimpleTestCase):
+    """ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs TARGET (fichier Output App Fuel, colonnes CE → CH ; décisions du 01/12/2026)."""
+
+    @staticmethod
+    def row(est=1718.5278, var=1385.9):
+        return {"site_id": "KLK_0497", "stock": {}, "periode": {"debut": "2026-10-01", "fin": "2026-10-31"},
+                "analyse_variation": {"variation_l": var}, "analyse_mensuelle": {"estimation_mois_l": est}}
+
+    def test_formules_ops_et_source_closing(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        lines = {"KLK_0497": {"fin": {"target_mensuel_l": 724.8333333333334, "target_source": "Fichier de closing (Akt Inv.)",
+                                      "fichier": "Closing octobre"}}}
+        a = S.target_analysis(self.row(), lines, {}, None)
+        self.assertAlmostEqual(a["target_l_j"], 23.381720, places=5)              # CE = 724,83 ÷ 31
+        self.assertAlmostEqual(a["target_mois_l"], 724.833, places=3)             # CF = CE × 31
+        self.assertAlmostEqual(a["delta_l"], -993.695, places=2)                  # CG = CF − BZ (Ops : −993,69)
+        self.assertEqual(a["alerte"], "En écart")
+        self.assertIn("au-dessus du target", a["alerte_detail"])
+        self.assertTrue(a["target_source"].startswith("Fichier de closing"))
+
+    def test_snowflake_prioritaire_puis_absent(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        lines = {"KLK_0497": {"fin": {"target_mensuel_l": 724.83}}}
+        a = S.target_analysis(self.row(est=1600.0), lines, {"KLK_0497": 1550.0}, None)
+        self.assertEqual((a["target_mois_l"], a["delta_l"], a["alerte"]), (1550.0, -50.0, "Conforme"))
+        self.assertTrue(a["target_source"].startswith(S.SRC_TARGET_SF))
+        a = S.target_analysis(self.row(), {}, {}, None)
+        self.assertEqual((a["target_l_j"], a["target_mois_l"], a["delta_l"], a["alerte"]), (None, None, None, None))
+        self.assertIn("target fuel absent de Snowflake pour 2026-10", a["target_motif"])
+
+    def test_target_zero_compare_comme_ops_et_variation_negative(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        lines = {"KLK_0497": {"fin": {"target_mensuel_l": 0.0}}}
+        a = S.target_analysis(self.row(est=150.0), lines, {}, None)
+        self.assertEqual((a["target_mois_l"], a["delta_l"], a["alerte"]), (0.0, -150.0, "Conforme"))
+        a = S.target_analysis(self.row(est=250.0), lines, {}, None)
+        self.assertEqual(a["alerte"], "En écart")
+        a = S.target_analysis(self.row(est=-300.0, var=-300.0), lines, {}, None)
+        self.assertEqual(a["alerte"], "Variation négative")
+
+    def test_lecture_onglet_akt_inv(self):
+        from fuel_tracking.services import closing_targets as CT
+
+        rows = [["x"], ["Site ID", "Site Name", "Reference Monthly Fuel Targets"],
+                ["KLK_0497", "DIANKE_SOUF", 724.8333], ["ZIG_0349", "DAMBONDIR", 0.0], ["DKR_0001", "A", ""], [None, None, 5]]
+        t = CT.parse_akt_targets(rows)
+        self.assertEqual(t, {"KLK_0497": 724.8333, "ZIG_0349": 0.0, "DKR_0001": None})   # case vide : None, jamais 0
+        self.assertEqual(CT.target_context(t, "klk_0497", None)["target_mensuel_l"], 724.8333)
+        self.assertEqual(CT.target_context(t, "DKR_0001", "DKR_0001"), {})
+        self.assertEqual(CT.parse_akt_targets([["Site ID", "Autre"]]), {})
+
+    def test_colonne_output_app_fuel(self):
+        from fuel_tracking.services import output_app_fuel as OAF
+
+        h = ["ID du site", "Nom du site", "Date de Relevé Initiale", "Qtité laissée à la date initiale\n(relevé de terrain)",
+             "Date de Relevé Finale", "Qtité laissée retenue", "Source de donnée de stock", "Fuel target  [L/jr] ", "Fuel target  [L/mois] "]
+        n, idx = OAF.find_header([h])
+        self.assertEqual(idx["target_mois"], 8)
+
+
+def targets_workbook(date_facture=datetime(2026, 10, 1)) -> dict:
+    """Fichier « ESCO Senegal — Fuel & Grid Targets » réduit (mêmes onglets et en-têtes que l'original)."""
+    akt = [[None], [None], [None], [None, "Date Facture", date_facture], [None], [None], [None],
+           ["Site ID", "Site Name", "Typologie facturée", "Puissance Facturée", "Redevance O&M", "Redevance Fuel facturée",
+            "Redevance Grid facturée"],
+           ["KLK_0497", "DIANKE", "A_Ax_S6", 1000, "Oui", "Oui", "0"],      # KPIs présent → KPIs
+           ["DKR_0002", "B", "D2_GG S3 GE", 1500, "Oui", "Oui", "Oui"],    # KPIs absent → abaque
+           ["ZIG_0349", "C", "A_Ax_S6", 1000, "Oui", 0, "Oui"],            # redevance 0 → pas de target
+           ["THS_0001", "D", "X_INCONNUE", 1000, "Oui", "Oui", "0"],       # ni KPIs ni abaque → non calculable
+           ["DKR_0003", "E", "A_Ax_S6", 1300, "Oui", "Oui", "0"]]          # puissance hors abaque
+    kpi = [[None]] * 5 + [["Site ID", "Site Name", "Statut", "Batch", "Configuration", "Zone", "typo", "Load", None,
+                           "Genset fuel conso [L/y] -->"]] + [
+        ["KLK_0497", "DIANKE", None, None, None, None, "A_Ax_S6", 1000, None, 8698.0],
+        ["ZIG_0349", "C", None, None, None, None, "A_Ax_S6", 1000, None, 5000.0]]
+    abq = [[None], [None, "Genset fuel conso [L/yr]"], [None, None, 1000, 1500, 2000],
+           [None, "A_Ax_S6", 4000, 5000, 6000], [None, "D2_GG S3 GE ", 7000, 8400, 9000], [None],
+           [None, "Grid Purchase [kWh/year]"], [None, None, 1000, 1500, 2000], [None, "A_Ax_S6", 1, 2, 3]]
+    return {"Akt Inv. Senegal": akt, "KPIs par site": kpi, "Senegal grid&fuel": abq}
+
+
+class TargetCalcTests(SimpleTestCase):
+    """Target fuel calculé (fichier Fuel & Grid Targets) : redevance Oui → KPIs par site sinon abaque, ÷ 12 ; redevance 0 → aucun."""
+
+    def test_calcul_par_site(self):
+        from fuel_tracking.services import fuel_targets_calc as TC
+
+        wb = targets_workbook()
+        d, akt = TC.parse_akt(wb["Akt Inv. Senegal"])
+        self.assertEqual(d, date(2026, 10, 1))
+        res = TC.compute(akt, TC.parse_kpis(wb["KPIs par site"]), TC.parse_abaque(wb["Senegal grid&fuel"]))
+        self.assertEqual((res["KLK_0497"]["target_annuel_l"], res["KLK_0497"]["methode"]), (8698.0, TC.M_KPI))
+        self.assertAlmostEqual(res["KLK_0497"]["target_mensuel_l"], 724.833333, places=5)     # = Ops octobre (724,83)
+        self.assertEqual((res["DKR_0002"]["target_annuel_l"], res["DKR_0002"]["methode"]), (8400.0, TC.M_ABQ))   # libellé avec espace final
+        self.assertEqual((res["ZIG_0349"]["target_mensuel_l"], res["ZIG_0349"]["motif"]), (None, TC.MOTIF_NON_FACTUREE))  # KPIs ignoré
+        self.assertIsNone(res["THS_0001"]["target_mensuel_l"])
+        self.assertIn("absente de l'abaque", res["THS_0001"]["motif"])
+        self.assertIn("puissance facturée 1300", res["DKR_0003"]["motif"])
+
+    def test_bloc_grid_non_lu_comme_fuel(self):
+        from fuel_tracking.services import fuel_targets_calc as TC
+
+        ab = TC.parse_abaque(targets_workbook()["Senegal grid&fuel"])
+        self.assertEqual(ab["a_ax_s6"], {1000.0: 4000.0, 1500.0: 5000.0, 2000.0: 6000.0})
+
+    def test_priorite_dans_le_bloc_vs_target(self):
+        from fuel_tracking.services import fuel_targets_calc as TC
+        from fuel_tracking.services import stock_initial_sources as S
+
+        row = TargetAnalysisTests.row
+        calc = {"fichier": "Targets.xlsx", "date_facture": "2026-10-01", "sites": {
+            "KLK_0497": {"target_mensuel_l": 724.8333333, "methode": TC.M_KPI},
+            "ZIG_0349": {"target_mensuel_l": None, "motif": TC.MOTIF_NON_FACTUREE}}}
+        closing = {"KLK_0497": {"fin": {"target_mensuel_l": 999.0}}, "ZIG_0349": {"fin": {"target_mensuel_l": 500.0}}}
+        a = S.target_analysis(row(), closing, {}, None, calc)
+        self.assertAlmostEqual(a["target_mois_l"], 724.833, places=3)                    # calculé avant le closing
+        self.assertTrue(a["target_source"].startswith(TC.SRC_CALC))
+        a = S.target_analysis(row(), closing, {"KLK_0497": 1550.0}, None, calc)
+        self.assertEqual(a["target_mois_l"], 1550.0)                                     # Snowflake reste prioritaire
+        z = dict(row(), site_id="ZIG_0349")
+        a = S.target_analysis(z, closing, {}, None, calc)
+        self.assertEqual((a["target_mois_l"], a["delta_l"], a["alerte"]), (None, None, None))   # pas de repli sur le closing
+        self.assertIn("pas de paiement de la Sonatel", a["target_motif"])
+        o = dict(row(), site_id="OTH_0001")
+        a = S.target_analysis(o, {"OTH_0001": {"fin": {"target_mensuel_l": 300.0}}}, {}, None, calc)
+        self.assertEqual(a["target_mois_l"], 300.0)                                      # site absent du fichier : closing
+
+
+class TargetCalcImportTests(TmpRootMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+
+        cache.clear()
+
+    def test_import_et_lecture_par_mois(self):
+        from fuel_tracking.models import FuelImportRow, FuelSiteTarget
+        from fuel_tracking.services import fuel_targets_calc as TC
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        b = P.process_bytes(xlsx(targets_workbook()), "ESCO Senegal_Fuel & Grid Targets.xlsx", "TARGET_FUEL", origin="UPLOAD")
+        self.assertEqual(b.status, "ACCEPTED", b.status_message)
+        self.assertEqual({k: b.summary[k] for k in ("format", "date_facture", "sites", "redevance_non_facturee", "targets_kpis",
+                                                     "targets_abaque", "non_calculables")},
+                         {"format": TC.FORMAT, "date_facture": "2026-10-01", "sites": 5, "redevance_non_facturee": 1,
+                          "targets_kpis": 1, "targets_abaque": 1, "non_calculables": 2})
+        self.assertEqual(FuelImportRow.objects.filter(batch=b).count(), 5)
+        self.assertFalse(FuelSiteTarget.objects.exists())                 # écran Comparaison non touché
+        self.assertIsNone(TC.targets_for("2026-09"))                      # date facture postérieure au mois
+        t = TC.targets_for("2026-11")
+        self.assertAlmostEqual(t["sites"]["KLK_0497"]["target_mensuel_l"], 724.833333, places=5)
+        self.assertEqual(t["sites"]["ZIG_0349"]["motif"], TC.MOTIF_NON_FACTUREE)
+
+    def test_api_liste_par_site(self):
+        from fuel_tracking.services import fuel_targets_calc as TC
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        api = APIClient()
+        api.force_authenticate(get_user_model().objects.create_user(username="lecteur_targets", password="x"))
+        r = api.get("/api/fuel-tracking/stock/targets-calcules/")
+        self.assertEqual((r.status_code, r.data["fichier"], r.data["data"]), (200, None, []))   # aucun fichier : rien d'inventé
+        P.process_bytes(xlsx(targets_workbook()), "Targets.xlsx", "TARGET_FUEL", origin="UPLOAD")
+        r = api.get("/api/fuel-tracking/stock/targets-calcules/")
+        self.assertEqual((r.data["fichier"]["date_facture"], r.data["fichier"]["sites"], r.data["pagination"]["total"]), ("2026-10-01", 5, 5))
+        klk = next(x for x in r.data["data"] if x["site_id"] == "KLK_0497")
+        self.assertEqual((klk["typologie_facturee"], klk["puissance_facturee"], klk["redevance_fuel"], klk["statut"], klk["methode"]),
+                         ("A_Ax_S6", 1000.0, "Oui", "target", TC.M_KPI))
+        r = api.get("/api/fuel-tracking/stock/targets-calcules/", {"filtre": "non_facturee"})
+        self.assertEqual([x["site_id"] for x in r.data["data"]], ["ZIG_0349"])
+        self.assertEqual(r.data["data"][0]["typologie_facturee"], "A_Ax_S6")       # typologie / puissance affichées même sans target
+        r = api.get("/api/fuel-tracking/stock/targets-calcules/", {"q": "dkr"})
+        self.assertEqual(sorted(x["site_id"] for x in r.data["data"]), ["DKR_0002", "DKR_0003"])
+        self.assertEqual(api.get("/api/fuel-tracking/stock/targets-calcules/", {"filtre": "x"}).status_code, 400)
+
+    def test_fichier_sans_onglets_reconnus(self):
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        b = P.process_bytes(xlsx({"Feuil1": [["a", "b"]]}), "autre.xlsx", "TARGET_FUEL", origin="UPLOAD")
+        self.assertEqual(b.status, "FAILED")
+        self.assertIn("fichier de target fuel non reconnu", b.status_message)
 
 
 class EnocReadingRefuelTests(SimpleTestCase):

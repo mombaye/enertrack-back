@@ -593,6 +593,32 @@ class ImportBatchListView(APIView):
         return Response(_batch(batch), status=201)
 
 
+class TargetsCalcView(APIView):
+    """Rubrique Configuration : fichier « Fuel & Grid Targets » en vigueur et, par site, typologie / puissance facturées,
+    statut de la redevance fuel et target fuel calculé (lecture seule)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services import fuel_targets_calc as TC
+
+        filtre = request.query_params.get("filtre") or "tous"
+        if filtre not in TC.FILTERS:
+            return Response({"detail": f"Filtre invalide ({', '.join(sorted(TC.FILTERS))})."}, status=400)
+        b, rows = TC.site_list(request.query_params.get("q") or "", filtre)
+        page, limit = _page(request)
+        s = (b.summary or {}) if b else {}
+        return Response({
+            "fichier": None if b is None else {
+                "id": b.pk, "file_name": b.file_name, "received_at": b.received_at, "date_facture": s.get("date_facture"),
+                **{k: s.get(k) for k in ("sites", "redevance_oui", "redevance_non_facturee", "targets_kpis", "targets_abaque",
+                                         "non_calculables", "sites_inconnus")}},
+            "regle": "Redevance Fuel facturée = Oui : KPIs par site « Genset fuel conso [L/y] », sinon abaque Senegal grid&fuel "
+                     "(Typologie × Puissance facturées) ; target mensuel = annuel ÷ 12. Redevance = 0 : pas de target.",
+            "data": rows[(page - 1) * limit:page * limit],
+            "pagination": _pagination(page, limit, len(rows)),
+        })
+
+
 class ImportBatchRowsView(APIView):
     permission_classes = [IsAuthenticated]
 

@@ -42,13 +42,22 @@ def process_target_file(batch, file_bytes: bytes, file_name: str) -> dict:
     from fuel_tracking.models import FuelSiteTarget as T
     from fuel_tracking.services.stock_registry import SiteResolver
 
+    from fuel_tracking.services import fuel_targets_calc as TC
+
     sheet_rows = None
+    calc: dict = {}
     for name, rows in F.iter_sheets(file_bytes, file_name):
         if F._norm(name) == F._norm(SHEET):
             sheet_rows = (name, list(rows))
             break
+        if TC._n(name) in (TC._n(TC.AKT), TC._n(TC.KPI), TC._n(TC.ABQ)):
+            calc[TC._n(name)] = list(rows)
+    if sheet_rows is None and TC.is_targets_file(calc):
+        # Fichier « Fuel & Grid Targets » : target calculé (KPIs par site, sinon abaque) — voir fuel_targets_calc.
+        return TC.process_targets_file(batch, file_bytes, file_name, calc)
     if sheet_rows is None:
-        raise ValueError(f"Onglet « {SHEET} » introuvable : fichier de target fuel non reconnu.")
+        raise ValueError(f"Onglet « {SHEET} » introuvable (ni les onglets « {TC.AKT} », « {TC.KPI} », « {TC.ABQ} ») : "
+                         "fichier de target fuel non reconnu.")
     name, rows = sheet_rows
     head = _find_header(rows)
     if head is None:

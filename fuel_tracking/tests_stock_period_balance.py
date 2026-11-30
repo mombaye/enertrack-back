@@ -31,17 +31,20 @@ _FIAB_PATCH = None
 
 
 def setUpModule():
-    global _FIAB_PATCH
+    global _FIAB_PATCH, _TGT_PATCH
     from unittest import mock as _mock
 
     from fuel_tracking.services import stock_initial_sources as _S
 
     _FIAB_PATCH = _mock.patch.object(_S, "_fetch_fms_reliability", return_value=({}, None))
     _FIAB_PATCH.start()
+    _TGT_PATCH = _mock.patch.object(_S, "_fetch_targets_sf", return_value=({}, None))   # aucun Snowflake réel pendant les tests
+    _TGT_PATCH.start()
 
 
 def tearDownModule():
     _FIAB_PATCH.stop()
+    _TGT_PATCH.stop()
 
 
 class BalanceBase(EnocBase):

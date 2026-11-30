@@ -29,6 +29,7 @@ class Command(BaseCommand):
         self._sans_ge_output(w, dry_run)
         self._kpis_closing(w, dry_run)
         self._compteurs_terrain(w, dry_run)
+        self._targets_closing(w, dry_run)
         self._warm(w, dry_run)
 
     def _compteurs_terrain(self, w, dry_run):
@@ -41,6 +42,17 @@ class Command(BaseCommand):
             w(f"Fichiers de clôture : compteur de terrain repris pour {backfill_terrain_counters()} lot(s).")
         except Exception as e:  # ne jamais empêcher le démarrage du service
             w(f"Fichiers de clôture : reprise du compteur de terrain impossible ({e}).")
+
+    def _targets_closing(self, w, dry_run):
+        """9. Fichiers de clôture déjà importés : target fuel mensuel du site (relu dans l'archive, bloc « Vs TARGET »)."""
+        if dry_run:
+            return
+        try:
+            from fuel_tracking.services.closing_targets import backfill_targets
+
+            w(f"Fichiers de clôture : target fuel repris pour {backfill_targets()} lot(s).")
+        except Exception as e:  # ne jamais empêcher le démarrage du service
+            w(f"Fichiers de clôture : reprise du target fuel impossible ({e}).")
 
     def _warm(self, w, dry_run):
         """7. Préchauffe l'écran Suivi Conso (calcul + valeurs Snowflake / ENOC) : premier affichage sans attente après déploiement."""
