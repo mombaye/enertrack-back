@@ -26,6 +26,24 @@ from fuel_tracking.tests_enoc_qualification import EnocBase
 from fuel_tracking.tests_stock_registry import HEAD, TmpRootMixin, guard_row, tank, xlsx
 
 
+# Fiabilité Fuel Sensor : jamais de lecture Snowflake réelle pendant les tests (valeur n.d.)
+_FIAB_PATCH = None
+
+
+def setUpModule():
+    global _FIAB_PATCH
+    from unittest import mock as _mock
+
+    from fuel_tracking.services import stock_initial_sources as _S
+
+    _FIAB_PATCH = _mock.patch.object(_S, "_fetch_fms_reliability", return_value=({}, None))
+    _FIAB_PATCH.start()
+
+
+def tearDownModule():
+    _FIAB_PATCH.stop()
+
+
 class BalanceBase(EnocBase):
     def setUp(self):
         super().setUp()

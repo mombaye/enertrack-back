@@ -280,6 +280,96 @@ def _snowflake_points(pairs, fetch: bool = True):
     return _fetch_snowflake(pairs)
 
 
+# ── Fiabilité Fuel Sensor (affichage seulement, décision du 30/11/2026) ─────────────────────────────────────────────────────
+# Taux calculé UNIQUEMENT avec les données FMS (Snowflake VW_FUEL_REPORT, lecture seule) sur les 30 jours qui finissent à la date
+# du relevé : % de jours « fiables ». N'entre dans aucun calcul (le stock retenu ne change pas).
+PREFIX_FIAB = "fuel-si:fiab-fms:v1"
+FIAB_JOURS, FIAB_POINTS_JOUR, FIAB_COUVERTURE_MIN, FIAB_SAUT_MAX_L = 30, 288, 0.90, 50.0
+FIAB_CRITERES = ("statut qualité FMS « OK »",
+                 f"au moins {FIAB_COUVERTURE_MIN * 100:g} % des {FIAB_POINTS_JOUR} mesures du jour valides",
+                 "aucun pic isolé, point négatif ni point au-dessus de la capacité de la cuve",
+                 f"pas de saut de niveau de plus de {FIAB_SAUT_MAX_L:g} L entre la fin de la veille et le début du jour (hors remplissage)")
+FIAB_MOTIFS = {"absent": "pas de données FMS", "statut": "statut qualité non OK", "couverture": "moins de 90 % de mesures valides",
+               "aberrant": "pic isolé / point négatif / hors capacité", "saut": "saut de niveau sans remplissage"}
+
+
+def fms_reliability(days: dict, d: date) -> dict:
+    """Taux de fiabilité Fuel Sensor au jour `d` à partir des lignes journalières VW_FUEL_REPORT du site :
+    days = {jour: {"statut", "valides", "aberrants", "premier_l", "dernier_l", "remplissage"}}.
+    Jour fiable = tous les FIAB_CRITERES ; jour sans ligne = non fiable. Aucune ligne sur les 30 jours : None (site sans
+    capteur remonté, jamais 0 %)."""
+    debut = d - timedelta(days=FIAB_JOURS - 1)
+    win = [debut + timedelta(days=i) for i in range(FIAB_JOURS)]
+    if not any(x in days for x in win):
+        return {"fiabilite_pct": None, "fiabilite_motif": f"aucune donnée FMS du {debut:%d/%m/%Y} au {d:%d/%m/%Y}"}
+    ecarts = dict.fromkeys(FIAB_MOTIFS, 0)
+    ok = 0
+    for x in win:
+        j = days.get(x)
+        if j is None:
+            ecarts["absent"] += 1
+            continue
+        veille = days.get(x - timedelta(days=1))
+        if j.get("statut") != "OK":
+            ecarts["statut"] += 1
+        elif (j.get("valides") or 0) < FIAB_COUVERTURE_MIN * FIAB_POINTS_JOUR:
+            ecarts["couverture"] += 1
+        elif j.get("aberrants"):
+            ecarts["aberrant"] += 1
+        elif (veille and not j.get("remplissage") and veille.get("dernier_l") is not None and j.get("premier_l") is not None
+              and abs(j["premier_l"] - veille["dernier_l"]) > FIAB_SAUT_MAX_L):
+            ecarts["saut"] += 1
+        else:
+            ok += 1
+    return {"fiabilite_pct": round(100 * ok / FIAB_JOURS, 1), "fiabilite_jours_fiables": ok, "fiabilite_jours": FIAB_JOURS,
+            "fiabilite_debut": debut.isoformat(), "fiabilite_fin": d.isoformat(), "fiabilite_criteres": list(FIAB_CRITERES),
+            "fiabilite_ecarts": {FIAB_MOTIFS[k]: n for k, n in ecarts.items() if n}}
+
+
+def _fetch_fms_reliability(pairs) -> tuple[dict, str | None]:
+    """(site, jour) → fiabilité Fuel Sensor, lue dans Snowflake VW_FUEL_REPORT (SELECT seulement). Plusieurs lignes pour un
+    même site et un même jour (plusieurs DATA_ID) : la plus défavorable (moins de mesures, statut non OK, niveaux différents)."""
+    from fuel_tracking.services import fuel_daily_facts_snowflake as M
+
+    sites = sorted({s.upper() for s, _ in pairs})
+    lo = min(d for _, d in pairs) - timedelta(days=FIAB_JOURS)   # + la veille du 1er jour (saut de niveau)
+    hi = max(d for _, d in pairs)
+    params = {f"s{i}": s for i, s in enumerate(sites)} | {"lo": lo, "hi": hi}
+    try:
+        conn = M._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(f"""
+                SELECT UPPER(SITE_ID), DATE,
+                       IFF(MIN(QUALITY_STATUS) = MAX(QUALITY_STATUS), MAX(QUALITY_STATUS), 'CONTRADICTOIRE'),
+                       MIN(VALID_POINT_COUNT),
+                       SUM(COALESCE(ISOLATED_SPIKE_COUNT, 0) + COALESCE(NEGATIVE_POINT_COUNT, 0) + COALESCE(OVER_CAPACITY_POINT_COUNT, 0)),
+                       IFF(MIN(FIRST_VALID_LEVEL) = MAX(FIRST_VALID_LEVEL), MAX(FIRST_VALID_LEVEL), NULL),
+                       IFF(MIN(LAST_VALID_LEVEL) = MAX(LAST_VALID_LEVEL), MAX(LAST_VALID_LEVEL), NULL),
+                       BOOLOR_AGG(COALESCE(REFILL_DETECTED, FALSE))
+                FROM {M.FUEL_REPORT}.VW_FUEL_REPORT
+                WHERE DATE BETWEEN %(lo)s AND %(hi)s AND UPPER(SITE_ID) IN ({", ".join(f"%({k})s" for k in params if k.startswith("s"))})
+                GROUP BY 1, 2
+            """, params)
+            raw = cur.fetchall()
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 — Snowflake indisponible : n.d. avec message, jamais 0
+        logger.warning("Fiabilité Fuel Sensor non lue : %s", type(e).__name__)
+        return {}, "Snowflake indisponible : fiabilité Fuel Sensor n.d. pour le moment."
+    by_site: dict = {}
+    for sid, d, statut, val, aberr, first, last, refill in raw:
+        d = d.date() if isinstance(d, datetime) else d
+        by_site.setdefault(sid, {})[d] = {"statut": statut, "valides": val, "aberrants": int(aberr or 0), "premier_l": _f(first),
+                                          "dernier_l": _f(last), "remplissage": bool(refill)}
+    return {(s, d): fms_reliability(by_site.get(s.upper(), {}), d) for s, d in pairs}, None
+
+
+def _fms_reliabilities(pairs, fetch: bool = True):
+    vals, err, _ = _points(PREFIX_FIAB, _fetch_fms_reliability, pairs, fetch)
+    return vals, err
+
+
 def _guard_readings(pairs, fetch: bool = True):
     """(site, jour) → relevé de gardien ENOC du jour exact : cache par paire, ENOC relu seulement pour les paires manquantes."""
     vals, err, _ = _points(PREFIX_GUARD, _fetch_guard, pairs, fetch)
@@ -294,8 +384,8 @@ def row_pairs(rows, lines: dict | None = None) -> set:
 
 
 def missing_pairs(pairs) -> set:
-    """Paires (site, jour) dont le relevé de gardien ENOC n'est pas encore en cache (Snowflake : lu en base, jamais en attente)."""
-    return _cached(PREFIX_GUARD, pairs)[1]
+    """Paires (site, jour) dont le relevé de gardien ENOC ou la fiabilité Fuel Sensor n'est pas encore en cache."""
+    return _cached(PREFIX_GUARD, pairs)[1] | _cached(PREFIX_FIAB, pairs)[1]
 
 
 def warm_pairs(pairs) -> int:
@@ -303,6 +393,7 @@ def warm_pairs(pairs) -> int:
     miss = missing_pairs(pairs)
     if miss:
         _guard_readings(miss)
+        _fms_reliabilities(miss)
     return len(miss)
 
 
@@ -1114,7 +1205,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
     ge = G.sites_info((r["site_id"] for r in rows), _closing_ge)   # Base GE en direct (dernier fichier importé) + sources en cache
     guards, gerr = _guard_readings(pairs, fetch)
     sf, err = _snowflake_points(pairs, fetch)
-    err = " ".join(m for m in (err, gerr) if m) or None
+    fiab, ferr = _fms_reliabilities(pairs, fetch)   # affichage seulement : n'entre dans aucun calcul
+    err = " ".join(m for m in (err, gerr, ferr) if m) or None
     for r in rows:
         s = sites.get(r["site_id"].upper()) or {}
         kind = s.get("installed_site_type") or s.get("site_type")
@@ -1145,6 +1237,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
             "date": d.isoformat() if d else None, "terrain_l": terrain, "gardiennage_l": g.get("litres"), "fms_l": fms,
             "retenue_l": retenue, "source": src, "compteur_terrain_h": cpt_terrain, "compteur_gardiennage_h": g.get("compteur"), "compteur_fms_h": idx,
             "compteur_retenu_h": cpt, "source_compteur": csrc,
+            **_fiab_fields(fiab, r["site_id"], d),
         }
         # Bloc « ESTIMATION CONSOMMATION FUEL THÉORIQUE » : fabricant / type de GE (Snowflake, sinon ENOC)
         r["estimation_theorique"] = {**{"fabricant_ge": None, "type_ge": None, "source_ge": None, "prp_kva": None, "prp_kw": None,
@@ -1214,6 +1307,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
             "date": df.isoformat() if df else None, "terrain_l": terrain_f, "gardiennage_l": gf.get("litres"), "fms_l": pf.get("niveau_l"),
             "retenue_l": ret_f, "source": src_f, "compteur_terrain_h": cpt_terrain_f, "compteur_gardiennage_h": gf.get("compteur"),
             "compteur_fms_h": pf.get("index_h"), "compteur_retenu_h": cpt_f, "source_compteur": csrc_f,
+            **_fiab_fields(fiab, r["site_id"], df),
         }
         # Temps de marche GE (Index Compteur FMS) = compteur FMS à la date finale − compteur FMS à la date initiale
         ff = pf.get("index_h")
@@ -1236,6 +1330,14 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
 # Visibilité de chaque source de temps de marche GE sur la période d'observation (décision du 26/11/2026) : seule une
 # source vue sur PLUS de 50 % de la période entre dans le choix du temps de marche retenu.
 TM_VISIBILITE_MIN_PCT = 50.0
+
+
+def _fiab_fields(fiab: dict, site: str, d: date | None) -> dict:
+    """Champs « fiabilité Fuel Sensor » d'un bloc de stock (fms_fiabilite_pct + détail) ; pas encore lue / pas de date : None."""
+    v = fiab.get((site, d)) if d else None
+    if v is None:
+        return {"fms_fiabilite_pct": None, "fms_fiabilite": {"fiabilite_motif": "date de relevé absente" if not d else "lecture FMS en cours"}}
+    return {"fms_fiabilite_pct": v.get("fiabilite_pct"), "fms_fiabilite": v}
 
 
 def retained_runtime(e: dict) -> dict:

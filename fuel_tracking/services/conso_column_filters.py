@@ -17,7 +17,7 @@ from decimal import Decimal
 TOP = ("site_id", "site_name")
 FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor", "on_grid", "typologie_cible", "typologie_facturee")) \
     + tuple(f"{b}.{k}" for b in ("stock_initial_sources", "stock_final_sources") for k in (
-        "date", "terrain_l", "gardiennage_l", "fms_l", "retenue_l", "source", "compteur_terrain_h", "compteur_gardiennage_h",
+        "date", "terrain_l", "gardiennage_l", "fms_l", "fms_fiabilite_pct", "retenue_l", "source", "compteur_terrain_h", "compteur_gardiennage_h",
         "compteur_fms_h", "compteur_retenu_h", "source_compteur")) \
     + tuple(f"ravitaillement.{k}" for k in ("date_finale_fichier", "eydon_l", "carte_total_l", "ajout_l", "retrait_l", "vole_l", "fuite_l",
                                                      "vole_closing_l", "vidange_closing_l", "vole_retenu_l", "vidange_retenu_l")) \

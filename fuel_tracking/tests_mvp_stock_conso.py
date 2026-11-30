@@ -24,6 +24,24 @@ from fuel_tracking.tests_stock_period_balance import BalanceBase
 from fuel_tracking.tests_stock_registry import TmpRootMixin, xlsx
 
 
+# Fiabilité Fuel Sensor : jamais de lecture Snowflake réelle pendant les tests (valeur n.d.)
+_FIAB_PATCH = None
+
+
+def setUpModule():
+    global _FIAB_PATCH
+    from unittest import mock as _mock
+
+    from fuel_tracking.services import stock_initial_sources as _S
+
+    _FIAB_PATCH = _mock.patch.object(_S, "_fetch_fms_reliability", return_value=({}, None))
+    _FIAB_PATCH.start()
+
+
+def tearDownModule():
+    _FIAB_PATCH.stop()
+
+
 class MvpBase(BalanceBase):
     RULES = MVP_RULES
 
@@ -1285,6 +1303,9 @@ class StockInitialPairCacheTests(MvpBase):
         self.assertIsNone(err)
         self.assertEqual(calls, [{("S_1", d), ("S_2", d)}, {("S_3", d)}])
         self.assertEqual((b[("S_1", d)]["litres"], b[("S_3", d)]), (100.0, {}))
+        # paire « manquante » tant que le relevé gardien OU la fiabilité Fuel Sensor n'est pas en cache
+        self.assertEqual(S.missing_pairs({("S_3", d), ("S_9", d)}), {("S_3", d), ("S_9", d)})
+        S._fms_reliabilities({("S_3", d)})
         self.assertEqual(S.missing_pairs({("S_3", d), ("S_9", d)}), {("S_9", d)})
 
     def test_failure_is_kept_with_message_but_retried_later(self):
@@ -2771,6 +2792,41 @@ class MonthlyAnalysisTests(MvpBase):
         n1 = S._line_month_n1(cand, self.row(), "2026-10-01")
         self.assertEqual((n1["conso_closing_l"], n1["periode"]), (2.0, ["2026-08-30", "2026-10-01"]))   # finit au relevé initial
         self.assertIsNone(S._line_month_n1({("2026-10-01", "2026-10-31"): {}}, self.row(), "2026-10-01"))
+
+
+class FuelSensorReliabilityTests(SimpleTestCase):
+    """Fiabilité Fuel Sensor (affichage seulement) : % de jours fiables sur les 30 jours finissant à la date du relevé, FMS seul."""
+
+    @staticmethod
+    def day(**kw):
+        return {"statut": "OK", "valides": 288, "aberrants": 0, "premier_l": 500.0, "dernier_l": 500.0, "remplissage": False, **kw}
+
+    def test_taux_et_motifs(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        d = date(2026, 9, 30)
+        days = {d - timedelta(days=i): self.day() for i in range(30)}
+        self.assertEqual(S.fms_reliability(days, d)["fiabilite_pct"], 100.0)
+        days[d - timedelta(days=1)] = self.day(valides=200)                  # 69 % des mesures
+        days[d - timedelta(days=2)] = self.day(statut="LOW_QUALITY")
+        days[d - timedelta(days=3)] = self.day(aberrants=2)
+        days[d - timedelta(days=4)] = self.day(premier_l=420.0)              # saut de 80 L sans remplissage
+        days[d - timedelta(days=5)] = self.day(premier_l=420.0, remplissage=True)   # remplissage : pas un saut
+        del days[d - timedelta(days=6)]                                      # pas de données ce jour-là
+        f = S.fms_reliability(days, d)
+        self.assertEqual((f["fiabilite_jours_fiables"], f["fiabilite_pct"]), (25, 83.3))
+        self.assertEqual(f["fiabilite_ecarts"], {"pas de données FMS": 1, "statut qualité non OK": 1, "moins de 90 % de mesures valides": 1,
+                                                 "pic isolé / point négatif / hors capacité": 1, "saut de niveau sans remplissage": 1})
+        self.assertEqual((f["fiabilite_debut"], f["fiabilite_fin"]), ("2026-09-01", "2026-09-30"))
+        self.assertEqual(len(f["fiabilite_criteres"]), 4)
+
+    def test_sans_capteur_nd_jamais_zero(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        f = S.fms_reliability({date(2026, 8, 1): self.day()}, date(2026, 9, 30))
+        self.assertIsNone(f["fiabilite_pct"])
+        self.assertIn("aucune donnée FMS", f["fiabilite_motif"])
+        self.assertEqual(S._fiab_fields({}, "S_1", None)["fms_fiabilite"]["fiabilite_motif"], "date de relevé absente")
 
 
 class RuntimeVisibilityTests(MvpBase):
