@@ -2794,6 +2794,76 @@ class MonthlyAnalysisTests(MvpBase):
         self.assertIsNone(S._line_month_n1({("2026-10-01", "2026-10-31"): {}}, self.row(), "2026-10-01"))
 
 
+class EnocReadingRefuelTests(SimpleTestCase):
+    """Relevé ENOC retenu : le plus récent du jour entre gardien et refueling (règle validée le 30/11/2026)."""
+
+    @staticmethod
+    def mov(**kw):
+        base = {"id": 1, "site_id_resolved": "MBR_1018", "enoc_reference": "FUEL-X", "type_family": "TOTAL_CARD", "raw_status": "done",
+                "requested_at": None, "actual_operation_at": None, "planned_at": None, "approved_at": None, "tank_level_before_l": None,
+                "tank_level_before_cm": None, "tank_level_after_l": None, "tank_level_after_cm": None, "actual_quantity_l": None,
+                "approved_quantity_l": None, "generator_hourmeter_before_h": None, "generator_hourmeter_after_h": None}
+        return {**base, **kw}
+
+    def test_cas_enoc_des_captures(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        d = date(2026, 11, 19)
+        gv = self.mov(enoc_reference="FUEL-261119-GV", requested_at=datetime(2026, 11, 19, 17, 34), tank_level_before_l=0,
+                      generator_hourmeter_before_h=0, actual_operation_at=datetime(2026, 11, 19, 22, 1), tank_level_after_l=100,
+                      tank_level_after_cm=13.5, actual_quantity_l=100, generator_hourmeter_after_h=15295)
+        hn = self.mov(id=2, site_id_resolved="MBR_1272", enoc_reference="FUEL-261119-HN", raw_status="validated",
+                      requested_at=datetime(2026, 11, 19, 23, 4), planned_at=datetime(2026, 11, 19, 23, 3), tank_level_before_l=2,
+                      approved_quantity_l=100, generator_hourmeter_before_h=135)
+        rr = S.refuel_readings([gv, hn])
+        r1 = S.enoc_reading(None, rr[("MBR_1018", d)])
+        self.assertEqual((r1["litres"], r1["compteur"], r1["source"], r1["releve"]["type"]), (100.0, 15295.0, S.SRC_REFUEL, "apres"))
+        self.assertEqual(r1["ecartes"], ["niveau avant 0 L sans hauteur (FUEL-261119-GV)"])   # 0 L sans cm : pas une mesure
+        r2 = S.enoc_reading(None, rr[("MBR_1272", d)])
+        self.assertEqual((r2["litres"], r2["releve"]["type"]), (2.0, "avant"))               # avant 23:04 plus récent que prévu 23:03
+        self.assertIn({"heure": "2026-11-19T23:03", "type": "apres_estime", "litres": 102.0, "compteur": None, "quantite_l": 100.0,
+                       "ref": "FUEL-261119-HN", "mouvement": 2, "famille": "TOTAL_CARD"}, rr[("MBR_1272", d)])
+
+    def test_plus_recent_entre_gardien_et_refueling(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        refuel = [{"type": "apres", "heure": "2026-11-19T22:01", "litres": 100.0, "compteur": None}]
+        r = S.enoc_reading({"litres": 40.0, "compteur": 900.0, "heure": "2026-11-19T08:00"}, refuel)
+        self.assertEqual((r["litres"], r["source"], r["compteur"], r["source_compteur"]), (100.0, S.SRC_REFUEL, 900.0, S.SRC_GUARD))
+        r = S.enoc_reading({"litres": 40.0, "compteur": None, "heure": "2026-11-19T23:30"}, refuel)
+        self.assertEqual((r["litres"], r["source"]), (40.0, S.SRC_GUARD))
+        r = S.enoc_reading(None, None)
+        self.assertEqual((r["litres"], r["compteur"], r["source"]), (None, None, None))
+
+    def test_niveau_apres_incoherent_et_rejet(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        t = datetime(2026, 7, 16, 10, 0)
+        bad = self.mov(requested_at=t, tank_level_before_l=6, actual_operation_at=t + timedelta(hours=2), tank_level_after_l=16,
+                       actual_quantity_l=200)
+        rej = self.mov(id=3, raw_status="rejected", requested_at=t, tank_level_before_l=500)
+        rr = S.refuel_readings([bad, rej])[("MBR_1018", t.date())]
+        r = S.enoc_reading(None, rr)
+        self.assertEqual((r["litres"], r["releve"]["type"]), (6.0, "avant"))   # après 16 L ≠ 6 + 200 : écarté ; rejetée ignorée
+        self.assertIn("niveau après écarté", r["ecartes"][0])
+
+    def test_double_comptage(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        apres = {"type": "apres", "ref": "FUEL-A", "mouvement": 7, "famille": "TOTAL_CARD", "quantite_l": 100.0}
+        r = {"ravitaillement": {"carte_total_l": 300.0, "eydon_l": 0.0},
+             "stock_initial_sources": {"source": S.SRC_REFUEL, "releve_enoc": {"releve": apres}},
+             "stock_final_sources": {"source": S.SRC_REFUEL, "releve_enoc": {"releve": {**apres, "mouvement": 8, "ref": "FUEL-B",
+                                                                                         "type": "apres_estime", "famille": "TRUCK"}}}}
+        S.refuel_double_count(r, {7: 100.0})
+        rv = r["ravitaillement"]
+        self.assertEqual((rv["carte_total_l"], rv["eydon_l"]), (200.0, 100.0))   # initial : retiré ; final non compté : ajouté
+        self.assertEqual([c["delta_l"] for c in rv["corrections_refueling"]], [-100.0, 100.0])
+        r2 = {"ravitaillement": {"carte_total_l": 300.0}, "stock_final_sources": {"source": S.SRC_FMS, "releve_enoc": {"releve": apres}}}
+        S.refuel_double_count(r2, {})
+        self.assertEqual((r2["ravitaillement"]["carte_total_l"], r2["ravitaillement"]["corrections_refueling"]), (300.0, None))
+
+
 class FuelSensorReliabilityTests(SimpleTestCase):
     """Fiabilité Fuel Sensor (affichage seulement) : % de jours fiables sur les 30 jours finissant à la date du relevé, FMS seul."""
 

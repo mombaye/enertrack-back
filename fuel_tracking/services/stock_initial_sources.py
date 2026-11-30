@@ -61,6 +61,7 @@ from django.core.cache import cache
 logger = logging.getLogger(__name__)
 SRC_TERRAIN, SRC_FMS, SRC_GUARD = "Relevé de terrain (fichier de clôture)", "Fuel Sensor FMS (Snowflake)", "Relevé de gardien (ENOC)"
 SRC_INDEX_FMS = "Index Compteur FMS (Snowflake)"
+SRC_REFUEL = "Refueling ENOC"   # niveau / compteur avant ou après un refueling (Carte Total, Truck)
 
 
 def _f(v):
@@ -87,6 +88,16 @@ def _enoc_day(v) -> date | None:
         return None
 
 
+def _enoc_dt(v) -> datetime | None:
+    """Date-heure ENOC (datetime ou texte ISO) sans fuseau ; illisible : None."""
+    if isinstance(v, datetime):
+        return v.replace(tzinfo=None)
+    try:
+        return datetime.fromisoformat(str(v)[:26].replace("Z", "")) if v else None
+    except ValueError:
+        return None
+
+
 def _num(v):
     try:
         return None if v is None or v == "" else float(v)
@@ -103,7 +114,15 @@ def _parse_guard_doc(doc) -> dict:
         if lit is not None and not (lit == 0 and t.get("level_cm") is None):
             litres.append(lit)
     hours = next((_num(doc.get(k)) for k in _HOUR_FIELDS if _num(doc.get(k)) is not None), None)
-    return {"litres": _f(sum(litres)) if litres else None, "compteur": _f(hours)}
+    # heure du relevé : date_releve si elle porte une heure, sinon heure de saisie (submitted_at) si saisi le même jour
+    day = _enoc_day(doc.get("date_releve"))
+    heure = None
+    for k in ("date_releve", "submitted_at"):
+        t = _enoc_dt(doc.get(k))
+        if t and t.date() == day and (k == "submitted_at" or t.time() != datetime.min.time()):
+            heure = t.isoformat(timespec="minutes")
+            break
+    return {"litres": _f(sum(litres)) if litres else None, "compteur": _f(hours), "heure": heure}
 
 
 def _fetch_guard(pairs: set[tuple[str, date]]) -> tuple[dict[tuple[str, date], dict], str | None]:
@@ -215,7 +234,7 @@ def _fetch_snowflake(pairs) -> tuple[dict, str | None]:
 # par page ou à « Tous les sites » réutilise ce qui a déjà été lu. Les dates de relevé sont passées : valeurs stables (24 h).
 # Échec de lecture : gardé 10 min seulement, avec son message, pour réessayer ensuite sans bloquer chaque affichage.
 PAIR_TTL_OK, PAIR_TTL_ERR, FETCH_CHUNK = 24 * 3600, 600, 2000
-PREFIX_GUARD = "fuel-si:guard:v2"   # relevés de gardien ENOC (MongoDB) : seule source encore lue hors de notre base
+PREFIX_GUARD = "fuel-si:guard:v3"   # relevés de gardien ENOC (MongoDB) : seule source encore lue hors de notre base
 
 
 def _pkey(prefix: str, site: str, day: date) -> str:
@@ -365,6 +384,135 @@ def _fetch_fms_reliability(pairs) -> tuple[dict, str | None]:
     return {(s, d): fms_reliability(by_site.get(s.upper(), {}), d) for s, d in pairs}, None
 
 
+# ── Relevé ENOC retenu : le plus récent du jour entre le gardien et les refuelings (règle validée le 30/11/2026) ─────────────
+REFUEL_FAMILIES = ("TOTAL_CARD", "TRUCK")
+REFUEL_COHERENCE_L = 10.0   # niveau après ≠ niveau avant + quantité ajoutée au-delà de 10 L : niveau après écarté
+REFUEL_REJECTED = {"rejected", "cancelled", "canceled", "annule", "annulé", "refused", "refuse", "refusé"}
+REFUEL_APPROVED = {"validated", "approved", "approuve", "approuvé", "valide", "validé"}
+
+
+def _level_ok(litres, cm) -> float | None:
+    """Niveau en litres utilisable : 0 L sans hauteur en cm = valeur par défaut d'ENOC (pas une mesure) ; cm seuls : non convertis."""
+    v = _f(litres)
+    return None if v is None or (v == 0 and cm is None) else v
+
+
+def refuel_readings(movs) -> dict:
+    """Mouvements ENOC qualifiés (dicts) → (site, jour) → relevés de refueling :
+      - niveau / compteur AVANT, à l'heure de création de la demande ;
+      - niveau / compteur APRÈS de l'opération clôturée, à l'heure du refueling (écarté s'il contredit avant + quantité
+        ajoutée de plus de REFUEL_COHERENCE_L) ;
+      - demande validée non clôturée : niveau avant + quantité approuvée, à la date de refueling prévue (« estimé »).
+    Demandes rejetées / annulées : ignorées. Compteur 0 h : valeur par défaut, ignorée."""
+    from django.utils import timezone
+
+    loc = lambda t: timezone.localtime(t).replace(tzinfo=None) if t is not None and timezone.is_aware(t) else t  # noqa: E731
+    hm = lambda v: _f(v) if _f(v) else None  # noqa: E731
+    out: dict = {}
+
+    def put(site, t, **kw):
+        if site and t is not None:
+            out.setdefault((site, t.date()), []).append({"heure": t.isoformat(timespec="minutes"), **kw})
+
+    for m in movs:
+        if str(m.get("raw_status") or "").lower() in REFUEL_REJECTED:
+            continue
+        site, ref, fam = m.get("site_id_resolved"), m.get("enoc_reference"), m.get("type_family")
+        base = {"ref": ref, "mouvement": m.get("id"), "famille": fam}
+        avant = _level_ok(m.get("tank_level_before_l"), m.get("tank_level_before_cm"))
+        if m.get("tank_level_before_l") is not None and avant is None:
+            put(site, loc(m.get("requested_at")), type="ecarte", motif=f"niveau avant 0 L sans hauteur ({ref})", **base)
+        elif avant is not None:
+            put(site, loc(m.get("requested_at")), type="avant", litres=avant, compteur=hm(m.get("generator_hourmeter_before_h")), **base)
+        t_op = loc(m.get("actual_operation_at"))
+        qty = _f(m.get("actual_quantity_l"))
+        if t_op is not None:
+            apres = _level_ok(m.get("tank_level_after_l"), m.get("tank_level_after_cm"))
+            if apres is not None and avant is not None and qty is not None and abs(apres - (avant + qty)) > REFUEL_COHERENCE_L:
+                put(site, t_op, type="ecarte", motif=(f"niveau après {apres:g} L ≠ avant {avant:g} L + ajoutée {qty:g} L ({ref}) : "
+                                                     "niveau après écarté"), **base)
+                apres = None
+            if apres is not None:
+                put(site, t_op, type="apres", litres=apres, compteur=hm(m.get("generator_hourmeter_after_h")), quantite_l=qty, **base)
+        elif str(m.get("raw_status") or "").lower() in REFUEL_APPROVED and avant is not None and _f(m.get("approved_quantity_l")) is not None:
+            appr = _f(m.get("approved_quantity_l"))
+            put(site, loc(m.get("planned_at") or m.get("approved_at")), type="apres_estime", litres=round(avant + appr, 3), compteur=None,
+                quantite_l=appr, **base)
+    return out
+
+
+def _refuel_readings(pairs) -> dict:
+    """Relevés de refueling des (site, jour) demandés, lus dans NOTRE base (copie ENOC de la synchro automatique)."""
+    from django.db.models import Q
+
+    from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
+
+    if not pairs:
+        return {}
+    sites = {s for s, _ in pairs}
+    lo = datetime.combine(min(d for _, d in pairs), datetime.min.time()) - timedelta(days=1)
+    hi = datetime.combine(max(d for _, d in pairs), datetime.min.time()) + timedelta(days=2)
+    from django.utils import timezone
+
+    lo, hi = timezone.make_aware(lo), timezone.make_aware(hi)
+    win = Q()
+    for f in ("requested_at", "actual_operation_at", "planned_at", "approved_at"):
+        win |= Q(**{f"{f}__gte": lo, f"{f}__lt": hi})
+    movs = (EQ.objects.filter(win, site_id_resolved__in=sites, type_family__in=REFUEL_FAMILIES)
+            .values("id", "site_id_resolved", "enoc_reference", "type_family", "raw_status", "requested_at", "actual_operation_at",
+                    "planned_at", "approved_at", "tank_level_before_l", "tank_level_before_cm", "tank_level_after_l",
+                    "tank_level_after_cm", "actual_quantity_l", "approved_quantity_l", "generator_hourmeter_before_h",
+                    "generator_hourmeter_after_h"))
+    return {k: v for k, v in refuel_readings(movs).items() if k in pairs}
+
+
+def enoc_reading(guard: dict | None, refuels: list | None) -> dict:
+    """Relevé ENOC retenu pour un site et un jour : le PLUS RÉCENT entre le relevé de gardien (heure de saisie ; heure inconnue
+    = début de journée) et les relevés de refueling (avant / après / estimé). Quantité et compteur : chacun le plus récent
+    renseigné. Rien : litres et compteur None (jamais 0)."""
+    cands = [x for x in (refuels or []) if x.get("type") != "ecarte"]
+    if guard and (guard.get("litres") is not None or guard.get("compteur") is not None):
+        cands.append({"type": "gardien", "heure": guard.get("heure"), "litres": guard.get("litres"), "compteur": guard.get("compteur")})
+    key = lambda x: x.get("heure") or ""  # noqa: E731
+    lit = max((x for x in cands if x.get("litres") is not None), key=key, default=None)
+    cpt = max((x for x in cands if x.get("compteur") is not None), key=key, default=None)
+    label = lambda x: (SRC_GUARD if x["type"] == "gardien" else SRC_REFUEL) if x else None  # noqa: E731
+    return {"litres": lit["litres"] if lit else None, "compteur": cpt["compteur"] if cpt else None, "source": label(lit), "source_compteur": label(cpt),
+            "releve": lit, "releve_compteur": cpt, "nb_releves": len(cands),
+            "ecartes": [x["motif"] for x in (refuels or []) if x.get("type") == "ecarte"] or None}
+
+
+def refuel_double_count(r: dict, counted: dict) -> None:
+    """Le stock retenu est un niveau APRÈS refueling : ce refueling est aligné sur le relevé pour ne pas être compté deux fois.
+      - relevé initial : refueling déjà dans le stock initial → retiré des entrées EYDON / CARTE TOTAL de la période ;
+      - relevé final : refueling dans le stock final → ajouté aux entrées s'il n'y est pas (quantité intégrée / ajoutée,
+        ou approuvée si non clôturé)."""
+    rv = r.get("ravitaillement") or {}
+    corr = []
+    for bloc, quand in (("stock_initial_sources", "initial"), ("stock_final_sources", "final")):
+        b = r.get(bloc) or {}
+        x = (b.get("releve_enoc") or {}).get("releve") or {}
+        if b.get("source") != SRC_REFUEL or x.get("type") not in ("apres", "apres_estime"):
+            continue
+        key = "carte_total_l" if x.get("famille") == "TOTAL_CARD" else "eydon_l"
+        if rv.get(key) is None:
+            continue
+        deja = counted.get(x.get("mouvement"))
+        if quand == "initial" and deja is not None:
+            delta = -deja
+        elif quand == "final" and deja is None and x.get("quantite_l") is not None:
+            delta = x["quantite_l"]
+        else:
+            continue
+        rv[key] = round(rv[key] + delta, 3)
+        corr.append({"colonne": key, "ref": x.get("ref"), "delta_l": delta, "releve": quand,
+                     "motif": (f"{x.get('ref')} : {abs(delta):g} L déjà compris dans le stock initial (niveau après refueling) : retiré "
+                               "des entrées de la période") if delta < 0 else
+                              (f"{x.get('ref')} : {delta:g} L compris dans le stock final (niveau après refueling"
+                               f"{', estimé non clôturé' if x.get('type') == 'apres_estime' else ''}) : ajouté aux entrées de la période")})
+    rv["corrections_refueling"] = corr or None
+
+
 def _fms_reliabilities(pairs, fetch: bool = True):
     vals, err, _ = _points(PREFIX_FIAB, _fetch_fms_reliability, pairs, fetch)
     return vals, err
@@ -455,21 +603,25 @@ def ravitaillement(rows: list[dict]) -> None:
         if d0 and d1 and d1 >= d0:
             bounds[r["site_id"]] = (at(d0), at(d1))
     tot = {sid: dict.fromkeys(RAV_KEYS, 0.0) | {"n": 0} for sid in bounds}
+    counted: dict = {}   # mouvement ENOC qualifié (id) → quantité comptée dans les entrées de la période
     if bounds:
         lo, hi = min(b[0] for b in bounds.values()), max(b[1] for b in bounds.values())
         sites = list(bounds)
 
-        def add(sid, when, key, qty):
+        def add(sid, when, key, qty, pk=None):
             t0, t1 = bounds.get(sid) or (None, None)
             if t0 and when and t0 < when <= t1 and qty is not None:
                 tot[sid][key] += abs(float(qty))
                 tot[sid]["n"] += 1
+                if pk is not None:
+                    counted[pk] = abs(float(qty))
 
         # Livraisons (EYDON / Carte Total) : mouvements ENOC qualifiés et intégrés, comme le bilan
-        for sid, acc, real, fam, qty in (EQ.objects.filter(site_id_resolved__in=sites, integration_status="INTEGRE")
-                                         .exclude(type_family="PONCTION")
-                                         .values_list("site_id_resolved", "accounting_at", "actual_operation_at", "type_family", "integrated_quantity_l")):
-            add(sid, acc or real, "carte_total_l" if fam == "TOTAL_CARD" else "eydon_l", qty)
+        for pk, sid, acc, real, fam, qty in (EQ.objects.filter(site_id_resolved__in=sites, integration_status="INTEGRE")
+                                             .exclude(type_family="PONCTION")
+                                             .values_list("pk", "site_id_resolved", "accounting_at", "actual_operation_at", "type_family",
+                                                          "integrated_quantity_l")):
+            add(sid, acc or real, "carte_total_l" if fam == "TOTAL_CARD" else "eydon_l", qty, pk)
         # Ponctions (Ajout / Retrait), vols, vidanges : registre des mouvements ENOC retenus, jamais rejetés
         unbalanced = {b["transfer_id"] for b in check_transfer_balance()}
         for sid, mtype, when, qty, impact, tid in (MV.objects.filter(source_type="ENOC", site_id__in=sites, movement_type__in=list(ENOC_MOVE_KEY),
@@ -487,6 +639,7 @@ def ravitaillement(rows: list[dict]) -> None:
                                "debut": d0.isoformat() if d0 else None, "fin": d1.isoformat() if d1 else None,
                                # « Date de Relevé Finale » telle qu'écrite dans la ligne du fichier de clôture (contrôle) ; vide si absente
                                "date_finale_fichier": _file_final_date(r, details)}
+    return counted
 
 
 CLOSING_LOSS_KEYS = {"vole_closing_l": "vole_l", "vidange_closing_l": "vidange_l"}
@@ -1183,7 +1336,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
     grid = {sid.upper(): g for sid, g in INV.objects.filter(site_id__in=ids).values_list("site_id", "grid_supply")}
     lines = _file_line_values(rows)
     pairs = row_pairs(rows, lines)
-    ravitaillement(rows)
+    counted = ravitaillement(rows)
     ravitaillement_closing(rows, lines)   # qtés volée / vidangée du fichier de clôture (affichage, hors calcul de variation)
     runtimes = _fms_runtimes(rows, lines)
     _closing_ge = closing_genset_types(lines)   # type de GE lu sur la ligne du fichier de clôture du mois (2ᵉ source)
@@ -1204,6 +1357,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
 
     ge = G.sites_info((r["site_id"] for r in rows), _closing_ge)   # Base GE en direct (dernier fichier importé) + sources en cache
     guards, gerr = _guard_readings(pairs, fetch)
+    refuels = _refuel_readings(pairs)   # niveaux avant / après refueling (copie ENOC en base)
     sf, err = _snowflake_points(pairs, fetch)
     fiab, ferr = _fms_reliabilities(pairs, fetch)   # affichage seulement : n'entre dans aucun calcul
     err = " ".join(m for m in (err, gerr, ferr) if m) or None
@@ -1223,20 +1377,20 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
                          and str(d or "") == str(_day(r["stock"].get("date_initial")) or "") else None))
         if _custom(r):
             terrain = None   # période personnalisée : aucun relevé de terrain (le fichier n'en a qu'aux dates de clôture)
-        g = guards.get((r["site_id"], d), {}) if d else {}
+        g = enoc_reading(guards.get((r["site_id"], d)), refuels.get((r["site_id"], d))) if d else {}
         p = sf.get((r["site_id"], d), {}) if d else {}
         fms, idx = p.get("niveau_l"), p.get("index_h")
         retenue, src = (fms, SRC_FMS) if fms is not None else ((terrain, SRC_TERRAIN) if terrain is not None else (None, None))
         if _custom(r):   # période personnalisée : FMS, sinon relevé de gardien ENOC du jour, sinon n.d.
-            retenue, src = _first_of((fms, SRC_FMS), (g.get("litres"), SRC_GUARD))
+            retenue, src = _first_of((fms, SRC_FMS), (g.get("litres"), g.get("source")))
         line = (lines.get(r["site_id"]) or {}).get("ini") or {}
         cpt_terrain = _f(line.get("compteur_terrain_initial_h"))
         # ordre : Index Compteur FMS → Société de gardiennage → relevé de terrain du fichier de clôture
-        cpt, csrc = _first_of((idx, SRC_INDEX_FMS), (g.get("compteur"), SRC_GUARD), (cpt_terrain, SRC_TERRAIN))
+        cpt, csrc = _first_of((idx, SRC_INDEX_FMS), (g.get("compteur"), g.get("source_compteur")), (cpt_terrain, SRC_TERRAIN))
         r["stock_initial_sources"] = {
             "date": d.isoformat() if d else None, "terrain_l": terrain, "gardiennage_l": g.get("litres"), "fms_l": fms,
             "retenue_l": retenue, "source": src, "compteur_terrain_h": cpt_terrain, "compteur_gardiennage_h": g.get("compteur"), "compteur_fms_h": idx,
-            "compteur_retenu_h": cpt, "source_compteur": csrc,
+            "compteur_retenu_h": cpt, "source_compteur": csrc, "releve_enoc": _releve_detail(g),
             **_fiab_fields(fiab, r["site_id"], d),
         }
         # Bloc « ESTIMATION CONSOMMATION FUEL THÉORIQUE » : fabricant / type de GE (Snowflake, sinon ENOC)
@@ -1294,19 +1448,21 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
         # Bloc « DONNÉES DE STOCK FINAL », à la Date de Relevé Finale de la ligne du fichier (seule date retenue ; absente → n.d.)
         line = (lines.get(r["site_id"]) or {}).get("fin") or {}
         df = _day((line.get("periode") or [None, None])[1])   # Date de Relevé Finale du fichier (absente → n.d.)
-        gf = guards.get((r["site_id"], df), {}) if df else {}
+        gf = enoc_reading(guards.get((r["site_id"], df)), refuels.get((r["site_id"], df))) if df else {}
         pf = sf.get((r["site_id"], df), {}) if df else {}
         # quantité de terrain : colonne du fichier (Output App Fuel « relevé de terrain », Closing « Qtité laissée à la date du relevé »)
         terrain_f = _f(line.get("stock_terrain_final_l") if line.get("stock_terrain_final_l") is not None
                        else (line.get("stock_final_l") if "stock_initial_l" in line else None))   # ancien contexte Closing
         cpt_terrain_f = _f(line.get("compteur_terrain_final_h"))
         # ordre (quantité ET compteur) : Fuel Sensor / Index FMS → Société de gardiennage → relevé de terrain du fichier
-        ret_f, src_f = _first_of((pf.get("niveau_l"), SRC_FMS), (gf.get("litres"), SRC_GUARD), (terrain_f, SRC_TERRAIN))
-        cpt_f, csrc_f = _first_of((pf.get("index_h"), SRC_INDEX_FMS), (gf.get("compteur"), SRC_GUARD), (cpt_terrain_f, SRC_TERRAIN))
+        ret_f, src_f = _first_of((pf.get("niveau_l"), SRC_FMS), (gf.get("litres"), gf.get("source")), (terrain_f, SRC_TERRAIN))
+        cpt_f, csrc_f = _first_of((pf.get("index_h"), SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),
+                                  (cpt_terrain_f, SRC_TERRAIN))
         r["stock_final_sources"] = {
             "date": df.isoformat() if df else None, "terrain_l": terrain_f, "gardiennage_l": gf.get("litres"), "fms_l": pf.get("niveau_l"),
             "retenue_l": ret_f, "source": src_f, "compteur_terrain_h": cpt_terrain_f, "compteur_gardiennage_h": gf.get("compteur"),
             "compteur_fms_h": pf.get("index_h"), "compteur_retenu_h": cpt_f, "source_compteur": csrc_f,
+            "releve_enoc": _releve_detail(gf),
             **_fiab_fields(fiab, r["site_id"], df),
         }
         # Temps de marche GE (Index Compteur FMS) = compteur FMS à la date finale − compteur FMS à la date initiale
@@ -1322,6 +1478,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
         e.update(retained_runtime(e))
         e.update(theoretical_conso(e))
         e.update(retained_estimation(e))
+        refuel_double_count(r, counted or {})   # niveau après refueling retenu : refueling aligné sur le relevé
         r["analyse_variation"] = stock_vs_theoretical(r, seuil)
         r["analyse_mensuelle"] = monthly_analysis(r, lines)
     return err
@@ -1330,6 +1487,17 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None) -> st
 # Visibilité de chaque source de temps de marche GE sur la période d'observation (décision du 26/11/2026) : seule une
 # source vue sur PLUS de 50 % de la période entre dans le choix du temps de marche retenu.
 TM_VISIBILITE_MIN_PCT = 50.0
+
+
+def _releve_detail(g: dict) -> dict | None:
+    """Détail du relevé ENOC affiché au survol de la colonne « Société de gardiennage / Refueling ENOC »."""
+    if not g or (g.get("litres") is None and g.get("compteur") is None and not g.get("ecartes")):
+        return None
+    keep = ("type", "heure", "ref", "quantite_l", "famille", "mouvement")
+    return {"source": g.get("source"), "releve": {k: (g.get("releve") or {}).get(k) for k in keep} if g.get("releve") else None,
+            "source_compteur": g.get("source_compteur"),
+            "releve_compteur": {k: (g.get("releve_compteur") or {}).get(k) for k in keep} if g.get("releve_compteur") else None,
+            "nb_releves": g.get("nb_releves"), "ecartes": g.get("ecartes")}
 
 
 def _fiab_fields(fiab: dict, site: str, d: date | None) -> dict:
