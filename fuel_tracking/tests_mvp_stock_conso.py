@@ -2756,6 +2756,22 @@ class MonthlyAnalysisTests(MvpBase):
         self.assertEqual((a["mois_n1_libelle"], a["jours_n1"]), ("SEPTEMBRE 2026", 32))
         self.assertEqual(a["equivalent_n1_l"], 620.0)               # 640 ÷ 32 × 31
         self.assertEqual(a["delta_l"], 0.0)
+        self.assertEqual((a["alerte"], a["seuil_alerte_l"]), ("Conforme", 200.0))
+
+    def test_alerte_app_fuel_seuil_200(self):
+        """Consigne du fichier Output App Fuel (colonne CB) : vert si −200 < Delta < 200 L, rouge si ≥ 200 L ou ≤ −200 L."""
+        from fuel_tracking.services import stock_initial_sources as S
+
+        al = lambda d: S.monthly_alert(d, 1000.0, 1000.0 - d, "OCTOBRE 2026", "SEPTEMBRE 2026")[0]  # noqa: E731
+        self.assertEqual([al(x) for x in (0.0, 199.99, -199.99, 200.0, -200.0, 1688.48, -993.69)],
+                         ["Conforme", "Conforme", "Conforme", "En écart", "En écart", "En écart", "En écart"])
+        _, motif, detail = S.monthly_alert(250.0, 1250.0, 1000.0, "OCTOBRE 2026", "SEPTEMBRE 2026")
+        self.assertEqual(motif, "écart 250 L ≥ seuil 200 L (Delta octobre 2026 Vs septembre 2026)")
+        self.assertIn("supérieure de 250 L", detail)
+        self.assertIn("inférieure de 300 L", S.monthly_alert(-300.0, 700.0, 1000.0, "OCTOBRE 2026", "SEPTEMBRE 2026")[2])
+        # variation de stock négative : prioritaire ; Delta absent : pas d'alerte (jamais « Conforme » par défaut)
+        self.assertEqual(S.monthly_alert(-50.0, -620.0, 570.0, "OCTOBRE 2026", "SEPTEMBRE 2026", var=-620.0)[0], "Variation négative")
+        self.assertEqual(S.monthly_alert(None, None, 570.0, "OCTOBRE 2026", "SEPTEMBRE 2026"), (None, None, None))
 
     def test_absent_jamais_zero(self):
         from fuel_tracking.services import stock_initial_sources as S
@@ -2768,6 +2784,8 @@ class MonthlyAnalysisTests(MvpBase):
         self.assertEqual(a["equivalent_n1_motif"], "aucune ligne de closing de septembre 2026 pour ce site")
         self.assertIsNone(a["delta_l"])
         self.assertIn("équivalent N-1 n.d.", a["delta_motif"])
+        self.assertIsNone(a["alerte"])
+        self.assertTrue(a["alerte_detail"].startswith("Calcul impossible : "))
         lines["S_1"]["n1"] = {"periode": ["2026-08-30", "2026-10-01"], "conso_closing_l": None}
         self.assertEqual(S.monthly_analysis(self.row(), lines)["equivalent_n1_motif"],
                          "Qtité cons considérée vide dans le fichier de closing N-1")
