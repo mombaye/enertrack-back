@@ -35,6 +35,17 @@ def fuel_stock_sites_between(d_start: date, d_end: date) -> set[str]:
     return out
 
 
+FACT_FIELDS = [f.name for f in FuelSiteDailyFacts._meta.concrete_fields if not f.primary_key]
+
+
+def unique_facts(facts: list[dict]) -> tuple[list[dict], int]:
+    """Une ligne par (data_id, date) : la dernière occurrence est retenue ; (lignes, nombre de doublons écartés)."""
+    by = {}
+    for f in facts:
+        by[(f["data_id"], f["date"])] = f
+    return list(by.values()), len(facts) - len(by)
+
+
 class Command(BaseCommand):
     help = "Synchronise les faits journaliers Snowflake nécessaires au calcul CPH (lecture seule)."
 
@@ -102,13 +113,21 @@ class Command(BaseCommand):
                              f"({time.monotonic() - t:.0f} s)")
                     if dry:
                         continue
+                    objs, dup = unique_facts(facts)
+                    if dup:
+                        warnings.append(f"{w_start} → {w_end} : {dup} ligne(s) site/jour en double dans Snowflake, "
+                                        "dernière occurrence retenue")
                     objs = [FuelSiteDailyFacts(country=country, site_id=site_by_data_id[f["data_id"]],
-                                               synced_at=timezone.now(), **f) for f in facts]
+                                               synced_at=timezone.now(), **f) for f in objs]
                     with transaction.atomic():
                         FuelSiteDailyFacts.objects.filter(
                             country=country, data_id__in=list(site_by_data_id), date__gte=w_start, date__lte=w_end,
                         ).delete()
-                        FuelSiteDailyFacts.objects.bulk_create(objs, batch_size=2000)
+                        # Écriture idempotente : une autre synchro (tâche planifiée, ou synchro à la demande lancée par
+                        # l'affichage d'un site) peut écrire les mêmes jours en même temps → mise à jour, jamais d'échec.
+                        FuelSiteDailyFacts.objects.bulk_create(
+                            objs, batch_size=2000, update_conflicts=True, unique_fields=["country", "data_id", "date"],
+                            update_fields=[f for f in FACT_FIELDS if f not in ("country", "data_id", "date")])
                     written += len(objs)
         except Exception as e:
             if run:

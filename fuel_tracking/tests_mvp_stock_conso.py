@@ -2278,6 +2278,34 @@ class SyncDailyFactsPerimeterTests(TestCase):
         self.assertEqual(sorted(c.args[0] for c in fs.call_args_list), ["2026-09", "2026-10"])
         self.assertIn("1 avec GE dans l'inventaire + 1 avec stock", out.getvalue())
 
+    def test_ecriture_idempotente_doublons_et_synchro_concurrente(self):
+        """Ligne en double dans Snowflake, ou même jour écrit par une autre synchro pendant la lecture (2026-12-01,
+        UniqueViolation uniq_fuel_daily_facts_key) : la synchro aboutit, une ligne par (pays, DATA_ID, jour)."""
+        from io import StringIO
+        from unittest import mock
+
+        from django.core.management import call_command
+
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+
+        inv = [{"data_id": 1, "site_id": "GE_1", "site_name": None, "grid_supply": None, "dg_count": 1}]
+        d = date(2026, 10, 29)
+
+        def facts(ids, *a, **k):
+            # une autre synchro écrit le même jour pendant la lecture Snowflake (après le DELETE de cette fenêtre)
+            F.objects.create(country="Senegal", data_id=1, site_id="GE_1", date=d, synced_at=timezone.now(), dg_on_runtime_h=1)
+            return [{"data_id": 1, "date": d, "dg_on_runtime_h": 2}, {"data_id": 1, "date": d, "dg_on_runtime_h": 3}]
+
+        with mock.patch("fuel_tracking.services.fuel_daily_facts_snowflake.fetch_inventory", return_value=inv), \
+                mock.patch("fuel_tracking.services.fuel_daily_facts_snowflake.fetch_daily_facts", side_effect=facts), \
+                mock.patch("fuel_tracking.services.conso_comparison.fuel_stock_sites", return_value=set()), \
+                mock.patch("fuel_tracking.services.conso_comparison.base_ge_sites", return_value=set()), \
+                mock.patch.object(type(F.objects.filter(pk=0)), "delete", lambda self: (0, {})):   # DELETE sans effet : ligne concurrente gardée
+            out = StringIO()
+            call_command("sync_fuel_daily_facts", start=d, end=d, country="Senegal", stdout=out)
+        self.assertEqual(list(F.objects.values_list("data_id", "date", "dg_on_runtime_h")), [(1, d, 3)])
+        self.assertIn("1 ligne(s) site/jour en double dans Snowflake", out.getvalue())
+
     def test_sites_du_fichier_base_ge_synchronises(self):
         from io import StringIO
         from unittest import mock
