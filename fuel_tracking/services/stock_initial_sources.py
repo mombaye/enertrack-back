@@ -1052,6 +1052,70 @@ def monthly_analysis(r: dict, lines: dict, seuil: str | None = None) -> dict:
             "equivalent_n1_l": eq, "equivalent_n1_motif": eq_motif, "delta_l": delta, "delta_motif": delta_motif}
 
 
+def _stock_at_month_edge(stock, d: date | None, edge: date, rate, rate_motif: str, quoi: str, date_lib: str, taux_lib: str) -> dict:
+    """Stock retenu à la date de relevé ``d`` ramené à la date ``edge`` (veille du 1er jour, ou dernier jour du mois) :
+    stock − taux (L/j) × jours entre le relevé et ``edge`` (0 si le relevé est le jour même ou après), plancher 0 L.
+    Taux nécessaire mais absent : n.d. avec la raison (jamais un taux de 0 L/j)."""
+    out = _stock_at_month_edge_calc(stock, d, edge, rate, rate_motif, quoi, date_lib, taux_lib)
+    return {**out, "releve_l": None if stock is None else round(stock, 3), "date_releve": d.isoformat() if d else None,
+            "date_estimee": edge.isoformat(), "taux_lib": taux_lib}
+
+
+def _stock_at_month_edge_calc(stock, d, edge, rate, rate_motif, quoi, date_lib, taux_lib) -> dict:
+    lib = edge.strftime("%d/%m/%Y")
+    if stock is None:
+        return {"l": None, "motif": f"{quoi} n.d.", "jours": None, "taux": None, "calcul": None, "plancher": False}
+    if d is None:
+        return {"l": None, "motif": f"{date_lib} absente", "jours": None, "taux": None, "calcul": None, "plancher": False}
+    j = max(0, (edge - d).days)
+    if j == 0:
+        return {"l": round(stock, 3), "motif": None, "jours": 0, "taux": None, "plancher": False,
+                "calcul": f"{quoi} du {d:%d/%m/%Y} ({_l0(stock)}) repris tel quel : relevé "
+                          + ("du jour même" if d == edge else f"postérieur au {lib}") + ", aucun ajustement"}
+    if rate is None:
+        return {"l": None, "motif": f"{taux_lib} n.d. ({rate_motif}) : stock du {d:%d/%m/%Y} non ramené au {lib} ({j} j)",
+                "jours": j, "taux": None, "calcul": None, "plancher": False}
+    brut = stock - rate * j
+    return {"l": round(max(0.0, brut), 3), "motif": None, "jours": j, "taux": round(rate, 3), "plancher": brut < 0,
+            "calcul": f"{quoi} du {d:%d/%m/%Y} ({_l0(stock)}) − {taux_lib} {rate:.2f} L/j × {j} j (jusqu'au {lib}) = {_l0(brut)}"
+                      + (" → plancher 0 L" if brut < 0 else "")}
+
+
+def stock_estimate(r: dict, lines: dict) -> dict:
+    """Bloc « ESTIMATION STOCK FUEL » (fichier Output App Fuel d'Ops, colonnes CJ / CK — règle reconstituée sur les 3 408
+    lignes du fichier d'octobre 2026, aucun écart sur CJ) :
+      - stock_debut_mois_l (Estimation Qté laissée au premier jour du mois) = Qtité laissée retenue initiale
+        − conso moyenne journalière du mois N-1 (Qtité cons considérée N-1 ÷ ses jours) × jours entre la Date de Relevé
+        Initiale et le dernier jour du mois N-1 ; relevé le dernier jour de N-1 ou après : stock initial tel quel ;
+      - stock_fin_mois_l (Estimation Qté laissée au dernier jour du mois) = Qtité laissée retenue finale
+        − Conso Moyenne sur la période [L/jr] × jours entre la Date de Relevé Finale et le dernier jour du mois N ;
+        relevé le dernier jour ou après : stock final tel quel ;
+      - plancher 0 L dans les deux cas (comme le fichier), signalé ;
+      - taux nécessaire mais n.d. : n.d. avec la raison (le fichier d'Ops compte alors 0 L/j)."""
+    m = period_month(r)
+    if m is None:
+        nd = {"stock_debut_mois_l": None, "stock_fin_mois_l": None}
+        return {**nd, "stock_debut_motif": "mois de la période n.d.", "stock_fin_motif": "mois de la période n.d."}
+    d0, d1 = file_dates(r, lines)
+    am = r.get("analyse_mensuelle") or {}
+    c1, j1 = _f(am.get("conso_n1_l")), am.get("jours_n1")
+    t1 = c1 / j1 if c1 is not None and j1 else None
+    t1_motif = am.get("equivalent_n1_motif") or "conso du mois N-1 n.d."
+    veille = m - timedelta(days=1)
+    fin_mois = m.replace(day=month_days(m))
+    a = _stock_at_month_edge(_f((r.get("stock_initial_sources") or {}).get("retenue_l")), d0, veille, t1, t1_motif,
+                             "Stock initial retenu", "Date de Relevé Initiale", f"conso moyenne {month_label(veille).lower()}")
+    b = _stock_at_month_edge(_f((r.get("stock_final_sources") or {}).get("retenue_l")), d1, fin_mois, _f(am.get("conso_moyenne_l_j")),
+                             am.get("conso_moyenne_motif") or "conso moyenne n.d.", "Stock final retenu", "Date de Relevé Finale",
+                             "Conso Moyenne sur la période")
+    return {"mois_n_libelle": month_label(m), "date_debut_mois": m.isoformat(), "date_fin_mois": fin_mois.isoformat(),
+            "stock_debut_mois_l": a["l"], "stock_debut_motif": a["motif"], "stock_debut_calcul": a["calcul"],
+            "stock_debut_jours": a["jours"], "stock_debut_taux_l_j": a["taux"], "stock_debut_plancher": a["plancher"],
+            "stock_fin_mois_l": b["l"], "stock_fin_motif": b["motif"], "stock_fin_calcul": b["calcul"],
+            "stock_fin_jours": b["jours"], "stock_fin_taux_l_j": b["taux"], "stock_fin_plancher": b["plancher"],
+            **{f"{k}_{x}": o[x] for k, o in (("stock_debut", a), ("stock_fin", b)) for x in ("releve_l", "date_releve", "date_estimee", "taux_lib")}}
+
+
 def closing_genset_types(lines: dict) -> dict:
     """site → (fabricant, type de GE, source affichée) lus sur la ligne du fichier de clôture de la période du tableau
     (jamais celle d'un autre mois). Ligne sans type : site absent (le type vient alors d'ENOC / Snowflake)."""
@@ -1862,6 +1926,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
 
             tsf[mk] = (*targets_sf(mk), targets_for(mk))
         r["analyse_target"] = target_analysis(r, lines, *tsf[mk], seuil=seuil_target)
+        r["estimation_stock"] = stock_estimate(r, lines)
     return err
 
 
@@ -2001,6 +2066,7 @@ TOTAL_FIELDS = {
     "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l"),
     "analyse_mensuelle": ("conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l"),
     "analyse_target": ("target_l_j", "target_mois_l", "estimation_mois_l", "delta_l"),
+    "estimation_stock": ("stock_debut_mois_l", "stock_fin_mois_l"),
 }
 # Colonnes texte : « total » = nombre de sites renseignés (case vide / « n.d. » non comptée)
 TOTAL_COUNTS = {"estimation_theorique": ("fabricant_ge", "type_ge", "source_ge", "tm_source", "p_retenue_source")}

@@ -3013,6 +3013,53 @@ class TargetCalcTests(SimpleTestCase):
 
 
 
+class StockEstimateTests(SimpleTestCase):
+    """ESTIMATION STOCK FUEL (fichier Output App Fuel, colonnes CJ / CK) : valeurs de lignes réelles du fichier d'octobre 2026."""
+
+    @staticmethod
+    def row(ini, d0, fin, d1, moy, c1=None, j1=None, n1_motif=None, moy_motif=None):
+        r = {"site_id": "S1", "stock": {}, "periode": {"debut": "2026-10-01", "fin": "2026-10-31"},
+             "stock_initial_sources": {"retenue_l": ini}, "stock_final_sources": {"retenue_l": fin},
+             "analyse_mensuelle": {"conso_moyenne_l_j": moy, "conso_moyenne_motif": moy_motif, "conso_n1_l": c1, "jours_n1": j1,
+                                   "equivalent_n1_motif": n1_motif}}
+        return r, {"S1": {"fin": {"periode": [d0, d1]}}}
+
+    def test_lignes_du_fichier_ops(self):
+        from fuel_tracking.services.stock_initial_sources import stock_estimate as E
+
+        # ligne 15 : relevé initial le 05/10 (après le 1er) → tel quel ; final le 30/10 → − 55,44 × 1 j
+        o = E(*self.row(1087.9721, "2026-10-05", 70.78, "2026-10-30", 55.43638))
+        self.assertEqual(o["stock_debut_mois_l"], 1087.972)
+        self.assertAlmostEqual(o["stock_fin_mois_l"], 15.346, places=2)                 # CK fichier : 15,35
+        self.assertIn("55.44 L/j × 1 j", o["stock_fin_calcul"])
+        # ligne 16 : initial le 27/09 → − conso N-1 (9,9649 ÷ 31 L/j) × 3 j ; final le 28/10 → − 41,31 × 3 j
+        o = E(*self.row(645.0, "2026-09-27", 2134.35, "2026-10-28", 41.31134, c1=9.964906, j1=31))
+        self.assertAlmostEqual(o["stock_debut_mois_l"], 644.036, places=2)              # CJ fichier : 644,04
+        self.assertAlmostEqual(o["stock_fin_mois_l"], 2010.416, places=1)               # CK fichier : 2 010,41
+        self.assertEqual((o["stock_debut_jours"], o["stock_fin_jours"]), (3, 3))
+        self.assertEqual((o["stock_debut_releve_l"], o["stock_debut_date_releve"], o["stock_debut_date_estimee"], o["stock_fin_date_estimee"]),
+                         (645.0, "2026-09-27", "2026-09-30", "2026-10-31"))
+        # ligne 17 : initial le 30/09 → tel quel ; final le 03/11 (après la fin du mois) → tel quel
+        o = E(*self.row(200.0, "2026-09-30", 159.84, "2026-11-03", 36.48))
+        self.assertEqual((o["stock_debut_mois_l"], o["stock_fin_mois_l"]), (200.0, 159.84))
+        self.assertIn("postérieur au 31/10/2026", o["stock_fin_calcul"])
+
+    def test_plancher_et_absents(self):
+        from fuel_tracking.services.stock_initial_sources import stock_estimate as E
+
+        o = E(*self.row(100.0, "2026-09-30", 20.0, "2026-10-25", 10.0))
+        self.assertEqual((o["stock_fin_mois_l"], o["stock_fin_plancher"]), (0.0, True))   # 20 − 60 → 0 L, signalé
+        self.assertIn("plancher 0 L", o["stock_fin_calcul"])
+        o = E(*self.row(100.0, "2026-09-24", None, "2026-10-25", None, n1_motif="aucune ligne de closing de septembre 2026",
+                        moy_motif="variation de stock n.d."))
+        self.assertIsNone(o["stock_debut_mois_l"])                                         # jamais un taux de 0 L/j
+        self.assertIn("aucune ligne de closing de septembre 2026", o["stock_debut_motif"])
+        self.assertEqual((o["stock_fin_mois_l"], o["stock_fin_motif"]), (None, "Stock final retenu n.d."))
+        o = E(*self.row(100.0, None, 50.0, "2026-10-31", None))
+        self.assertEqual(o["stock_debut_motif"], "Date de Relevé Initiale absente")
+        self.assertEqual(o["stock_fin_mois_l"], 50.0)                                      # relevé le 31 : pas besoin du taux
+
+
 class NewTargetSenegalTests(SimpleTestCase):
     """Onglet « New Target Senegal » : prioritaire même sans redevance fuel (décision du 01/12/2026), ÷ 12."""
 
