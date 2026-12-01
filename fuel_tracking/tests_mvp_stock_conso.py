@@ -3727,6 +3727,42 @@ class AuditVariationStockTests(SimpleTestCase):
             self.assertEqual([(ws.cell(i, 1).value, ws.cell(i, 5).value) for i in (2, 3)], [("T1", "En écart"), ("T2", "Cohérent")])
             self.assertEqual(ws.max_row, 3)
 
+    def test_comparaison_avec_audit_precedent(self):
+        import os
+        import tempfile
+
+        import openpyxl
+
+        from fuel_tracking.management.commands.audit_correctifs_conso import compare_section, read_previous, report, write_xlsx
+
+        R = AuditCorrectifsConsoTests.row
+        avant = [R("A", conso_theorique_l=100.0, tm_retenu_h=50.0), R("B", conso_theorique_l=40.0, tm_retenu_h=20.0),
+                 R("GONE", conso_theorique_l=10.0, tm_retenu_h=5.0)]
+        avant[1]["analyse_target"]["target_mois_l"] = None
+        apres = [R("A", conso_theorique_l=120.0, tm_retenu_h=60.0), R("B", conso_theorique_l=40.0, tm_retenu_h=20.0), R("NEW")]
+        apres[0]["analyse_target"]["target_mois_l"] = 150.0
+        with tempfile.TemporaryDirectory() as d:
+            p0, p1 = os.path.join(d, "avant.xlsx"), os.path.join(d, "apres.xlsx")
+            lines, det = report(avant, 1000.0, None)
+            write_xlsx(p0, lines, det)
+            prev = read_previous(p0)
+            self.assertEqual(prev["A"]["target"], 100.0)
+            self.assertIsNone(prev["B"]["target"])
+            lines, det = report(apres, 1000.0, None)
+            more, comp = compare_section(prev, det, "avant.xlsx")
+            by = {c["site_id"]: c for c in comp}
+            self.assertEqual((by["A"]["changement_target"], by["A"]["ecart_target_l"], by["A"]["ecart_conso_l"]), ("Hausse", 50.0, 20.0))
+            self.assertEqual(by["B"]["changement_target"], "Gagne une valeur")
+            self.assertEqual((by["NEW"]["presence"], by["GONE"]["presence"]), ("Nouveau site", "Absent maintenant"))
+            self.assertEqual(by["NEW"]["changement_conso"], "Toujours n.d.")          # n.d. des deux côtés : jamais 0
+            txt = "\n".join(more)
+            self.assertIn("-- 6. Comparaison avec l'audit précédent (avant.xlsx) --", txt)
+            self.assertIn("Target du mois : 2 site(s), 200 L → 3 site(s), 350 L (écart 150 L)", txt)
+            write_xlsx(p1, lines + more, det, comp)
+            wb = openpyxl.load_workbook(p1)
+            self.assertEqual(wb.sheetnames[1], "Comparaison")
+            self.assertEqual(wb["Comparaison"].max_row, 5)
+
     def test_excel_onglet_variation_negative(self):
         import os
         import tempfile

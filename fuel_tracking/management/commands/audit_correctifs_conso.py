@@ -313,7 +313,79 @@ XLSX_NEG = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "r
             ("Conso Fuel Sensor (L)", "conso_fuel_sensor_l"), ("Conso théorique (L)", "conso_theorique_l"))
 
 
-def write_xlsx(path: str, lines: list[str], det: list[dict]) -> None:
+def read_previous(path: str) -> dict[str, dict]:
+    """Onglet « Par site » d'un audit précédent (même commande) : site → target, source du target, conso théorique, catégorie.
+    La ligne d'en-tête est celle qui contient « Site ID » (une ligne de sous-totaux peut la précéder)."""
+    import openpyxl
+
+    ws = openpyxl.load_workbook(path, read_only=True, data_only=True)["Par site"]
+    rows = list(ws.iter_rows(values_only=True))
+    hi = next(i for i, r in enumerate(rows[:10]) if r and "Site ID" in r)
+    ix: dict = {}
+    for i, h in enumerate(rows[hi]):
+        if h:
+            ix.setdefault(h, i)   # première colonne de ce nom (des colonnes ajoutées à la main peuvent reprendre un en-tête)
+    num = lambda v: float(v) if isinstance(v, (int, float)) else None  # noqa: E731
+    out = {}
+    for r in rows[hi + 1:]:
+        if not r or not r[ix["Site ID"]]:
+            continue
+        out[str(r[ix["Site ID"]]).strip().upper()] = {
+            "target": num(r[ix["Target du mois (L)"]]), "source": r[ix["Source du target"]],
+            "conso": num(r[ix["Conso théorique (L)"]]), "categorie": r[ix["Catégorie"]]}
+    return out
+
+
+def _change(a, b) -> str:
+    if a is None and b is None:
+        return "Toujours n.d."
+    if a is None:
+        return "Gagne une valeur"
+    if b is None:
+        return "Perd sa valeur"
+    if abs(b - a) <= 0.01:
+        return "Inchangé"
+    return "Hausse" if b > a else "Baisse"
+
+
+def compare_section(prev: dict[str, dict], det: list[dict], name: str) -> tuple[list[str], list[dict]]:
+    """Section 6 et onglet « Comparaison » : chaque site de l'audit précédent et de celui-ci, target et conso théorique
+    avant / maintenant. Aucune valeur n'est complétée : absent d'un côté = n.d."""
+    now = {d["site_id"].upper(): d for d in det}
+    comp = []
+    for sid in sorted(set(prev) | set(now)):
+        a, d = prev.get(sid) or {}, now.get(sid) or {}
+        ta, tb = a.get("target"), d.get("target_mois_l")
+        ca, cb = a.get("conso"), d.get("conso_theorique_l")
+        comp.append({"site_id": sid, "site_name": d.get("site_name"), "region": d.get("region"),
+                     "presence": "Dans les deux audits" if a and d else ("Nouveau site" if d else "Absent maintenant"),
+                     "target_avant_l": ta, "source_avant": a.get("source"), "target_l": tb, "source": d.get("target_source"),
+                     "ecart_target_l": None if ta is None and tb is None else round((tb or 0) - (ta or 0), 3),
+                     "changement_target": _change(ta, tb), "conso_avant_l": ca, "conso_l": cb,
+                     "ecart_conso_l": None if ca is None and cb is None else round((cb or 0) - (ca or 0), 3),
+                     "changement_conso": _change(ca, cb), "categorie_avant": a.get("categorie"), "categorie": d.get("categorie")})
+    tot = lambda k: sum(c[k] or 0 for c in comp)  # noqa: E731
+    cnt = lambda k: sum(1 for c in comp if c[k] is not None)  # noqa: E731
+    out = [f"\n-- 6. Comparaison avec l'audit précédent ({name}) --",
+           "Sites : " + " ; ".join(f"{k} {v}" for k, v in Counter(c["presence"] for c in comp).most_common()),
+           f"Target du mois : {cnt('target_avant_l')} site(s), {_l(tot('target_avant_l'))} → {cnt('target_l')} site(s), "
+           f"{_l(tot('target_l'))} (écart {_l(tot('target_l') - tot('target_avant_l'))})",
+           "  " + " ; ".join(f"{k} {v}" for k, v in Counter(c["changement_target"] for c in comp).most_common()),
+           f"Conso théorique : {cnt('conso_avant_l')} site(s), {_l(tot('conso_avant_l'))} → {cnt('conso_l')} site(s), "
+           f"{_l(tot('conso_l'))} (écart {_l(tot('conso_l') - tot('conso_avant_l'))})",
+           "  " + " ; ".join(f"{k} {v}" for k, v in Counter(c["changement_conso"] for c in comp).most_common())]
+    return out, comp
+
+
+XLSX_COMP = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "region"), ("Présence", "presence"),
+             ("Target avant (L)", "target_avant_l"), ("Source du target avant", "source_avant"), ("Target maintenant (L)", "target_l"),
+             ("Source du target maintenant", "source"), ("Écart target (L)", "ecart_target_l"), ("Changement target", "changement_target"),
+             ("Conso théorique avant (L)", "conso_avant_l"), ("Conso théorique maintenant (L)", "conso_l"),
+             ("Écart conso théorique (L)", "ecart_conso_l"), ("Changement conso théorique", "changement_conso"),
+             ("Catégorie avant", "categorie_avant"), ("Catégorie maintenant", "categorie"))
+
+
+def write_xlsx(path: str, lines: list[str], det: list[dict], comp: list[dict] | None = None) -> None:
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -358,6 +430,17 @@ def write_xlsx(path: str, lines: list[str], det: list[dict]) -> None:
         ws4.column_dimensions[get_column_letter(i)].width = 70 if i == 13 else 16
     ws4.freeze_panes = "B2"
     ws4.auto_filter.ref = ws4.dimensions
+    if comp is not None:
+        ws5 = wb.create_sheet("Comparaison", 1)
+        ws5.append([h for h, _ in XLSX_COMP])
+        for d in sorted(comp, key=lambda d: (-abs(d.get("ecart_target_l") or 0), d["site_id"])):
+            ws5.append([_cell(d.get(k)) for _, k in XLSX_COMP])
+        for i, c in enumerate(ws5[1], start=1):
+            c.fill, c.font = fill, font
+            c.alignment = Alignment(wrap_text=True, vertical="center")
+            ws5.column_dimensions[get_column_letter(i)].width = 34 if i in (6, 8) else 16
+        ws5.freeze_panes = "B2"
+        ws5.auto_filter.ref = ws5.dimensions
     for row in ws.iter_rows():   # sauts de ligne du rapport texte : retirés dans la cellule
         for c in row:
             if isinstance(c.value, str):
@@ -374,8 +457,10 @@ class Command(BaseCommand):
         parser.add_argument("--objectif", type=float, default=80000.0, help="Objectif de conso théorique du mois en litres (défaut 80 000).")
         parser.add_argument("--xlsx", default=None, help="Classeur Excel : Synthèse, Par site, Variation négative, Relevé terrain vs FMS.")
         parser.add_argument("--cache-seul", action="store_true", help="Aucune lecture Snowflake / ENOC : cache et base seulement.")
+        parser.add_argument("--comparer", default=None,
+                            help="Classeur d'un audit précédent (--xlsx) : section 6 et onglet « Comparaison » (target et conso théorique avant / maintenant).")
 
-    def handle(self, *args, mois: str, objectif: float, xlsx: str | None, cache_seul: bool, **opts):
+    def handle(self, *args, mois: str, objectif: float, xlsx: str | None, cache_seul: bool, comparer: str | None = None, **opts):
         from fuel_tracking.services import fuel_targets_calc as TC
         from fuel_tracking.services import stock_initial_sources as S
 
@@ -396,8 +481,14 @@ class Command(BaseCommand):
                                      **{k: s.get(k) for k in ("targets_new", "targets_new_sans_redevance", "targets_kpis",
                                                               "targets_kpis_sans_redevance", "targets_abaque")}}
         lines, det = report(rows, objectif, tb)
+        comp = None
+        if comparer:
+            import os
+
+            more, comp = compare_section(read_previous(comparer), det, os.path.basename(comparer))
+            lines += more
         for line in lines:
             w(line)
         if xlsx:
-            write_xlsx(xlsx, lines, det)
+            write_xlsx(xlsx, lines, det, comp)
             w(f"\nClasseur Excel : {xlsx} ({len(det)} sites)")
