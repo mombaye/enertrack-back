@@ -114,6 +114,24 @@ def _latest_rows() -> tuple[dict, str | None]:
     return out, b.file_name
 
 
+def latest_sites() -> dict[str, str | None]:
+    """Tous les sites du dernier fichier Base GE importé (avec ou sans type de GE) → nom du site du fichier (None si absent).
+    Ces sites font partie du périmètre du Suivi Carburant (le fichier déclare un GE sur chacun) ; vide si aucun fichier."""
+    from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
+
+    b = B.objects.filter(source_type="BASE_GE").exclude(status__in=("REJECTED", "FAILED")).order_by("-received_at").first()
+    if b is None:
+        return {}
+    out: dict[str, str | None] = {}
+    for sid_res, sid_raw, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
+                                  .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
+        key = (sid_res or sid_raw or "").strip().upper()
+        if key and key not in out:
+            nom = (raw or {}).get("nom")
+            out[key] = str(nom).strip() if nom not in (None, "") else None
+    return out
+
+
 def latest_types() -> tuple[dict, str | None]:
     """site → (type de GE, puissance GE kVA du fichier) du dernier fichier Base GE importé ; (valeurs, nom du fichier)."""
     rows, name = _latest_rows()

@@ -1650,6 +1650,37 @@ class BaseGeImportTests(MvpBase):
         self.assertEqual(out["DKR_0001"]["type_ge"], "SDMO - K22")                       # fichier Base GE prioritaire
         self.assertIn("Fichier Base GE (Base GE.xlsx)", out["DKR_0001"]["source_ge"])
 
+    def test_tous_les_sites_du_fichier_affiches(self):
+        """Suivi Carburant : chaque site du fichier Base GE est une ligne du tableau, même sans bilan de stock, sans calcul CPH,
+        absent de Gestion des sites ou « sans GE » selon l'inventaire Snowflake ; valeurs absentes = n.d., jamais 0."""
+        from datetime import date
+
+        from fuel_tracking.models import FuelSiteInventory as INV
+        from fuel_tracking.services import conso_comparison as CC
+        from fuel_tracking.services import stock_import_pipeline as P
+        from fuel_tracking.services import stock_initial_sources as S
+
+        INV.objects.create(country="SN", data_id=7, site_id="SGE_0007", dg_count=0)          # Snowflake : pas de GE
+        INV.objects.create(country="SN", data_id=8, site_id="AUT_0008", dg_count=0)          # hors fichier : reste exclu
+        data = self._xlsx([[None, "Site ID", "NOM", "Type de GE", "Puissance GE (KVA)"],
+                           [None, "BGE_0001", "SITE FICHIER", "SDMO - K22", 22],
+                           [None, "SGE_0007", "SITE SANS GE SF", "SDMO - K33", 33],
+                           [None, "BGE_0003", None, None, None]])                               # type vide : site gardé
+        P.process_bytes(data, "Base_GE_VF6.xlsx", "BASE_GE", origin="UPLOAD")
+        self.assertEqual(CC.base_ge_sites(), {"BGE_0001", "SGE_0007", "BGE_0003"})
+        self.assertTrue({"BGE_0001", "SGE_0007", "BGE_0003"} <= CC.perimeter_sites("2026-10"))
+        d = CC.build(date(2026, 10, 1), date(2026, 10, 31), {}, with_cph_quality=False)
+        by = {r["site_id"]: r for r in d["rows"]}
+        self.assertTrue({"BGE_0001", "SGE_0007", "BGE_0003"} <= set(by))
+        self.assertNotIn("AUT_0008", by)
+        r = by["BGE_0001"]
+        self.assertEqual((r["site_name"], r["correspondance"]["utilise"], r["stock"]["variation_l"], r["stock"]["cause"]),
+                         ("SITE FICHIER", True, None, "AUCUN_BILAN"))
+        self.assertIsNone(by["BGE_0003"]["site_name"])
+        rows = [by["BGE_0001"], by["SGE_0007"]]
+        S.enrich(rows, fetch=False)                                                           # le bloc ESTIMATION ne plante pas
+        self.assertIsNone(rows[0]["estimation_theorique"].get("conso_theorique_l"))
+
     def test_vf5_fabricant_column(self):
         """Base GE VF5 : onglet « Liste », « Fabricant GE » en colonne à part et « Type de GE » sans marque (« K22 »)."""
         from fuel_tracking.services import base_ge as BG

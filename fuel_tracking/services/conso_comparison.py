@@ -228,8 +228,10 @@ def _action(b, statut) -> str:
     return action_for(b)
 
 
-def _row(cph: dict | None, b, d_from: date, d_to: date, days: int, target, thresholds_used: dict, sans_ge_ops: set | None = None) -> dict:
-    site_id = (cph or {}).get("site_id") or b.site_id
+def _row(cph: dict | None, b, d_from: date, d_to: date, days: int, target, thresholds_used: dict, sans_ge_ops: set | None = None,
+         site_id: str | None = None, site_name: str | None = None) -> dict:
+    """Une ligne du tableau. Site du fichier Base GE sans bilan ni calcul CPH : site_id / site_name donnés, valeurs n.d."""
+    site_id = (cph or {}).get("site_id") or (b.site_id if b is not None else site_id)
     statut = bilan_status(b)
     var = variation_of(b, statut)
     certif = _certif(b) if b is not None else {"valeur_l": None, "par": None, "date": None, "commentaire": None, "niveau": None}
@@ -312,7 +314,7 @@ def _row(cph: dict | None, b, d_from: date, d_to: date, days: int, target, thres
         closing_indep = not (b.source_stock_initial == "CLOSING" and b.source_stock_final == "CLOSING" and (ref.get("decision") in (None, "COMPLEMENT_CLOSING", "CONFLIT", "CLOSING_FAIT_FOI")))
     explication = GX.explain(b, var, conso_closing, ref) if b is not None else GX.explain(None, None, None, None)
     row = {
-        "site_id": site_id, "site_name": (cph or {}).get("site_name") or (b.site_name if b else None), "country": (cph or {}).get("country") or (b.country if b else None),
+        "site_id": site_id, "site_name": (cph or {}).get("site_name") or (b.site_name if b else None) or site_name, "country": (cph or {}).get("country") or (b.country if b else None),
         "zone": (cph or {}).get("zone") or (b.zone if b else None), "typologie": (b.typologie if b else None) or (cph or {}).get("site_type"),
         "typologie_energie": _energy_typology(b, cph), "modele_ge": (cph or {}).get("ge_label"), "puissance_nominale_kva": _f((cph or {}).get("ge_kva")),
         "source_puissance": (cph or {}).get("power_source_main"),
@@ -526,7 +528,15 @@ def perimeter_sites(month: str) -> set[str]:
       sites AVEC GE selon l'inventaire Snowflake + sites qui ont un stock de carburant dans les fichiers de clôture (sans ceux
       déclarés « sans GE et sans cuve ») — aucun site qui a du carburant n'est perdu si l'inventaire Snowflake est incomplet."""
     sf = snowflake_sites()
-    return (sf[1] if sf is not None else set()) | fuel_stock_sites(month)
+    return (sf[1] if sf is not None else set()) | fuel_stock_sites(month) | base_ge_sites()
+
+
+def base_ge_sites() -> set[str]:
+    """Sites du dernier fichier Base GE importé (Configuration → Base GE) : le fichier déclare un GE sur chacun, ils sont donc
+    toujours dans le périmètre et affichés, même sans bilan de stock ni GE dans l'inventaire Snowflake (01/12/2026)."""
+    from fuel_tracking.services.base_ge import latest_sites
+
+    return set(latest_sites())
 
 
 def fuel_stock_sites(month: str) -> set[str]:
@@ -576,11 +586,17 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
     cph_by_site = {r["site_id"]: r for r in cph_rows}
     balances = latest_balances_by_site(d_from, d_to)
     targets = TG.active_targets()
-    ids = sorted(set(balances) | {s for s, r in cph_by_site.items() if r.get("perimetre", "GE") == "GE"})
+    from fuel_tracking.services.base_ge import latest_sites
+
+    bge = latest_sites()   # sites du fichier Base GE : tous affichés (décision du 01/12/2026)
+    orig = {s.upper(): s for s in [*cph_by_site, *balances]}   # identifiant tel que le calcul le connaît (casse)
+    ids = sorted(set(balances) | {s for s, r in cph_by_site.items() if r.get("perimetre", "GE") == "GE"}
+                 | {orig.get(s, s) for s in bge})
     from fuel_tracking.services.output_app_fuel import sites_without_genset as _sans_ge
 
     sans_ge_ops = _sans_ge(d_from.strftime("%Y-%m"))
-    rows = [_row(cph_by_site.get(sid), balances.get(sid), d_from, d_to, days, targets.get(sid.upper()), {}, sans_ge_ops) for sid in ids]
+    rows = [_row(cph_by_site.get(sid), balances.get(sid), d_from, d_to, days, targets.get(sid.upper()), {}, sans_ge_ops,
+                 site_id=sid, site_name=bge.get(sid.upper())) for sid in ids]
     # Correspondance avec la base du fichier Closing : un site sans correspondance est AFFICHÉ mais jamais utilisé dans les totaux et indicateurs.
     # Périmètre = sites avec GE selon l'inventaire Snowflake. Sites SANS GE selon Snowflake (ou déclarés « sans GE et sans cuve ») :
     # hors périmètre carburant, non affichés. Sites absents de l'inventaire : affichés pour information, exclus des totaux.
@@ -588,7 +604,7 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
 
     base = perimeter_sites(d_from.strftime("%Y-%m"))
     sf = snowflake_sites()
-    sans_ge = ((sf[0] - sf[1]) - base) if sf is not None else sites_without_genset(d_from.strftime("%Y-%m"))
+    sans_ge = (((sf[0] - sf[1]) - base) if sf is not None else sites_without_genset(d_from.strftime("%Y-%m"))) - set(bge)
     n_sans_ge = sum(1 for r in rows if r["site_id"].upper() in sans_ge)
     rows = [r for r in rows if r["site_id"].upper() not in sans_ge]
     for r in rows:
