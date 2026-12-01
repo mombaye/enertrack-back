@@ -3012,6 +3012,168 @@ class TargetCalcTests(SimpleTestCase):
         self.assertIn("aucun fichier Fuel & Grid Targets importé applicable à 2026-10", a["puissance_facturee_motif"])
 
 
+
+class NewTargetSenegalTests(SimpleTestCase):
+    """Onglet « New Target Senegal » : prioritaire même sans redevance fuel (décision du 01/12/2026), ÷ 12."""
+
+    @staticmethod
+    def wb():
+        wb = targets_workbook()
+        wb["New Target Senegal"] = [[None], ["CODE SITE ORANGE", "SITE NAME", "New/Old", "Genset fuel conso [L/y]", "Juillet"],
+                                    ["ZIG_0349", "C", "New", 2400.0, 999.0],     # redevance 0 → New Target quand même
+                                    ["KLK_0497", "DIANKE", "New", 6000.0, 1.0],  # remplace KPIs (8698)
+                                    ["NEW_0001", "X", "New", 1200.0, None],      # absent d'Akt → ajouté
+                                    ["DKR_0002", "B", "Old", None, None]]        # case vide → règle habituelle (abaque)
+        return wb
+
+    def test_parse_et_priorite(self):
+        from fuel_tracking.services import fuel_targets_calc as TC
+
+        wb = self.wb()
+        new = TC.parse_new(wb["New Target Senegal"])
+        self.assertEqual(new, {"ZIG_0349": 2400.0, "KLK_0497": 6000.0, "NEW_0001": 1200.0, "DKR_0002": None})
+        _, akt = TC.parse_akt(wb["Akt Inv. Senegal"])
+        res = TC.compute(akt, TC.parse_kpis(wb["KPIs par site"]), TC.parse_abaque(wb["Senegal grid&fuel"]), new)
+        self.assertEqual((res["ZIG_0349"]["target_mensuel_l"], res["ZIG_0349"]["methode"], res["ZIG_0349"]["motif"]),
+                         (200.0, TC.M_NEW, None))
+        self.assertEqual((res["KLK_0497"]["target_mensuel_l"], res["KLK_0497"]["methode"]), (500.0, TC.M_NEW))
+        self.assertEqual((res["NEW_0001"]["target_mensuel_l"], res["NEW_0001"]["redevance_fuel"]), (100.0, None))
+        self.assertEqual((res["DKR_0002"]["target_annuel_l"], res["DKR_0002"]["methode"]), (8400.0, TC.M_ABQ))
+        self.assertEqual(res["THS_0001"]["target_mensuel_l"], None)                       # hors New Target : inchangé
+
+    def test_new_target_avant_snowflake(self):
+        from fuel_tracking.services import fuel_targets_calc as TC
+        from fuel_tracking.services import stock_initial_sources as S
+
+        row = dict(TargetAnalysisTests.row(), site_id="ZIG_0349")
+        calc = {"fichier": "Targets.xlsx", "date_facture": "2026-10-01", "sites": {
+            "ZIG_0349": {"target_mensuel_l": 200.0, "methode": TC.M_NEW, "redevance_fuel": "0", "typologie_facturee": "A_Ax_S6",
+                         "puissance_facturee": 1000.0}}}
+        a = S.target_analysis(row, {}, {"ZIG_0349": 1550.0}, None, calc)
+        self.assertEqual(a["target_mois_l"], 200.0)
+        self.assertIn(TC.M_NEW, a["target_source"])
+
+
+class RuntimeCorrectifsTests(MvpBase):
+    """Correctifs du temps de marche GE (01/12/2026) : C1 compteur contrôleur, C2 compteur figé, C3 RECTIFIER_REPORT, C4 0 h → 0 L."""
+
+    e = staticmethod(lambda **kw: {**RuntimeVisibilityTests.e(), "tm_controleur_h": None, "tm_controleur_jours": 0,
+                                   "prp_kw": [20.0], "_kwh_jours": [], **kw})
+
+    def test_c1_controleur_apres_index_fms(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        o = R(self.e(tm_controleur_h=120.5, tm_controleur_jours=28, tm_terrain_h=100.0, tm_dg_on_h=90.0, tm_dg_on_jours=30))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"], o["tm_controleur_visibilite_pct"]),
+                         (120.5, "Compteur contrôleur GE (DG_RUNTIME_CONTROLLER)", 93.3))
+        o = R(self.e(tm_index_fms_h=118.0, tm_controleur_h=120.5, tm_controleur_jours=28))
+        self.assertEqual(o["tm_source"], "FMS")                                           # Index FMS reste premier
+        o = R(self.e(tm_controleur_h=120.5, tm_controleur_jours=10, tm_terrain_h=100.0))  # 33 % : écarté
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"]), (100.0, "relevé de terrain"))
+
+    def test_c2_compteur_fige_kwh(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        # 3 000 kWh ÷ 50 h = 60 kW > 22 kW (PRP 20 kW + 10 %) : index FMS figé → relevé de terrain (3 000 ÷ 200 = 15 kW)
+        o = R(self.e(tm_index_fms_h=50.0, tm_terrain_h=200.0, _kwh_jours=[100.0] * 30))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"], o["tm_compteur_a_verifier"], o["tm_kwh_ge"]),
+                         (200.0, "relevé de terrain", True, 3000.0))
+        self.assertIn("PRP + 10 %", o["tm_index_fms_ecart_motif"])
+        self.assertIn("Index Compteur FMS", o["tm_compteur_motif"])
+        # jour aberrant (> 24 h × 105 % × PRP = 504 kWh) écarté du total
+        o = R(self.e(tm_index_fms_h=50.0, _kwh_jours=[600.0, 100.0]))
+        self.assertEqual((o["tm_kwh_ge"], o["tm_retenu_h"], o["tm_compteur_a_verifier"]), (100.0, 50.0, False))
+
+    def test_c2_zero_heure_avec_marche(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        # KLD_0203 : index FMS 0 h, relevé de terrain 704 h → terrain retenu, compteur à vérifier
+        o = R(self.e(tm_index_fms_h=0.0, tm_terrain_h=704.08))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"], o["tm_compteur_a_verifier"]), (704.08, "relevé de terrain", True))
+        self.assertIn("relevé de terrain indique 704.08 h", o["tm_index_fms_ecart_motif"])
+        # 0 h avec kWh produits et aucune autre source : n.d. (jamais un chiffre faux)
+        o = R(self.e(tm_index_fms_h=0.0, _kwh_jours=[40.0]))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"], o["tm_compteur_a_verifier"]), (None, None, True))
+        self.assertIn("aucune autre source cohérente", o["tm_compteur_motif"])
+        # 0 h cohérent (aucun kWh, aucune autre source en marche) : 0 h retenu
+        o = R(self.e(tm_index_fms_h=0.0, tm_dg_on_h=0.0, tm_dg_on_jours=30))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"], o["tm_compteur_a_verifier"]), (0.0, "FMS", False))
+
+    def test_c4_zero_heure_zero_litre(self):
+        from fuel_tracking.services.stock_initial_sources import theoretical_conso
+
+        o = theoretical_conso({"tm_retenu_h": 0.0, "prp_kw": [], "courbes_cph": []})     # puissance et PRP n.d.
+        self.assertEqual(o["conso_theorique_l"], 0.0)
+        self.assertIn("0 h", o["conso_theorique_motif"])
+        self.assertEqual(o["p_retenue_kw"], None)
+        o = theoretical_conso({"tm_retenu_h": None, "prp_kw": [], "courbes_cph": []})
+        self.assertIsNone(o["conso_theorique_l"])                                         # n.d. reste n.d.
+
+    def test_c1_c2_faits_journaliers(self):
+        from datetime import date, timedelta
+
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+        from fuel_tracking.services import stock_initial_sources as S
+
+        d0 = date(2026, 9, 30)
+        for k, (dse, kwh) in enumerate([(9, 50), (10, 60), (30, 70), (None, None)]):   # 30 h : hors bornes ; 30/09 exclu
+            F.objects.create(country="Senegal", data_id=7, site_id="CTL_1", date=d0 + timedelta(days=k), dse_runtime_h=dse,
+                             dg_production_kwh=kwh)
+        rows = [{"site_id": "CTL_1", "stock": {"date_initial": "2026-09-30", "date_final": "2026-10-03"}}]
+        lines = {"CTL_1": {"ini": {"periode": ["2026-09-30", "2026-10-03"]}, "fin": {"periode": ["2026-09-30", "2026-10-03"]}}}
+        out = S._fms_runtimes(rows, lines)["CTL_1"]
+        self.assertEqual((out["ctrl"], out["ctrl_jours"], out["kwh_jours"]), (10.0, 1, [60.0, 70.0]))
+
+    def test_c3_rectifier_report_hors_reseau(self):
+        from datetime import date
+        from unittest import mock
+
+        from django.core.cache import cache
+
+        from fuel_tracking.models import FuelSiteInventory as INV
+        from fuel_tracking.services import stock_initial_sources as S
+
+        cache.clear()
+        INV.objects.create(country="Senegal", data_id=41, site_id="OFF_9", grid_supply="OFF GRID", dg_count=1)
+        rt = {"OFF_9": {"jours": 3, "_span": (date(2026, 9, 30), date(2026, 10, 3)), "rect": None, "rect_off_grid": True},
+              "ON_9": {"jours": 3, "_span": (date(2026, 9, 30), date(2026, 10, 3)), "rect": None, "rect_off_grid": False}}
+        raw = [(41, date(2026, 9, 30), 2.0, 10.0),      # jour initial : exclu
+               (41, date(2026, 10, 1), 2.0, 10.0),      # 5 h
+               (41, date(2026, 10, 2), 1.0, 30.0),      # 30 h → borné à 24 h
+               (41, date(2026, 10, 3), 0.0, 5.0)]       # puissance 0 : non compté
+        cur = mock.Mock(fetchall=mock.Mock(return_value=raw))
+        conn = mock.Mock(cursor=mock.Mock(return_value=cur))
+        with mock.patch("fuel_tracking.services.fuel_daily_facts_snowflake._connect", return_value=conn):
+            self.assertIsNone(S._rect_report_fill(rt, fetch=True))
+        self.assertEqual((rt["OFF_9"]["rect"], rt["OFF_9"]["rect_jours"], rt["OFF_9"]["rect_dispo_pct"], rt["OFF_9"]["rect_source"]),
+                         (29.0, 2, 66.7, S.RECT_HOURS_SRC_REPORT))
+        self.assertIsNone(rt["ON_9"]["rect"])                                              # sur réseau : jamais lu
+        self.assertIn("SELECT", cur.execute.call_args[0][0])
+        # 2ᵉ lecture : cache, aucun appel Snowflake
+        rt2 = {"OFF_9": {"jours": 3, "_span": (date(2026, 9, 30), date(2026, 10, 3)), "rect": None, "rect_off_grid": True}}
+        with mock.patch("fuel_tracking.services.fuel_daily_facts_snowflake._connect", side_effect=AssertionError):
+            S._rect_report_fill(rt2, fetch=False)
+        self.assertEqual(rt2["OFF_9"]["rect"], 29.0)
+
+    def test_c3_snowflake_indisponible(self):
+        from datetime import date
+        from unittest import mock
+
+        from django.core.cache import cache
+
+        from fuel_tracking.models import FuelSiteInventory as INV
+        from fuel_tracking.services import stock_initial_sources as S
+
+        cache.clear()
+        INV.objects.create(country="Senegal", data_id=42, site_id="OFF_8", grid_supply="OFF GRID", dg_count=1)
+        rt = {"OFF_8": {"jours": 3, "_span": (date(2026, 9, 30), date(2026, 10, 3)), "rect": None, "rect_off_grid": True}}
+        with mock.patch("fuel_tracking.services.fuel_daily_facts_snowflake._connect", side_effect=RuntimeError("x")):
+            err = S._rect_report_fill(rt, fetch=True)
+        self.assertIn("RECTIFIER_REPORT", err)
+        self.assertIsNone(rt["OFF_8"]["rect"])                                             # n.d., jamais 0
+        self.assertIn("Snowflake indisponible", rt["OFF_8"]["rect_motif"])
+
+
 class TargetCalcImportTests(TmpRootMixin, TestCase):
     def setUp(self):
         super().setUp()

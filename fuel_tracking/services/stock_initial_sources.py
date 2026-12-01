@@ -807,8 +807,9 @@ def monthly_alert(delta, est, eq, mois_n: str | None, mois_n1: str | None, var=N
 
 
 # ── ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs TARGET (colonnes CE → CH du fichier Output App Fuel d'Ops) ─────────────
-# Source du target (décision du 01/12/2026) : Snowflake FACT_ENERGY_TARGETS_MTH.MTH_FUEL_TARGET du mois N s'il est renseigné,
-# sinon le target du fichier de clôture du mois (onglet « Akt Inv. Senegal » ou colonne « Fuel target [L/mois] »).
+# Source du target : onglet « New Target Senegal » du fichier Fuel & Grid Targets (priorité, même sans redevance fuel — décision
+# du 01/12/2026), sinon Snowflake FACT_ENERGY_TARGETS_MTH.MTH_FUEL_TARGET du mois N s'il est renseigné, sinon target calculé du
+# fichier Fuel & Grid Targets (KPIs par site / abaque), sinon le target du fichier de clôture du mois.
 # Delta = Target − Estimation (comme Ops : négatif = consommation au-dessus du target) ; target 0 comparé comme Ops ;
 # alerte : |Delta| < 200 L conforme (mise en forme de la colonne CG du fichier).
 SRC_TARGET_SF = "Snowflake FACT_ENERGY_TARGETS_MTH (MTH_FUEL_TARGET)"
@@ -920,7 +921,8 @@ def target_alert(delta, est, tgt, mois_n: str | None, var=None, s: float = SEUIL
 def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = None, calc: dict | None = None,
                     seuil: str | None = None) -> dict:
     """Bloc « ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs TARGET » (formules du fichier Output App Fuel, CE → CH) :
-      - target_mois_l = Fuel target [L/mois] : Snowflake MTH_FUEL_TARGET du mois N, sinon target calculé du fichier
+      - target_mois_l = Fuel target [L/mois] : onglet « New Target Senegal » du fichier Fuel & Grid Targets (target annuel ÷ 12,
+        même sans redevance fuel — décision du 01/12/2026), sinon Snowflake MTH_FUEL_TARGET du mois N, sinon target calculé du fichier
         Fuel & Grid Targets (redevance fuel « Oui » : KPIs par site sinon abaque, ÷ 12 ; redevance « 0 » : pas de target),
         sinon (site absent de ce fichier) target du fichier de clôture ;
       - target_l_j = Fuel target [L/jr] = target_mois_l ÷ jours du mois N ;
@@ -934,7 +936,15 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
     fin = (lines.get(r["site_id"]) or {}).get("fin") or {}
     v_sf = (sf or {}).get(r["site_id"].upper())
     tc = ((calc or {}).get("sites") or {}).get(r["site_id"].upper())
-    if v_sf is not None:
+    from fuel_tracking.services.fuel_targets_calc import M_NEW
+
+    new_t = tc is not None and tc.get("methode") == M_NEW and tc.get("target_mensuel_l") is not None
+    if new_t:   # priorité aux nouveaux targets (onglet New Target Senegal, décision du 01/12/2026), même sans redevance fuel
+        from fuel_tracking.services.fuel_targets_calc import SRC_CALC
+
+        tgt, motif = float(tc["target_mensuel_l"]), None
+        src = f"{SRC_CALC} ({M_NEW}) — {calc.get('fichier')}, date facture {calc.get('date_facture')}"
+    elif v_sf is not None:
         tgt, src, motif = float(v_sf), f"{SRC_TARGET_SF}, {m:%Y-%m}", None
     elif tc is not None:
         from fuel_tracking.services.fuel_targets_calc import SRC_CALC
@@ -1084,9 +1094,12 @@ def _fms_runtimes(rows, lines) -> dict:
         return {}
     grid = {s.upper(): g for s, g in INV.objects.filter(site_id__in=list(span)).values_list("site_id", "grid_supply")}
     lo, hi = min(a for a, _ in span.values()), max(b for _, b in span.values())
-    acc = {s: {"dg_on": 0.0, "dg_on_jours": 0, "rect": 0.0, "rect_jours": 0, "rect_slots": 0} for s in span}
-    for sid, d, dg_on, slots, active in (F.objects.filter(site_id__in=list(span), date__gt=lo, date__lte=hi)
-                                         .values_list("site_id", "date", "dg_on_runtime_h", "rectifier_slots", "rectifier_active_slots")):
+    acc = {s: {"dg_on": 0.0, "dg_on_jours": 0, "rect": 0.0, "rect_jours": 0, "rect_slots": 0, "ctrl": 0.0, "ctrl_jours": 0,
+               "kwh": []} for s in span}
+    for sid, d, dg_on, slots, active, dse, kwh in (
+            F.objects.filter(site_id__in=list(span), date__gt=lo, date__lte=hi)
+            .values_list("site_id", "date", "dg_on_runtime_h", "rectifier_slots", "rectifier_active_slots", "dse_runtime_h",
+                         "dg_production_kwh")):
         s = sid.upper()
         d0, d1 = span.get(s, (None, None))
         if not d0 or not (d0 < d <= d1):
@@ -1094,6 +1107,13 @@ def _fms_runtimes(rows, lines) -> dict:
         if dg_on is not None and 0 <= dg_on <= RUNTIME_MAX_H:
             acc[s]["dg_on"] += float(dg_on)
             acc[s]["dg_on_jours"] += 1
+        # Correctif 1 : compteur du contrôleur GE (GENSET_REPORT.DG_RUNTIME_CONTROLLER, « RH » du Support Group), jour 0-24 h
+        if dse is not None and 0 <= dse <= RUNTIME_MAX_H:
+            acc[s]["ctrl"] += float(dse)
+            acc[s]["ctrl_jours"] += 1
+        # Correctif 2 : énergie produite par le GE (DG_PRODUCTION_KWH) jour par jour, pour contrôler la cohérence des heures
+        if kwh is not None and kwh >= 0:
+            acc[s]["kwh"].append(float(kwh))
         if slots and active is not None and active * SLOT_H <= RUNTIME_MAX_H:
             acc[s]["rect"] += float(active * SLOT_H)
             acc[s]["rect_jours"] += 1
@@ -1101,13 +1121,112 @@ def _fms_runtimes(rows, lines) -> dict:
     out = {}
     for s, a in acc.items():
         off = is_off_grid(grid.get(s))
-        out[s] = {"jours": (span[s][1] - span[s][0]).days,
+        out[s] = {"jours": (span[s][1] - span[s][0]).days, "_span": span[s],
                   "dg_on": round(a["dg_on"], 2) if a["dg_on_jours"] else None, "dg_on_jours": a["dg_on_jours"],
                   "rect": round(a["rect"], 2) if a["rect_jours"] else None, "rect_jours": a["rect_jours"],
                   "rect_dispo_pct": round(100 * a["rect_slots"] / (288 * (span[s][1] - span[s][0]).days), 1),
                   "rect_off_grid": off,
-                  "rect_motif": None if a["rect_jours"] else "aucune donnée redresseur (RECTIFIER_EFFICIENCY_STATUS) sur la période"}
+                  "rect_motif": None if a["rect_jours"] else "aucune donnée redresseur (RECTIFIER_EFFICIENCY_STATUS) sur la période",
+                  "rect_source": RECT_HOURS_SRC_STATUS if a["rect_jours"] else None,
+                  "ctrl": round(a["ctrl"], 2) if a["ctrl_jours"] else None, "ctrl_jours": a["ctrl_jours"],
+                  "kwh_jours": a["kwh"]}
     return out
+
+
+
+# Correctif 3 : heures redresseur des sites HORS RÉSEAU sans donnée RECTIFIER_EFFICIENCY_STATUS (cas de tous les sites hors
+# réseau du tableau d'octobre 2026) lues dans GOLD.RECTIFIER_REPORT (SELECT seulement) : par jour, énergie produite ÷ puissance
+# de sortie moyenne, bornée à 24 h ; jour sans puissance > 0 ou sans énergie : non compté. Reproduit le rect_on_time du Support
+# Group sur 141 des 148 sites contrôlés, mais ≈ 24 % sous le compteur du contrôleur : dernière source de l'ordre, inchangé.
+RECT_HOURS_SRC_STATUS = "RECTIFIER_EFFICIENCY_STATUS (créneaux 5 min)"
+RECT_HOURS_SRC_REPORT = "GOLD.RECTIFIER_REPORT (énergie ÷ puissance moyenne)"
+RECT_REPORT_TTL_OK, RECT_REPORT_TTL_ERR = 6 * 3600, 600
+PREFIX_RECT_REPORT = "fuel-si:rect-report:v1"
+
+
+def _rect_report_key(data_id, d0: date, d1: date) -> str:
+    return f"{PREFIX_RECT_REPORT}:{int(data_id)}:{d0.isoformat()}:{d1.isoformat()}"
+
+
+def _fetch_rect_report(need: dict) -> tuple[dict, str | None]:
+    """need {site: (data_id, d0, d1)} → ({site: {"h", "jours"}}, erreur). Une requête pour tous les sites (SELECT seulement)."""
+    from fuel_tracking.services import fuel_daily_facts_snowflake as M
+
+    ids = sorted({int(d) for d, _, _ in need.values()})
+    lo, hi = min(a for _, a, _ in need.values()), max(b for _, _, b in need.values())
+    try:
+        conn = M._connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(f"""SELECT DATA_ID, DATE, RECTIFIER_OUTPUT_POWER_AVG_KW, RECTIFIER_ENERGY_PRODUCTION
+                            FROM {M.ANALYTICS}.RECTIFIER_REPORT
+                            WHERE DATA_ID IN ({",".join(str(i) for i in ids)}) AND DATE > %(lo)s AND DATE <= %(hi)s""",
+                        {"lo": lo, "hi": hi})
+            raw = cur.fetchall()
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 — Snowflake indisponible : heures redresseur n.d., avec message
+        logger.warning("RECTIFIER_REPORT non lu : %s", type(e).__name__)
+        return {}, "Snowflake indisponible : heures redresseur (RECTIFIER_REPORT) des sites hors réseau non lues."
+    by: dict = {}
+    for did, d, p, en in raw:
+        by.setdefault(int(did), []).append((d.date() if hasattr(d, "date") else d, p, en))
+    out = {}
+    for sid, (did, d0, d1) in need.items():
+        h = [min(float(en) / float(p), 24.0) for d, p, en in by.get(int(did), [])
+             if d0 < d <= d1 and p is not None and float(p) > 0 and en is not None and float(en) >= 0]
+        out[sid] = {"h": round(sum(h), 2) if h else None, "jours": len(h)}
+    return out, None
+
+
+def rect_report_hours(need: dict, fetch: bool = True) -> tuple[dict, str | None]:
+    """Heures RECTIFIER_REPORT par site, en cache 6 h par (DATA_ID, période) — 10 min après une erreur. fetch=False : cache seul."""
+    out, miss = {}, {}
+    for sid, (did, d0, d1) in need.items():
+        try:
+            got = cache.get(_rect_report_key(did, d0, d1))
+        except Exception:  # noqa: BLE001
+            got = None
+        if isinstance(got, dict):
+            out[sid] = got
+        else:
+            miss[sid] = (did, d0, d1)
+    if not miss or not fetch:
+        return out, None
+    vals, err = _fetch_rect_report(miss)
+    for sid, (did, d0, d1) in miss.items():
+        v = vals.get(sid) or {"h": None, "jours": 0, "err": err}
+        out[sid] = v
+        try:
+            cache.set(_rect_report_key(did, d0, d1), v, RECT_REPORT_TTL_ERR if err else RECT_REPORT_TTL_OK)
+        except Exception:  # noqa: BLE001
+            pass
+    return out, err
+
+
+def _rect_report_fill(runtimes: dict, fetch: bool) -> str | None:
+    """Complète les heures redresseur des sites hors réseau sans donnée RECTIFIER_EFFICIENCY_STATUS (correctif 3)."""
+    from fuel_tracking.models import FuelSiteInventory as INV
+
+    off = [s for s, rt in runtimes.items() if rt.get("rect_off_grid") is True and rt.get("rect") is None and rt.get("_span")]
+    if not off:
+        return None
+    ids = {s.upper(): d for s, d in INV.objects.filter(site_id__in=off).values_list("site_id", "data_id") if d}
+    need = {s: (ids[s], *runtimes[s]["_span"]) for s in off if s in ids}
+    got, err = rect_report_hours(need, fetch) if need else ({}, None)
+    for s in off:
+        rt, v = runtimes[s], got.get(s)
+        if s not in ids:
+            rt["rect_motif"] = "aucune donnée redresseur (RECTIFIER_EFFICIENCY_STATUS) et DATA_ID inconnu : RECTIFIER_REPORT non lu"
+        elif v is None:
+            rt["rect_motif"] = "aucune donnée redresseur (RECTIFIER_EFFICIENCY_STATUS) ; RECTIFIER_REPORT en cours de lecture"
+        elif v.get("h") is not None:
+            rt.update(rect=v["h"], rect_jours=v["jours"], rect_source=RECT_HOURS_SRC_REPORT, rect_motif=None,
+                      rect_dispo_pct=round(100 * v["jours"] / rt["jours"], 1) if rt.get("jours") else None)
+        else:
+            rt["rect_motif"] = (v.get("err") or "aucune donnée redresseur (RECTIFIER_EFFICIENCY_STATUS ni RECTIFIER_REPORT) "
+                                "sur la période")
+    return err
 
 
 def _power_medians(rows, lines, kinds: dict, kva: dict) -> dict:
@@ -1263,6 +1382,17 @@ TAUX_CHARGE_EXTRAPOLATION = 0.5   # en dessous de 50 % : extrapolation de la par
 
 
 def theoretical_conso(e: dict) -> dict:
+    """Bloc ESTIMATION (voir _theoretical_conso_cph). Correctif 4 : GE à l'arrêt sur toute la période (0 h retenu, cohérent
+    avec les kWh produits et les autres sources — correctif 2) → conso théorique 0 L, même si puissance / PRP / courbe sont
+    n.d. (CPH × 0 h = 0 quel que soit le CPH) ; les étapes intermédiaires gardent leur valeur ou leur raison."""
+    out = _theoretical_conso_cph(e)
+    if e.get("tm_retenu_h") == 0:
+        out["conso_theorique_l"] = 0.0
+        out["conso_theorique_motif"] = "GE à l'arrêt sur la période (temps de marche retenu 0 h) : 0 L"
+    return out
+
+
+def _theoretical_conso_cph(e: dict) -> dict:
     """Bloc ESTIMATION, à partir des champs déjà calculés de la ligne :
     1. puissance retenue = max(Puissance médiane GE, Puissance médiane redresseur) — la médiane redresseur est déjà
        P_DC ÷ rendement mesuré (règle équipe data), elle n'est pas redivisée ; si aucune des deux : Load DC telco +
@@ -1575,6 +1705,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     counted = ravitaillement(rows)
     ravitaillement_closing(rows, lines)   # qtés volée / vidangée du fichier de clôture (affichage, hors calcul de variation)
     runtimes = _fms_runtimes(rows, lines)
+    rerr = _rect_report_fill(runtimes, fetch)   # correctif 3 : RECTIFIER_REPORT des sites hors réseau sans RECTIFIER_EFFICIENCY_STATUS
     _closing_ge = closing_genset_types(lines)   # type de GE lu sur la ligne du fichier de clôture du mois (2ᵉ source)
     _ge_now = __import__("fuel_tracking.services.ge_info", fromlist=["x"]).sites_info((r["site_id"] for r in rows), _closing_ge)
     from fuel_tracking.services.base_ge import latest_types as _latest_types
@@ -1597,7 +1728,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     sf, err = _snowflake_points(pairs, fetch)
     fiab, ferr = _fms_reliabilities(pairs, fetch)   # affichage seulement : n'entre dans aucun calcul
     tsf: dict = {}   # mois AAAA-MM → (targets Snowflake, erreur) : une requête par mois, en cache 6 h
-    err = " ".join(m for m in (err, gerr, ferr) if m) or None
+    err = " ".join(m for m in (err, gerr, ferr, rerr) if m) or None
     for r in rows:
         s = sites.get(r["site_id"].upper()) or {}
         kind = s.get("installed_site_type") or s.get("site_type")
@@ -1656,7 +1787,11 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             tm_dg_on_h=rt.get("dg_on"), tm_dg_on_jours=rt.get("dg_on_jours"),
             tm_rectifier_h=rt.get("rect"), tm_rectifier_jours=rt.get("rect_jours"), tm_rectifier_motif=rt.get("rect_motif"),
             tm_rectifier_dispo_pct=rt.get("rect_dispo_pct"), tm_rectifier_off_grid=rt.get("rect_off_grid"),
-            tm_jours_periode=rt.get("jours"), tm_terrain_h=tm_terrain, tm_terrain_motif=tm_terrain_motif)
+            tm_rectifier_source=rt.get("rect_source"),
+            tm_controleur_h=rt.get("ctrl"), tm_controleur_jours=rt.get("ctrl_jours"),
+            tm_controleur_motif=None if rt.get("ctrl") is not None else "aucune valeur DG_RUNTIME_CONTROLLER (GENSET_REPORT) sur la période",
+            tm_jours_periode=rt.get("jours"), tm_terrain_h=tm_terrain, tm_terrain_motif=tm_terrain_motif,
+            _kwh_jours=rt.get("kwh_jours") or [])
         # Puissances médianes mesurées (bloc ESTIMATION) — plage du fichier, faits journaliers Snowflake en base
         pw = powers.get(r["site_id"].upper()) or {}
         r["estimation_theorique"].update(p_rect_kw=pw.get("p_rect_kw"), p_rect_jours=pw.get("p_rect_jours"),
@@ -1709,10 +1844,12 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         r["estimation_theorique"]["tm_index_fms_motif"] = (None if fi is not None and ff is not None and ff >= fi else
                                                          "relevé FMS initial ou final absent" if (fi is None) != (ff is None) else
                                                          f"compteur FMS final ({ff:g} h) inférieur à l'initial ({fi:g} h)" if fi is not None and ff is not None else None)
-        # Source de donnée Temps de marche GE : ordre appliqué par Ops dans le fichier Output App Fuel d'octobre (vérifié sur
-        # 400 sites) : Index Compteur FMS → relevé de terrain → Alarme day_dg_on FMS → Alarme day_rectifier_on FMS.
+        # Source de donnée Temps de marche GE : ordre d'Ops (fichier Output App Fuel d'octobre, 400 sites) complété par les
+        # correctifs du 01/12/2026 : Index Compteur FMS → compteur contrôleur GE → relevé de terrain → Alarme day_dg_on FMS →
+        # Alarme day_rectifier_on FMS (hors réseau), source incohérente avec les kWh produits écartée (voir retained_runtime).
         e = r["estimation_theorique"]
         e.update(retained_runtime(e))
+        e.pop("_kwh_jours", None)   # valeurs journalières de contrôle, hors API
         e.update(theoretical_conso(e))
         e.update(retained_estimation(e))
         refuel_double_count(r, counted or {})   # niveau après refueling retenu : refueling aligné sur le relevé
@@ -1752,18 +1889,45 @@ def _fiab_fields(fiab: dict, site: str, d: date | None) -> dict:
     return {"fms_fiabilite_pct": v.get("fiabilite_pct"), "fms_fiabilite": v}
 
 
+# Correctif 2 (compteur figé) : heures d'une source incohérentes avec l'énergie produite par le GE quand
+# kWh produits (DG_PRODUCTION_KWH) ÷ heures > PRP × (1 + 10 %) — un GE ne peut pas débiter plus que sa puissance PRP — ou quand
+# la source donne 0 h alors que le GE a produit ≥ 1 kWh, ou qu'une autre source retenable montre plus d'1 h de marche.
+TM_PRP_MARGE = 0.10
+TM_KWH_MIN = 1.0
+TM_MARCHE_MIN_H = 1.0
+TM_SOURCES = (("tm_index_fms", "Index Compteur FMS", "FMS"),
+              ("tm_controleur", "compteur contrôleur GE", "Compteur contrôleur GE (DG_RUNTIME_CONTROLLER)"),
+              ("tm_terrain", "relevé de terrain", "relevé de terrain"),
+              ("tm_dg_on", "Alarme day_dg_on FMS", "Alarme day_dg_on FMS"),
+              ("tm_rectifier", "Alarme day_rectifier_on FMS", "Alarme day_rectifier_on FMS"))
+
+
+def _kwh_ge(e: dict) -> float | None:
+    """Énergie produite par le GE sur la période (kWh) : somme des jours renseignés ; jour au-delà de 24 h × 105 % de la PRP
+    écarté (valeur aberrante). Aucun jour : None."""
+    prp = e.get("prp_kw") or []
+    cap = 24 * TAUX_CHARGE_MAX * prp[0] if len(prp) == 1 and prp[0] else None
+    days = [k for k in (e.get("_kwh_jours") or []) if cap is None or k <= cap]
+    return round(sum(days), 2) if days else None
+
+
 def retained_runtime(e: dict) -> dict:
     """Visibilité (%) de chaque source de temps de marche GE et temps de marche retenu.
       - Alarme day_dg_on FMS : jours renseignés (GENSET_REPORT) ÷ jours de la période ;
-      - Alarme day_rectifier_on FMS : créneaux 5 min reçus ÷ (288 × jours de la période) ;
+      - compteur contrôleur GE (DG_RUNTIME_CONTROLLER, « RH » du Support Group) : jours renseignés ÷ jours de la période ;
+      - Alarme day_rectifier_on FMS : créneaux 5 min reçus ÷ (288 × jours de la période) — ou, hors réseau sans
+        RECTIFIER_EFFICIENCY_STATUS, jours RECTIFIER_REPORT calculables ÷ jours de la période ;
       - Index Compteur FMS et relevé de terrain : compteur cumulatif lu aux deux dates du fichier → 100 % quand les deux
         relevés existent et sont cohérents (l'écart couvre toute la période), sinon n.d.
-    Ordre inchangé (Index Compteur FMS → relevé de terrain → day_dg_on → day_rectifier_on, ce dernier seulement hors
-    réseau), mais une source à 50 % de visibilité ou moins est écartée (valeur toujours affichée, raison au survol)."""
+    Ordre : Index Compteur FMS → compteur contrôleur GE (correctif 1) → relevé de terrain → day_dg_on → day_rectifier_on (ce
+    dernier seulement hors réseau). Une source à 50 % de visibilité ou moins est écartée ; une source incohérente avec l'énergie
+    produite par le GE (correctif 2, compteur figé) aussi : la suivante est retenue et la ligne porte « compteur à vérifier ».
+    Si toutes les sources visibles sont incohérentes : n.d. (jamais un chiffre faux), raison au survol."""
     jours = e.get("tm_jours_periode") or 0
     pct = lambda n: round(100 * n / jours, 1) if jours > 0 and n is not None else None  # noqa: E731
     vis = {
         "tm_index_fms": 100.0 if e.get("tm_index_fms_h") is not None else None,
+        "tm_controleur": pct(e.get("tm_controleur_jours")) if e.get("tm_controleur_h") is not None else None,
         "tm_terrain": 100.0 if e.get("tm_terrain_h") is not None else None,
         "tm_dg_on": pct(e.get("tm_dg_on_jours")) if e.get("tm_dg_on_h") is not None else None,
         "tm_rectifier": (e.get("tm_rectifier_dispo_pct") if e.get("tm_rectifier_h") is not None else None),
@@ -1771,20 +1935,49 @@ def retained_runtime(e: dict) -> dict:
     vis = {k: (min(float(v), 100.0) if v is not None else None) for k, v in vis.items()}
     ok = lambda k: vis[k] is not None and vis[k] > TM_VISIBILITE_MIN_PCT  # noqa: E731
     out = {f"{k}_visibilite_pct": v for k, v in vis.items()}
+    prp = e.get("prp_kw") or []
+    prp = prp[0] if len(prp) == 1 and prp[0] else None
+    kwh = _kwh_ge(e)
+    # sources retenables : visibles, et redresseur seulement hors réseau (sinon heures réseau + GE)
+    cands = [(k, label, src, float(e[f"{k}_h"])) for k, label, src in TM_SOURCES
+             if ok(k) and e.get(f"{k}_h") is not None and (k != "tm_rectifier" or e.get("tm_rectifier_off_grid") is True)]
+
+    def incoherence(k: str, h: float) -> str | None:
+        if h == 0:
+            if kwh is not None and kwh >= TM_KWH_MIN:
+                return f"0 h alors que le GE a produit {kwh:g} kWh sur la période : compteur figé, à vérifier"
+            run = [(lab, v) for k2, lab, _, v in cands if k2 != k and v >= TM_MARCHE_MIN_H]
+            if run:
+                return f"0 h alors que {run[0][0]} indique {run[0][1]:g} h de marche : compteur figé, à vérifier"
+            return None
+        if kwh is not None and prp and kwh / h > prp * (1 + TM_PRP_MARGE):
+            return (f"{kwh:g} kWh ÷ {h:g} h = {kwh / h:.1f} kW > PRP + {TM_PRP_MARGE * 100:g} % ({prp * (1 + TM_PRP_MARGE):.1f} kW) : "
+                    "heures sous-estimées (compteur figé), à vérifier")
+        return None
+
+    bad = {}
+    for k, _, _, h in cands:   # contrôle jusqu'à la première source cohérente : les suivantes ne seraient pas retenues
+        bad[k] = incoherence(k, h)
+        if not bad[k]:
+            break
     ecartees = []
-    for k, label in (("tm_index_fms", "Index Compteur FMS"), ("tm_terrain", "relevé de terrain"), ("tm_dg_on", "Alarme day_dg_on FMS"),
-                     ("tm_rectifier", "Alarme day_rectifier_on FMS")):
+    for k, label, _ in TM_SOURCES:
         if e.get(f"{k}_h") is not None and not ok(k):
             ecartees.append(f"{label} ({vis[k]:g} %)" if vis[k] is not None else label)
             out[f"{k}_ecart_motif"] = f"visibilité {vis[k]:g} % ≤ {TM_VISIBILITE_MIN_PCT:g} % : non retenue" if vis[k] is not None else "visibilité n.d. : non retenue"
+        elif bad.get(k):
+            ecartees.append(f"{label} (incohérent avec les kWh produits)" if "kWh" in bad[k] else f"{label} (0 h)")
+            out[f"{k}_ecart_motif"] = bad[k]
         else:
             out[f"{k}_ecart_motif"] = None
-    g = lambda k: e.get(f"{k}_h") if ok(k) else None  # noqa: E731
-    out["tm_retenu_h"], out["tm_source"] = _first_of((g("tm_index_fms"), "FMS"), (g("tm_terrain"), "relevé de terrain"),
-                                                     (g("tm_dg_on"), "Alarme day_dg_on FMS"),
-                                                     # redresseur retenu seulement hors réseau (sinon heures réseau + GE)
-                                                     (g("tm_rectifier") if e.get("tm_rectifier_off_grid") is True else None,
-                                                      "Alarme day_rectifier_on FMS"))
+    keep = [(h, src) for k, _, src, h in cands if not bad.get(k)]
+    out["tm_retenu_h"], out["tm_source"] = keep[0] if keep else (None, None)
+    flagged = [label for k, label, _, _ in cands if bad.get(k)]
+    out["tm_compteur_a_verifier"] = bool(flagged)
+    out["tm_compteur_motif"] = (None if not flagged else
+                                f"{', '.join(flagged)} écarté(s) : {bad[next(k for k, *_ in cands if bad.get(k))]}"
+                                + ("" if keep else " ; aucune autre source cohérente : temps de marche n.d."))
+    out["tm_kwh_ge"] = kwh
     out["tm_sources_ecartees"] = ecartees or None
     return out
 
@@ -1801,7 +1994,8 @@ TOTAL_FIELDS = {
     "ravitaillement": ("eydon_l", "carte_total_l", "ajout_l", "retrait_l", "vole_l", "fuite_l", "vole_retenu_l", "vidange_retenu_l"),
     "stock_final_sources": ("terrain_l", "gardiennage_l", "fms_l", "retenue_l", "compteur_terrain_h", "compteur_gardiennage_h",
                             "compteur_fms_h", "compteur_retenu_h"),
-    "estimation_theorique": ("prp_kva", "prp_kw", "tm_dg_on_h", "tm_rectifier_h", "tm_terrain_h", "tm_index_fms_h", "tm_retenu_h",
+    "estimation_theorique": ("prp_kva", "prp_kw", "tm_dg_on_h", "tm_rectifier_h", "tm_terrain_h", "tm_index_fms_h", "tm_controleur_h",
+                             "tm_retenu_h",
                              "p_rect_kw", "p_ge_kw", "p_grid_kw", "p_load_dc_kw", "p_batt_kw", "p_retenue_kw",
                              "conso_theorique_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l"),
     "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l"),
