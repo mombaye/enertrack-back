@@ -3435,3 +3435,48 @@ class FuelSensorAvantTests(MvpBase):
                          (40.5, 1, True))
         r = A([], 10)
         self.assertIsNone(r["conso_fuel_sensor_avant_l"])                   # jamais 0 sans mesure
+
+
+class AuditCorrectifsConsoTests(SimpleTestCase):
+    """Commande audit_correctifs_conso : rapport lecture seule (correctifs appliqués, écart à l'objectif, litres manquants)."""
+
+    @staticmethod
+    def row(sid, var=None, fs=None, tsrc=None, **e):
+        base = {"conso_theorique_l": None, "p_retenue_kw": 5.0, "taux_charge": 0.4, "cph_l_h": 2.0, "tm_retenu_h": None,
+                "tm_compteur_a_verifier": False, "tm_rectifier_off_grid": False, "conso_fuel_sensor_l": fs}
+        return {"site_id": sid, "estimation_theorique": {**base, **e}, "analyse_variation": {"variation_l": var},
+                "analyse_target": {"target_mois_l": 100.0, "target_source": tsrc}, "inventaire": {}}
+
+    def test_rapport(self):
+        from fuel_tracking.management.commands.audit_correctifs_conso import CAT_FLAG, CAT_TM_INCOHERENT, CAT_ZERO, report
+
+        rows = [self.row("A", var=500.0, fs=480.0, tsrc="Fichier Fuel & Grid Targets (New Target Senegal …)", conso_theorique_l=150.0,
+                         tm_retenu_h=75.0, tm_source="FMS"),
+                self.row("B", var=300.0, conso_theorique_l=290.0, tm_retenu_h=145.0, tm_compteur_a_verifier=True,
+                         tm_source="relevé de terrain"),
+                self.row("C", var=120.0, conso_theorique_l=0.0, tm_retenu_h=0.0, tm_source="FMS"),
+                self.row("D", var=200.0, tm_compteur_a_verifier=True, tm_controleur_h=3.0),
+                self.row("E", p_retenue_kw=None, tm_rectifier_off_grid=True, tm_rectifier_h=10.0,
+                         tm_rectifier_source="GOLD.RECTIFIER_REPORT (énergie ÷ puissance moyenne)")]
+        lines, det = report(rows, 1000.0, {"id": 10, "fichier": "T.xlsx", "regle": "target-fuel-calc-v2", "targets_new": 335,
+                                           "targets_new_sans_redevance": 29})
+        txt = "\n".join(lines)
+        self.assertEqual([d["categorie"] for d in det], ["Calculé", CAT_FLAG, CAT_ZERO, CAT_TM_INCOHERENT,
+                                                         "n.d. — 1. Puissance retenue n.d."])
+        self.assertIn("Conso théorique : 440 L sur 3 site(s) / 5", txt)          # n.d. jamais compté comme 0
+        self.assertIn("écart 560 L (44 % atteint)", txt)
+        self.assertIn("New Targets du fichier : 335 (dont 29 sans redevance fuel)", txt)
+        self.assertIn("C2 compteur à vérifier    : 2 site(s) (dont 1 sans autre source cohérente → n.d.)", txt)
+        self.assertIn("C3 RECTIFIER_REPORT       : 1 site(s) hors réseau sur 1", txt)
+        self.assertIn("C4 0 h → 0 L              : 1 site(s)", txt)
+        self.assertIn("1 site(s) à 0 L (GE à l'arrêt) avec une variation de stock > 50 L : heures possiblement manquantes", txt)
+        self.assertIn("1 site(s) calculé(s) à moins de la moitié de la variation de stock", txt)   # A : 150 L pour 500 L
+        self.assertEqual(det[0]["target_source"], "New Target Senegal")
+
+    def test_ancienne_regle_et_correctifs_absents(self):
+        from fuel_tracking.management.commands.audit_correctifs_conso import report
+
+        r = {"site_id": "X", "estimation_theorique": {"conso_theorique_l": 10.0}, "analyse_target": {}, "analyse_variation": {}}
+        txt = "\n".join(report([r], 80000.0, {"id": 8, "fichier": "T.xlsx", "regle": "target-fuel-calc-v1"})[0])
+        self.assertIn("ANCIENNE RÈGLE : relancer ce lot", txt)
+        self.assertIn("CORRECTIFS C1-C4 ABSENTS", txt)

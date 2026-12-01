@@ -67,6 +67,18 @@ def ops_cause(e: dict, o: float | None) -> str | None:
     return None
 
 
+def screen_rows(d_from: date, d_to: date) -> list[dict]:
+    """Lignes du tableau comme l'écran (views_comparison._cached_build, sans écrire de cache) : si aucun bilan ne couvre la
+    période, elle est traitée en période personnalisée (relevés à la veille du début et à la date de fin)."""
+    from fuel_tracking.services import conso_comparison as C
+    from fuel_tracking.services import stock_initial_sources as S
+
+    data = C.build(d_from, d_to, {"date_debut": d_from.isoformat(), "date_fin": d_to.isoformat()}, with_cph_quality=False)
+    if not (data.get("periode") or {}).get("bilan_disponible", True):
+        S.mark_custom_period(data.get("rows") or [], d_from, d_to)
+    return data.get("rows") or []
+
+
 def _norm(m: str | None) -> str:
     """Motif sans les nombres ni les noms propres, pour regrouper les raisons identiques."""
     m = re.sub(r"« [^»]* »", "« … »", m or "(aucun motif)")
@@ -82,7 +94,6 @@ class Command(BaseCommand):
         parser.add_argument("--xlsx", default=None, help="Classeur Excel : sites plus bas qu'Ops et sites sans puissance.")
 
     def handle(self, *args, mois, csv: str | None, xlsx: str | None = None, **opts):
-        from fuel_tracking.services import conso_comparison as C
         from fuel_tracking.services import stock_initial_sources as S
 
         w = self.stdout.write
@@ -93,7 +104,7 @@ class Command(BaseCommand):
             for m in mois or ["2026-09", "2026-10"]:
                 y, mo = map(int, m.split("-"))
                 d_from, d_to = date(y, mo, 1), date(y + (mo == 12), mo % 12 + 1, 1) - timedelta(days=1)
-                rows = C.build(d_from, d_to, {}, with_cph_quality=False)["rows"]
+                rows = screen_rows(d_from, d_to)
                 S.enrich(rows, fetch=False)
                 ops = ops_values(rows)
                 self._report(w, m, rows, detail, ops)
