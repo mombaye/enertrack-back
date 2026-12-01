@@ -2278,6 +2278,26 @@ class SyncDailyFactsPerimeterTests(TestCase):
         self.assertEqual(sorted(c.args[0] for c in fs.call_args_list), ["2026-09", "2026-10"])
         self.assertIn("1 avec GE dans l'inventaire + 1 avec stock", out.getvalue())
 
+    def test_sites_du_fichier_base_ge_synchronises(self):
+        from io import StringIO
+        from unittest import mock
+
+        from django.core.management import call_command
+
+        inv = [{"data_id": 1, "site_id": "GE_1", "site_name": None, "grid_supply": None, "dg_count": 1},
+               {"data_id": 4, "site_id": "BGE_4", "site_name": None, "grid_supply": None, "dg_count": 0},
+               {"data_id": 3, "site_id": "RIEN_3", "site_name": None, "grid_supply": None, "dg_count": 0}]
+        seen = []
+        with mock.patch("fuel_tracking.services.fuel_daily_facts_snowflake.fetch_inventory", return_value=inv), \
+                mock.patch("fuel_tracking.services.fuel_daily_facts_snowflake.fetch_daily_facts",
+                           side_effect=lambda ids, *a, **k: seen.append(sorted(ids)) or []), \
+                mock.patch("fuel_tracking.services.conso_comparison.fuel_stock_sites", return_value=set()), \
+                mock.patch("fuel_tracking.services.conso_comparison.base_ge_sites", return_value={"BGE_4"}):
+            out = StringIO()
+            call_command("sync_fuel_daily_facts", start=date(2026, 10, 1), end=date(2026, 10, 2), country="Senegal", stdout=out)
+        self.assertEqual(seen[0], [1, 4])   # GE_1 + BGE_4 (fichier Base GE, DG_COUNT 0) ; RIEN_3 exclu
+        self.assertIn("1 avec GE dans l'inventaire + 0 avec stock dans les fichiers de clôture + 1 du fichier Base GE", out.getvalue())
+
 
 class DailyRateTests(SimpleTestCase):
     """Conso journalière des bilans : jamais une division par presque 0 qui fait échouer le recalcul de TOUS les bilans

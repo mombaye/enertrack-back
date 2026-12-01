@@ -79,13 +79,19 @@ class Command(BaseCommand):
                         update_fields=["site_id", "site_name", "grid_supply", "dg_count", "synced_at"],
                     )
                 stock_sites = fuel_stock_sites_between(d_start, d_end)
-                ge_rows = [r for r in inventory if ((r["dg_count"] or 0) > 0 or (r["site_id"] or "").upper() in stock_sites)
+                from fuel_tracking.services.conso_comparison import base_ge_sites
+
+                bge = base_ge_sites()   # sites du fichier Base GE : affichés dans le Suivi Carburant, donc synchronisés (01/12/2026)
+                ge_rows = [r for r in inventory
+                           if ((r["dg_count"] or 0) > 0 or (r["site_id"] or "").upper() in stock_sites | bge)
                            and (site_filter is None or r["site_id"] in site_filter)]
                 n_dg = sum(1 for r in ge_rows if (r["dg_count"] or 0) > 0)
+                n_stock = sum(1 for r in ge_rows if (r["dg_count"] or 0) <= 0 and (r["site_id"] or "").upper() in stock_sites)
                 site_by_data_id = {r["data_id"]: r["site_id"] for r in ge_rows}
                 windows = list(SF.date_windows(d_start, d_end))
-                self.say(f"  {len(ge_rows)} DATA_ID retenus ({n_dg} avec GE dans l'inventaire + {len(ge_rows) - n_dg} avec stock "
-                         f"dans les fichiers de clôture) — {len(windows)} fenêtre(s) de dates à lire "
+                self.say(f"  {len(ge_rows)} DATA_ID retenus ({n_dg} avec GE dans l'inventaire + {n_stock} avec stock "
+                         f"dans les fichiers de clôture + {len(ge_rows) - n_dg - n_stock} du fichier Base GE) — "
+                         f"{len(windows)} fenêtre(s) de dates à lire "
                          "(plusieurs minutes possibles, avancement ci-dessous)")
 
                 for n, (w_start, w_end) in enumerate(windows, 1):
