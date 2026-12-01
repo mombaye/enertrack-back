@@ -14,6 +14,9 @@ Relit le tableau du Suivi Carburant du mois tel que l'écran le calcule (mêmes 
      bloquant), avec pour chaque catégorie deux repères MESURÉS, jamais additionnés à la conso théorique :
      conso Fuel Sensor (capteur de niveau) et variation de stock (stock initial + entrées − stock final). Ce sont des
      indicateurs pour prioriser, pas des valeurs de remplacement.
+  4. D'où vient la variation de stock ? Composantes additionnées (stock initial + EYDON + CARTE TOTAL + Ajout − Retrait − Volé
+     − Vidangé − stock final), puis pour les sites à variation négative : sans livraison / avec livraison, source des stocks
+     (initial → final), dates des relevés, 10 sites les plus négatifs. Excel : onglet « Variation négative ».
 
 Snowflake et ENOC sont lus en SELECT seulement (--cache-seul : aucune lecture, cache uniquement — les heures RECTIFIER_REPORT
 peuvent alors manquer). Aucune synchro ni tâche de fond n'est lancée, aucune valeur n'est modifiée.
@@ -73,7 +76,31 @@ def site_detail(r: dict) -> dict:
         "conso_theorique_l": e.get("conso_theorique_l"), "conso_theorique_motif": e.get("conso_theorique_motif"),
         "conso_fuel_sensor_l": e.get("conso_fuel_sensor_l"), "variation_l": av.get("variation_l"),
         "target_mois_l": at.get("target_mois_l"), "target_source": target_kind(at.get("target_source")),
+        **stock_detail(r),
     }
+
+
+def _src(s: str | None) -> str:
+    """Libellé court de la source d'un stock retenu."""
+    from fuel_tracking.services.stock_initial_sources import SRC_FMS, SRC_GUARD, SRC_TERRAIN
+
+    return {SRC_FMS: "Fuel Sensor FMS", SRC_TERRAIN: "relevé de terrain", SRC_GUARD: "gardien ENOC"}.get(s or "", s or "n.d.")
+
+
+def stock_detail(r: dict) -> dict:
+    """Composantes de la variation de stock telles que le calcul les prend (stock_vs_theoretical) :
+    stock initial retenu + EYDON + CARTE TOTAL + Ajout − Retrait − Volé − Vidangé / Fuite − stock final retenu."""
+    si, sf, rv = r.get("stock_initial_sources") or {}, r.get("stock_final_sources") or {}, r.get("ravitaillement") or {}
+    f = lambda v: None if v is None else float(v)  # noqa: E731
+    d = {"stock_ini_l": f(si.get("retenue_l")), "stock_ini_source": _src(si.get("source")) if si.get("retenue_l") is not None else None,
+         "stock_ini_date": si.get("date"), "eydon_l": f(rv.get("eydon_l")), "carte_total_l": f(rv.get("carte_total_l")),
+         "ajout_l": f(rv.get("ajout_l")), "retrait_l": f(rv.get("retrait_l")), "vole_l": f(rv.get("vole_retenu_l")),
+         "vidange_l": f(rv.get("vidange_retenu_l")), "stock_fin_l": f(sf.get("retenue_l")),
+         "stock_fin_source": _src(sf.get("source")) if sf.get("retenue_l") is not None else None, "stock_fin_date": sf.get("date"),
+         "variation_motif": (r.get("analyse_variation") or {}).get("variation_motif")}
+    d["entrees_l"] = round(sum(d[k] or 0 for k in ("eydon_l", "carte_total_l", "ajout_l")), 3)
+    d["sorties_l"] = round(sum(d[k] or 0 for k in ("retrait_l", "vole_l", "vidange_l")), 3)
+    return d
 
 
 def _sum(items, k):
@@ -158,7 +185,64 @@ def report(rows: list[dict], objectif: float, targets_batch: dict | None) -> tup
         manque = round(sum(d["variation_l"] - d["conso_theorique_l"] for d in bas))
         out.append(f"⚠ {len(bas)} site(s) calculé(s) à moins de la moitié de la variation de stock (> 100 L) : "
                    f"écart cumulé {_l(manque)} — temps de marche ou puissance sous-estimés, ou vol / fuite (onglet « Par site »)")
+    out += stock_section(det)
     return out, det
+
+
+def stock_section(det: list[dict]) -> list[str]:
+    """Section 4 : d'où vient la variation de stock (et pourquoi elle est négative). Sommes sur les sites dont la variation est
+    calculée ; n.d. jamais compté comme 0."""
+    from fuel_tracking.management.commands.diagnose_conso_theorique import _norm
+
+    calc = [d for d in det if d.get("variation_l") is not None]
+    out = ["\n-- 4. Variation de stock : détail (stock initial + entrées − sorties − stock final) --",
+           f"Variation calculée sur {len(calc)} site(s) / {len(det)}"]
+    nd = Counter(_norm(d.get("variation_motif")) for d in det if d.get("variation_l") is None)
+    if nd:
+        out.append("  Non calculée : " + " ; ".join(f"{k} ({v})" for k, v in nd.most_common(4)))
+    if not calc:
+        return out
+    S = lambda items, k: round(sum(d.get(k) or 0 for d in items), 1)  # noqa: E731 — composantes des sites calculés
+
+    def compo(items, titre):
+        ini, fin = S(items, "stock_ini_l"), S(items, "stock_fin_l")
+        ent = {k: S(items, k) for k in ("eydon_l", "carte_total_l", "ajout_l")}
+        sor = {k: S(items, k) for k in ("retrait_l", "vole_l", "vidange_l")}
+        return [f"{titre} ({len(items)} site(s)) :",
+                f"    Stock initial retenu {_l(ini)} + EYDON {_l(ent['eydon_l'])} + CARTE TOTAL {_l(ent['carte_total_l'])} "
+                f"+ Ajout {_l(ent['ajout_l'])}",
+                f"    − Retrait {_l(sor['retrait_l'])} − Volé {_l(sor['vole_l'])} − Vidangé / Fuite {_l(sor['vidange_l'])} "
+                f"− Stock final retenu {_l(fin)}",
+                f"    = Variation {_l(S(items, 'variation_l'))}  (sites avec au moins une livraison : "
+                f"{sum(1 for d in items if (d.get('entrees_l') or 0) > 0)} / {len(items)})"]
+
+    out += compo(calc, "Tous les sites calculés")
+    neg = [d for d in calc if d["variation_l"] < 0]
+    if not neg:
+        out.append("Aucune variation négative.")
+        return out
+    out += compo(neg, "Sites à variation NÉGATIVE")
+    sans = [d for d in neg if (d.get("entrees_l") or 0) == 0]
+    avec = [d for d in neg if (d.get("entrees_l") or 0) > 0]
+    out.append(f"  - {len(sans)} site(s) sans aucune livraison enregistrée dont le stock final dépasse le stock initial "
+               f"({_l(S(sans, 'variation_l'))}) : livraison absente d'ENOC, ou relevé de stock faux (début ou fin)")
+    out.append(f"  - {len(avec)} site(s) avec livraison(s) mais stock final > stock initial + entrées − sorties "
+               f"({_l(S(avec, 'variation_l'))}) : quantité livrée sous-saisie, livraison en double hors période, ou relevé faux")
+    pairs = defaultdict(list)
+    for d in neg:
+        pairs[f"{d.get('stock_ini_source')} → {d.get('stock_fin_source')}"].append(d)
+    out.append("  Source des stocks (initial → final) des sites négatifs : "
+               + " ; ".join(f"{k} : {len(v)} site(s), {_l(S(v, 'variation_l'))}"
+                            for k, v in sorted(pairs.items(), key=lambda x: S(x[1], "variation_l"))))
+    tous = Counter(f"{d.get('stock_ini_source')} → {d.get('stock_fin_source')}" for d in calc)
+    out.append("  Pour comparaison, tous les sites calculés : " + " ; ".join(f"{k} : {v}" for k, v in tous.most_common()))
+    dates = Counter(f"{d.get('stock_ini_date') or 'n.d.'} → {d.get('stock_fin_date') or 'n.d.'}" for d in calc)
+    out.append("  Dates des relevés (initial → final) : " + " ; ".join(f"{k} : {v}" for k, v in dates.most_common(4)))
+    out.append("  10 sites les plus négatifs (initial [source] + entrées − sorties − final [source] = variation) :")
+    for d in sorted(neg, key=lambda d: d["variation_l"])[:10]:
+        out.append(f"    {d['site_id']:<10} {_l(d.get('stock_ini_l'))} [{d.get('stock_ini_source')}] + {_l(d.get('entrees_l'))} "
+                   f"− {_l(d.get('sorties_l'))} − {_l(d.get('stock_fin_l'))} [{d.get('stock_fin_source')}] = {_l(d['variation_l'])}")
+    return out
 
 
 XLSX_COLS = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "region"), ("Raccordement", "on_grid"),
@@ -169,7 +253,18 @@ XLSX_COLS = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "
              ("Source TM retenu", "tm_source"), ("Compteur à vérifier", "tm_compteur_motif"),
              ("Conso théorique (L)", "conso_theorique_l"), ("Motif conso théorique", "conso_theorique_motif"),
              ("Conso Fuel Sensor (L)", "conso_fuel_sensor_l"), ("Variation de stock (L)", "variation_l"),
-             ("Target du mois (L)", "target_mois_l"), ("Source du target", "target_source"))
+             ("Target du mois (L)", "target_mois_l"), ("Source du target", "target_source"),
+             ("Date stock initial", "stock_ini_date"), ("Stock initial retenu (L)", "stock_ini_l"), ("Source stock initial", "stock_ini_source"),
+             ("EYDON (L)", "eydon_l"), ("CARTE TOTAL (L)", "carte_total_l"), ("Ajout (L)", "ajout_l"), ("Retrait (L)", "retrait_l"),
+             ("Volé (L)", "vole_l"), ("Vidangé / Fuite (L)", "vidange_l"), ("Date stock final", "stock_fin_date"),
+             ("Stock final retenu (L)", "stock_fin_l"), ("Source stock final", "stock_fin_source"),
+             ("Motif variation n.d.", "variation_motif"))
+XLSX_NEG = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "region"), ("Raccordement", "on_grid"),
+            ("Date stock initial", "stock_ini_date"), ("Stock initial retenu (L)", "stock_ini_l"), ("Source stock initial", "stock_ini_source"),
+            ("EYDON (L)", "eydon_l"), ("CARTE TOTAL (L)", "carte_total_l"), ("Ajout (L)", "ajout_l"), ("Retrait (L)", "retrait_l"),
+            ("Volé (L)", "vole_l"), ("Vidangé / Fuite (L)", "vidange_l"), ("Date stock final", "stock_fin_date"),
+            ("Stock final retenu (L)", "stock_fin_l"), ("Source stock final", "stock_fin_source"), ("Variation de stock (L)", "variation_l"),
+            ("Conso Fuel Sensor (L)", "conso_fuel_sensor_l"), ("Conso théorique (L)", "conso_theorique_l"))
 
 
 def write_xlsx(path: str, lines: list[str], det: list[dict]) -> None:
@@ -193,9 +288,19 @@ def write_xlsx(path: str, lines: list[str], det: list[dict]) -> None:
     for i, c in enumerate(ws2[1], start=1):
         c.fill, c.font = fill, font
         c.alignment = Alignment(wrap_text=True, vertical="center")
-        ws2.column_dimensions[get_column_letter(i)].width = 30 if i in (5, 19, 21) else 14
+        ws2.column_dimensions[get_column_letter(i)].width = 30 if i in (5, 19, 21, len(XLSX_COLS)) else 14
     ws2.freeze_panes = "B2"
     ws2.auto_filter.ref = ws2.dimensions
+    ws3 = wb.create_sheet("Variation négative")
+    ws3.append([h for h, _ in XLSX_NEG])
+    for d in sorted((d for d in det if d.get("variation_l") is not None and d["variation_l"] < 0), key=lambda d: d["variation_l"]):
+        ws3.append([_cell(d.get(k)) for _, k in XLSX_NEG])
+    for i, c in enumerate(ws3[1], start=1):
+        c.fill, c.font = fill, font
+        c.alignment = Alignment(wrap_text=True, vertical="center")
+        ws3.column_dimensions[get_column_letter(i)].width = 16
+    ws3.freeze_panes = "B2"
+    ws3.auto_filter.ref = ws3.dimensions
     for row in ws.iter_rows():   # sauts de ligne du rapport texte : retirés dans la cellule
         for c in row:
             if isinstance(c.value, str):
@@ -210,7 +315,7 @@ class Command(BaseCommand):
         prev = (date.today().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
         parser.add_argument("--mois", default=prev, help=f"AAAA-MM (défaut : mois précédent, {prev}).")
         parser.add_argument("--objectif", type=float, default=80000.0, help="Objectif de conso théorique du mois en litres (défaut 80 000).")
-        parser.add_argument("--xlsx", default=None, help="Classeur Excel : Synthèse + Par site.")
+        parser.add_argument("--xlsx", default=None, help="Classeur Excel : Synthèse, Par site, Variation négative.")
         parser.add_argument("--cache-seul", action="store_true", help="Aucune lecture Snowflake / ENOC : cache et base seulement.")
 
     def handle(self, *args, mois: str, objectif: float, xlsx: str | None, cache_seul: bool, **opts):

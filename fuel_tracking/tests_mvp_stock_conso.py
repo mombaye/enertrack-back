@@ -3480,3 +3480,53 @@ class AuditCorrectifsConsoTests(SimpleTestCase):
         txt = "\n".join(report([r], 80000.0, {"id": 8, "fichier": "T.xlsx", "regle": "target-fuel-calc-v1"})[0])
         self.assertIn("ANCIENNE RÈGLE : relancer ce lot", txt)
         self.assertIn("CORRECTIFS C1-C4 ABSENTS", txt)
+
+
+class AuditVariationStockTests(SimpleTestCase):
+    """Audit : section 4, composantes de la variation de stock et analyse des variations négatives."""
+
+    @staticmethod
+    def row(sid, ini, fin, var, src_i="Fuel Sensor FMS (Snowflake)", src_f="Fuel Sensor FMS (Snowflake)", **rv):
+        return {"site_id": sid, "estimation_theorique": {"conso_theorique_l": 10.0, "tm_compteur_a_verifier": False},
+                "analyse_target": {}, "inventaire": {}, "analyse_variation": {"variation_l": var},
+                "stock_initial_sources": {"retenue_l": ini, "source": src_i, "date": "2026-09-30"},
+                "stock_final_sources": {"retenue_l": fin, "source": src_f, "date": "2026-10-31"},
+                "ravitaillement": {"eydon_l": 0, "carte_total_l": 0, "ajout_l": 0, "retrait_l": 0, "vole_retenu_l": 0,
+                                   "vidange_retenu_l": 0, **rv}}
+
+    def test_section_variation(self):
+        from fuel_tracking.management.commands.audit_correctifs_conso import report
+
+        rows = [self.row("OK_1", 500.0, 300.0, 400.0, eydon_l=200.0),                          # 500 + 200 − 300 = 400
+                self.row("NEG_1", 100.0, 400.0, -300.0, src_f="Relevé de terrain (fichier de clôture)"),   # aucune livraison
+                self.row("NEG_2", 200.0, 900.0, -100.0, carte_total_l=600.0),                  # livraison sous-saisie
+                {**self.row("ND_1", None, 300.0, None), "analyse_variation": {"variation_l": None,
+                                                                               "variation_motif": "stock initial retenu n.d."}}]
+        txt = "\n".join(report(rows, 1000.0, None)[0])
+        self.assertIn("Variation calculée sur 3 site(s) / 4", txt)
+        self.assertIn("stock initial retenu n.d. (1)", txt)
+        self.assertIn("Stock initial retenu 800 L + EYDON 200 L + CARTE TOTAL 600 L", txt)
+        self.assertIn("= Variation 0 L  (sites avec au moins une livraison : 2 / 3)", txt)
+        self.assertIn("Sites à variation NÉGATIVE (2 site(s))", txt)
+        self.assertIn("1 site(s) sans aucune livraison enregistrée dont le stock final dépasse le stock initial (-300 L)", txt)
+        self.assertIn("1 site(s) avec livraison(s) mais stock final > stock initial + entrées − sorties (-100 L)", txt)
+        self.assertIn("Fuel Sensor FMS → relevé de terrain : 1 site(s), -300 L", txt)
+        self.assertIn("2026-09-30 → 2026-10-31 : 3", txt)
+        self.assertIn("NEG_1      100 L [Fuel Sensor FMS] + 0 L − 0 L − 400 L [relevé de terrain] = -300 L", txt)
+
+    def test_excel_onglet_variation_negative(self):
+        import os
+        import tempfile
+
+        import openpyxl
+
+        from fuel_tracking.management.commands.audit_correctifs_conso import report, write_xlsx
+
+        lines, det = report([self.row("NEG_1", 100.0, 400.0, -300.0), self.row("OK_1", 500.0, 300.0, 200.0)], 1000.0, None)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.xlsx")
+            write_xlsx(p, lines, det)
+            wb = openpyxl.load_workbook(p)
+            self.assertEqual(wb.sheetnames, ["Synthèse", "Par site", "Variation négative"])
+            ws = wb["Variation négative"]
+            self.assertEqual((ws.max_row, ws["A2"].value, ws["Q2"].value), (2, "NEG_1", -300.0))
