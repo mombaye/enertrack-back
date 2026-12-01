@@ -75,6 +75,8 @@ def site_detail(r: dict) -> dict:
         "tm_terrain_h": e.get("tm_terrain_h"), "tm_dg_on_h": e.get("tm_dg_on_h"), "tm_rectifier_h": e.get("tm_rectifier_h"),
         "tm_rectifier_source": e.get("tm_rectifier_source"), "tm_kwh_ge": e.get("tm_kwh_ge"), "tm_retenu_h": e.get("tm_retenu_h"),
         "tm_source": e.get("tm_source"), "tm_compteur_motif": e.get("tm_compteur_motif"),
+        "tm_terrain_controle": e.get("tm_terrain_controle"), "tm_terrain_controle_motif": e.get("tm_terrain_controle_motif"),
+        "tm_terrain_controle_detail": e.get("tm_terrain_controle_detail"),
         "conso_theorique_l": e.get("conso_theorique_l"), "conso_theorique_motif": e.get("conso_theorique_motif"),
         "conso_fuel_sensor_l": e.get("conso_fuel_sensor_l"), "variation_l": av.get("variation_l"),
         "target_mois_l": at.get("target_mois_l"), "target_source": target_kind(at.get("target_source")),
@@ -193,6 +195,7 @@ def report(rows: list[dict], objectif: float, targets_batch: dict | None) -> tup
         out.append(f"⚠ {len(bas)} site(s) calculé(s) à moins de la moitié de la variation de stock (> 100 L) : "
                    f"écart cumulé {_l(manque)} — temps de marche ou puissance sous-estimés, ou vol / fuite (onglet « Par site »)")
     out += stock_section(det)
+    out += terrain_section(det)
     return out, det
 
 
@@ -252,12 +255,48 @@ def stock_section(det: list[dict]) -> list[str]:
     return out
 
 
+def terrain_section(det: list[dict]) -> list[str]:
+    """Section 5 : relevé de terrain (compteur horaire relevé sur site) comparé aux autres sources de temps de marche GE
+    (contrôle affiché à l'écran, tolérance max(10 h, 20 %)) ; le temps de marche retenu n'est pas modifié."""
+    out = ["\n-- 5. Relevé de terrain Vs FMS (index, contrôleur, day_dg_on, day_rectifier_on hors réseau) --"]
+    c = Counter(d.get("tm_terrain_controle") or "Relevé de terrain absent" for d in det)
+    out.append(f"Sites : {len(det)} — " + " ; ".join(f"{k} {v}" for k, v in c.most_common()))
+    par = defaultdict(lambda: Counter())
+    ecart_h = defaultdict(float)
+    for d in det:
+        for x in d.get("tm_terrain_controle_detail") or []:
+            par[x["source"]]["cohérent" if x["coherent"] else "en écart"] += 1
+            if not x["coherent"]:
+                ecart_h[x["source"]] += x["ecart_h"]
+    for src, cc in par.items():
+        out.append(f"  vs {src:<30}: {sum(cc.values())} site(s) comparé(s), {cc['cohérent']} cohérent(s), {cc['en écart']} en écart "
+                   f"(terrain − source cumulé {f'{ecart_h[src]:+,.0f}'.replace(',', ' ')} h)")
+    ko = [d for d in det if d.get("tm_terrain_controle") == "En écart"]
+    if ko:
+        ret = Counter(d.get("tm_source") or "n.d." for d in ko)
+        out.append("  Sites en écart, source du temps de marche retenue : " + " ; ".join(f"{k} {v}" for k, v in ret.most_common()))
+        out.append("  10 plus gros écarts :")
+        big = sorted(ko, key=lambda d: -max(abs(x["ecart_h"]) for x in d["tm_terrain_controle_detail"] if not x["coherent"]))[:10]
+        for d in big:
+            out.append(f"    {d['site_id']:<10} {d.get('tm_terrain_controle_motif')} — retenu : {d.get('tm_source') or 'n.d.'}")
+    return out
+
+
+XLSX_TERRAIN = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "region"), ("Raccordement", "on_grid"),
+                ("Contrôle relevé de terrain", "tm_terrain_controle"), ("TM relevé de terrain (h)", "tm_terrain_h"),
+                ("TM Index FMS (h)", "tm_index_fms_h"), ("TM compteur contrôleur (h)", "tm_controleur_h"), ("TM day_dg_on (h)", "tm_dg_on_h"),
+                ("TM redresseur (h)", "tm_rectifier_h"), ("TM retenu (h)", "tm_retenu_h"), ("Source TM retenu", "tm_source"),
+                ("Détail de l'écart", "tm_terrain_controle_motif"), ("Conso théorique (L)", "conso_theorique_l"),
+                ("Variation de stock (L)", "variation_l"))
+
+
 XLSX_COLS = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "region"), ("Raccordement", "on_grid"),
              ("Catégorie", "categorie"), ("Type de GE", "type_ge"), ("PRP (kW)", "prp_kw"), ("Puissance retenue (kW)", "p_retenue_kw"),
              ("CPH (L/h)", "cph_l_h"), ("TM Index FMS (h)", "tm_index_fms_h"), ("TM compteur contrôleur (h)", "tm_controleur_h"),
              ("TM relevé de terrain (h)", "tm_terrain_h"), ("TM day_dg_on (h)", "tm_dg_on_h"), ("TM redresseur (h)", "tm_rectifier_h"),
              ("Source heures redresseur", "tm_rectifier_source"), ("Énergie GE (kWh)", "tm_kwh_ge"), ("TM retenu (h)", "tm_retenu_h"),
              ("Source TM retenu", "tm_source"), ("Compteur à vérifier", "tm_compteur_motif"),
+             ("Contrôle relevé de terrain", "tm_terrain_controle"),
              ("Conso théorique (L)", "conso_theorique_l"), ("Motif conso théorique", "conso_theorique_motif"),
              ("Conso Fuel Sensor (L)", "conso_fuel_sensor_l"), ("Variation de stock (L)", "variation_l"),
              ("Target du mois (L)", "target_mois_l"), ("Source du target", "target_source"),
@@ -308,6 +347,17 @@ def write_xlsx(path: str, lines: list[str], det: list[dict]) -> None:
         ws3.column_dimensions[get_column_letter(i)].width = 16
     ws3.freeze_panes = "B2"
     ws3.auto_filter.ref = ws3.dimensions
+    ws4 = wb.create_sheet("Relevé terrain vs FMS")
+    ws4.append([h for h, _ in XLSX_TERRAIN])
+    order = {"En écart": 0, "Non comparable": 1, "Cohérent": 2}
+    for d in sorted((d for d in det if d.get("tm_terrain_controle")), key=lambda d: (order.get(d["tm_terrain_controle"], 3), d["site_id"])):
+        ws4.append([_cell(d.get(k)) for _, k in XLSX_TERRAIN])
+    for i, c in enumerate(ws4[1], start=1):
+        c.fill, c.font = fill, font
+        c.alignment = Alignment(wrap_text=True, vertical="center")
+        ws4.column_dimensions[get_column_letter(i)].width = 70 if i == 13 else 16
+    ws4.freeze_panes = "B2"
+    ws4.auto_filter.ref = ws4.dimensions
     for row in ws.iter_rows():   # sauts de ligne du rapport texte : retirés dans la cellule
         for c in row:
             if isinstance(c.value, str):
@@ -322,7 +372,7 @@ class Command(BaseCommand):
         prev = (date.today().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
         parser.add_argument("--mois", default=prev, help=f"AAAA-MM (défaut : mois précédent, {prev}).")
         parser.add_argument("--objectif", type=float, default=80000.0, help="Objectif de conso théorique du mois en litres (défaut 80 000).")
-        parser.add_argument("--xlsx", default=None, help="Classeur Excel : Synthèse, Par site, Variation négative.")
+        parser.add_argument("--xlsx", default=None, help="Classeur Excel : Synthèse, Par site, Variation négative, Relevé terrain vs FMS.")
         parser.add_argument("--cache-seul", action="store_true", help="Aucune lecture Snowflake / ENOC : cache et base seulement.")
 
     def handle(self, *args, mois: str, objectif: float, xlsx: str | None, cache_seul: bool, **opts):
@@ -342,8 +392,9 @@ class Command(BaseCommand):
             w(f"Message des sources : {msg}")
         b = TC.batch_for(mois)
         s = (b.summary or {}) if b else {}
-        tb = None if b is None else {"id": b.pk, "fichier": b.file_name, "regle": s.get("regle"), "targets_new": s.get("targets_new"),
-                                     "targets_new_sans_redevance": s.get("targets_new_sans_redevance")}
+        tb = None if b is None else {"id": b.pk, "fichier": b.file_name, "regle": s.get("regle"),
+                                     **{k: s.get(k) for k in ("targets_new", "targets_new_sans_redevance", "targets_kpis",
+                                                              "targets_kpis_sans_redevance", "targets_abaque")}}
         lines, det = report(rows, objectif, tb)
         for line in lines:
             w(line)

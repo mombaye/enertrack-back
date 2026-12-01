@@ -3012,6 +3012,41 @@ class TargetCalcTests(SimpleTestCase):
 
 
 
+class TerrainCheckTests(SimpleTestCase):
+    """Contrôle du relevé de terrain contre FMS / contrôleur / day_dg_on / day_rectifier_on (cas réels de l'audit d'octobre 2026)."""
+
+    e = staticmethod(lambda **kw: {**RuntimeCorrectifsTests.e(), "tm_jours_periode": 30, **kw})
+
+    def test_ecart_et_coherence(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        # ZIG_0008 : terrain 354,02 h, day_dg_on 0 h → en écart ; le temps de marche retenu reste le relevé de terrain
+        o = R(self.e(tm_terrain_h=354.02, tm_dg_on_h=0.0, tm_dg_on_jours=30))
+        self.assertEqual((o["tm_terrain_controle"], o["tm_source"]), ("En écart", "relevé de terrain"))
+        self.assertIn("vs Alarme day_dg_on FMS 0 h : écart +354.02 h", o["tm_terrain_controle_motif"])
+        # THS_0051 : terrain 240,33 h vs FMS 241,51 h → cohérent (écart 1,18 h ≤ 10 h)
+        o = R(self.e(tm_terrain_h=240.33, tm_index_fms_h=241.51))
+        self.assertEqual((o["tm_terrain_controle"], o["tm_terrain_controle_motif"]), ("Cohérent", None))
+        self.assertEqual(o["tm_terrain_controle_detail"][0]["source"], "Index Compteur FMS")
+        # tolérance 20 % : 100 h vs 85 h cohérent, 100 h vs 75 h en écart
+        self.assertEqual(R(self.e(tm_terrain_h=100.0, tm_dg_on_h=85.0, tm_dg_on_jours=30))["tm_terrain_controle"], "Cohérent")
+        self.assertEqual(R(self.e(tm_terrain_h=100.0, tm_dg_on_h=75.0, tm_dg_on_jours=30))["tm_terrain_controle"], "En écart")
+
+    def test_sources_non_comparees(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        o = R(self.e(tm_terrain_h=100.0, tm_dg_on_h=20.0, tm_dg_on_jours=10))        # 33 % de visibilité : non comparée
+        self.assertEqual(o["tm_terrain_controle"], "Non comparable")
+        self.assertIn("Alarme day_dg_on FMS", o["tm_terrain_controle_motif"])
+        o = R(self.e(tm_terrain_h=100.0, tm_rectifier_h=300.0, tm_rectifier_dispo_pct=100.0, tm_rectifier_off_grid=False))
+        self.assertEqual(o["tm_terrain_controle"], "Non comparable")                  # redresseur d'un site réseau : non comparé
+        o = R(self.e(tm_terrain_h=100.0, tm_rectifier_h=300.0, tm_rectifier_dispo_pct=100.0, tm_rectifier_off_grid=True))
+        self.assertEqual(o["tm_terrain_controle"], "En écart")
+        o = R(self.e(tm_dg_on_h=50.0, tm_dg_on_jours=30))                              # pas de relevé : jamais « Cohérent »
+        self.assertEqual(o["tm_terrain_controle"], None)
+        self.assertIn("absent", o["tm_terrain_controle_motif"])
+
+
 class StockEstimateTests(SimpleTestCase):
     """ESTIMATION STOCK FUEL (fichier Output App Fuel, colonnes CJ / CK) : valeurs de lignes réelles du fichier d'octobre 2026."""
 
@@ -3610,6 +3645,37 @@ class AuditVariationStockTests(SimpleTestCase):
         self.assertIn("2026-09-30 → 2026-10-31 : 3", txt)
         self.assertIn("NEG_1      100 L [Fuel Sensor FMS] + 0 L − 0 L − 400 L [relevé de terrain] = -300 L", txt)
 
+    def test_section_releve_terrain(self):
+        import os
+        import tempfile
+
+        import openpyxl
+
+        from fuel_tracking.management.commands.audit_correctifs_conso import XLSX_TERRAIN, report, write_xlsx
+
+        ko = [{"source": "day_dg_on", "h": 0.0, "ecart_h": 120.0, "tolerance_h": 24.0, "ecart_pct": 100.0, "coherent": False},
+              {"source": "index FMS", "h": 118.0, "ecart_h": 2.0, "tolerance_h": 24.0, "ecart_pct": 1.7, "coherent": True}]
+        rows = [AuditCorrectifsConsoTests.row("T1", tm_terrain_h=120.0, tm_source="index FMS", tm_terrain_controle="En écart",
+                                              tm_terrain_controle_motif="terrain 120 h vs day_dg_on 0 h", tm_terrain_controle_detail=ko),
+                AuditCorrectifsConsoTests.row("T2", tm_terrain_h=50.0, tm_terrain_controle="Cohérent",
+                                              tm_terrain_controle_detail=[dict(ko[1], h=50.0, ecart_h=0.0)]),
+                AuditCorrectifsConsoTests.row("T3")]
+        lines, det = report(rows, 1000.0, None)
+        txt = "\n".join(lines)
+        self.assertIn("-- 5. Relevé de terrain Vs FMS", txt)
+        self.assertIn("Sites : 3 — ", txt)
+        self.assertIn("Relevé de terrain absent 1", txt)                         # absent jamais compté comme cohérent
+        self.assertIn("vs day_dg_on", txt)
+        self.assertIn("1 site(s) comparé(s), 0 cohérent(s), 1 en écart (terrain − source cumulé +120 h)", txt)
+        self.assertIn("T1         terrain 120 h vs day_dg_on 0 h — retenu : index FMS", txt)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.xlsx")
+            write_xlsx(p, lines, det)
+            ws = openpyxl.load_workbook(p)["Relevé terrain vs FMS"]
+            self.assertEqual([c.value for c in ws[1]], [h for h, _ in XLSX_TERRAIN])
+            self.assertEqual([(ws.cell(i, 1).value, ws.cell(i, 5).value) for i in (2, 3)], [("T1", "En écart"), ("T2", "Cohérent")])
+            self.assertEqual(ws.max_row, 3)
+
     def test_excel_onglet_variation_negative(self):
         import os
         import tempfile
@@ -3623,6 +3689,6 @@ class AuditVariationStockTests(SimpleTestCase):
             p = os.path.join(d, "a.xlsx")
             write_xlsx(p, lines, det)
             wb = openpyxl.load_workbook(p)
-            self.assertEqual(wb.sheetnames, ["Synthèse", "Par site", "Variation négative"])
+            self.assertEqual(wb.sheetnames, ["Synthèse", "Par site", "Variation négative", "Relevé terrain vs FMS"])
             ws = wb["Variation négative"]
             self.assertEqual((ws.max_row, ws["A2"].value, ws["Q2"].value), (2, "NEG_1", -300.0))

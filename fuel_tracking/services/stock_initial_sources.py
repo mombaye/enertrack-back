@@ -2045,7 +2045,49 @@ def retained_runtime(e: dict) -> dict:
                                 + ("" if keep else " ; aucune autre source cohérente : temps de marche n.d."))
     out["tm_kwh_ge"] = kwh
     out["tm_sources_ecartees"] = ecartees or None
+    out.update(terrain_check(e, vis))
     return out
+
+
+# Contrôle du relevé de terrain (compteur horaire relevé sur site) contre les autres sources de temps de marche GE (01/12/2026) :
+# écart toléré = max(10 h, 20 % de la plus grande des deux valeurs). Affichage seulement : le temps de marche retenu ne change pas.
+TM_TERRAIN_ECART_MIN_H = 10.0
+TM_TERRAIN_ECART_PCT = 0.20
+TERRAIN_COHERENT, TERRAIN_ECART, TERRAIN_NON_COMPARABLE = "Cohérent", "En écart", "Non comparable"
+
+
+def terrain_check(e: dict, vis: dict | None = None) -> dict:
+    """Relevé de terrain comparé à l'Index Compteur FMS, au compteur contrôleur GE, à l'Alarme day_dg_on FMS et (hors réseau) à
+    l'Alarme day_rectifier_on FMS. Seules les sources vues sur plus de 50 % de la période sont comparées (une source peu visible
+    compte forcément moins d'heures). Relevé de terrain absent : None avec la raison (jamais « Cohérent » par défaut)."""
+    t = e.get("tm_terrain_h")
+    if t is None:
+        return {"tm_terrain_controle": None, "tm_terrain_controle_detail": None,
+                "tm_terrain_controle_motif": e.get("tm_terrain_motif") or "relevé de terrain absent (compteur initial et final)"}
+    vis = vis or {}
+    det, ignorees = [], []
+    for k, label, _ in TM_SOURCES:
+        if k == "tm_terrain" or e.get(f"{k}_h") is None:
+            continue
+        if k == "tm_rectifier" and e.get("tm_rectifier_off_grid") is not True:
+            continue
+        if not (vis.get(k) is not None and vis[k] > TM_VISIBILITE_MIN_PCT):
+            ignorees.append(label)
+            continue
+        h = float(e[f"{k}_h"])
+        tol = max(TM_TERRAIN_ECART_MIN_H, TM_TERRAIN_ECART_PCT * max(t, h))
+        d = round(t - h, 2)
+        det.append({"source": label, "h": round(h, 2), "ecart_h": d, "tolerance_h": round(tol, 2),
+                    "ecart_pct": round(100 * d / h, 1) if h else None, "coherent": abs(d) <= tol})
+    if not det:
+        return {"tm_terrain_controle": TERRAIN_NON_COMPARABLE, "tm_terrain_controle_detail": [],
+                "tm_terrain_controle_motif": "aucune autre source de temps de marche visible sur plus de 50 % de la période"
+                + (f" (écartée(s) : {', '.join(ignorees)})" if ignorees else "")}
+    ko = [x for x in det if not x["coherent"]]
+    motif = None if not ko else "; ".join(
+        f"relevé de terrain {t:g} h vs {x['source']} {x['h']:g} h : écart {x['ecart_h']:+g} h (toléré ± {x['tolerance_h']:g} h)" for x in ko)
+    return {"tm_terrain_controle": TERRAIN_ECART if ko else TERRAIN_COHERENT, "tm_terrain_controle_detail": det,
+            "tm_terrain_controle_motif": motif}
 
 
 def _first_of(*candidates):
@@ -2072,7 +2114,8 @@ TOTAL_FIELDS = {
 # Colonnes texte : « total » = nombre de sites renseignés (case vide / « n.d. » non comptée)
 TOTAL_COUNTS = {"estimation_theorique": ("fabricant_ge", "type_ge", "source_ge", "tm_source", "p_retenue_source")}
 # Colonnes à deux valeurs : « total » = nombre de sites avec la valeur signalée (1ʳᵉ), `sites` = nombre de sites renseignés
-TOTAL_OUI = {"analyse_variation": {"grande_difference": ("Oui", "Non"),
+TOTAL_OUI = {"estimation_theorique": {"tm_terrain_controle": ("En écart", "Cohérent", "Non comparable")},
+             "analyse_variation": {"grande_difference": ("Oui", "Non"),
                                    "alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)},
              "analyse_mensuelle": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)},
              "analyse_target": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)}}
