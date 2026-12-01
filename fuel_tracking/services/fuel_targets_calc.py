@@ -7,9 +7,11 @@ Target fuel mensuel CALCULÉ par site depuis le fichier « ESCO Senegal — Fuel
     « Senegal grid&fuel » (bloc « Genset fuel conso [L/yr] ») à l'intersection Typologie facturée × Puissance facturée ;
     target mensuel = annuel ÷ 12 (règle validée par l'utilisateur le 30/11/2026, contrôlée sur l'Output App Fuel d'octobre 2026) ;
   - Redevance = 0 → AUCUN target (pas de paiement de la Sonatel sur ce site) : le site est tracé avec son motif ;
-  - PRIORITÉ (décision du 01/12/2026) : onglet « New Target Senegal » (« La target annuelle qui doit être considérée dorénavant »,
-    colonne « Genset fuel conso [L/y] ») — si le site y figure, son target annuel ÷ 12 est retenu, MÊME si la redevance fuel
-    n'est pas facturée, avant KPIs par site et abaque. Onglet facultatif (fichiers antérieurs : règle ci-dessus inchangée).
+  - ORDRE DE PRIORITÉ (règle v3, 01/12/2026 (après-midi) — reproduit la colonne « Reference Monthly Fuel Targets » de l'onglet Akt Inv.
+    Senegal du closing d'octobre 2026, contrôlée site par site) : 1. « KPIs par site » si le site y figure, 2. sinon onglet
+    « New Target Senegal » (colonne « Genset fuel conso [L/y] ») si le site y figure, ces deux onglets QUELLE QUE SOIT la
+    redevance fuel ; 3. sinon, redevance « Oui » : abaque ; redevance « 0 » : pas de target. Onglet New Target facultatif.
+    (v2 du 01/12/2026 : New Target avant KPIs — écartée, ne correspondait pas à la référence du closing.)
 Stockage sans migration : une ligne FuelImportRow par site (raw_payload) dans le lot d'import ; FuelSiteTarget (écran
 Comparaison) n'est pas touché. Lecture seule du fichier ; aucune valeur inventée (case vide ≠ 0).
 """
@@ -23,12 +25,12 @@ from fuel_tracking.services import stock_import_files as F
 AKT, KPI, ABQ, NEW = "Akt Inv. Senegal", "KPIs par site", "Senegal grid&fuel", "New Target Senegal"
 FORMAT = "Fuel & Grid Targets (calcul)"
 ROWS_SHEET = "Targets fuel calculés"
-RULE = "target-fuel-calc-v2"
+RULE = "target-fuel-calc-v3"
 M_KPI, M_ABQ = "KPIs par site (Genset fuel conso [L/y])", "Abaque Senegal grid&fuel (Typologie × Puissance facturées)"
 M_NEW = "New Target Senegal (target annuelle à considérer dorénavant)"
 SRC_CALC = "Fichier Fuel & Grid Targets — target annuel ÷ 12"
 MOTIF_NON_FACTUREE = "redevance fuel non facturée (0) : pas de paiement de la Sonatel sur ce site, pas de target fuel"
-CACHE_PREFIX = "fuel-si:target-calc:v2"
+CACHE_PREFIX = "fuel-si:target-calc:v3"
 
 
 def _n(v) -> str:
@@ -147,8 +149,8 @@ def parse_abaque(rows) -> dict[str, dict[float, float]]:
 
 def compute(akt: dict, kpis: dict, abaque: dict, new: dict | None = None) -> dict[str, dict]:
     """{SITE: {redevance_fuel, typologie_facturee, puissance_facturee, target_annuel_l, target_mensuel_l, methode, motif}}.
-    `new` (onglet New Target Senegal) passe en premier, quelle que soit la redevance ; site absent de l'onglet Akt mais présent
-    dans New Target : ajouté (typologie / puissance facturées n.d.)."""
+    Ordre : KPIs par site, puis New Target Senegal (quelle que soit la redevance), puis abaque si redevance « Oui » ;
+    site absent de l'onglet Akt mais présent dans New Target : ajouté (typologie / puissance facturées n.d.)."""
     new = new or {}
     out = {}
     akt = {**akt, **{sid: {"redevance": None, "typologie": None, "puissance": None, "row": 0, "doublons": 0}
@@ -160,14 +162,14 @@ def compute(akt: dict, kpis: dict, abaque: dict, new: dict | None = None) -> dic
              "typologie_facturee": (str(a["typologie"]).strip() or None) if a["typologie"] is not None else None,
              "puissance_facturee": pui, "target_annuel_l": None, "target_mensuel_l": None, "methode": None, "motif": None,
              "row": a["row"], "doublons": a["doublons"]}
-        if new.get(sid) is not None:
+        if kpis.get(sid) is not None:
+            e["target_annuel_l"], e["methode"] = kpis[sid], M_KPI
+        elif new.get(sid) is not None:
             e["target_annuel_l"], e["methode"] = new[sid], M_NEW
         elif red in ("0", "0.0", "non"):
             e["motif"] = MOTIF_NON_FACTUREE
         elif red != "oui":
             e["motif"] = f"statut « Redevance Fuel facturée » non reconnu ({e['redevance_fuel'] or 'case vide'}) : target non calculé"
-        elif kpis.get(sid) is not None:
-            e["target_annuel_l"], e["methode"] = kpis[sid], M_KPI
         else:
             row = abaque.get(_n(a["typologie"])) if a["typologie"] is not None else None
             if row is None:
@@ -197,7 +199,7 @@ def process_targets_file(batch, file_bytes: bytes, file_name: str, sheets: dict)
     resolver = SiteResolver()
     ev = F.as_utc_datetime(d_fact)
     st = {"format": FORMAT, "regle": RULE, "date_facture": d_fact.isoformat(), "sites": len(res), "redevance_oui": 0,
-          "redevance_non_facturee": 0, "targets_new": 0, "targets_new_sans_redevance": 0, "targets_kpis": 0, "targets_abaque": 0,
+          "redevance_non_facturee": 0, "targets_new": 0, "targets_new_sans_redevance": 0, "targets_kpis": 0, "targets_kpis_sans_redevance": 0, "targets_abaque": 0,
           "non_calculables": 0, "sites_inconnus": 0, "onglet_new_target": _n(NEW) in sheets}
     out = []
     for sid, e in res.items():
@@ -213,9 +215,13 @@ def process_targets_file(batch, file_bytes: bytes, file_name: str, sheets: dict)
                 if _n(e["redevance_fuel"]) != "oui":
                     st["targets_new_sans_redevance"] += 1
                     msgs.append({"code": "NEW_TARGET_SANS_REDEVANCE", "message": "Target « New Target Senegal » retenu malgré une "
-                                 f"redevance fuel « {e['redevance_fuel'] or 'case vide'} » (priorité aux nouveaux targets)."})
+                                 f"redevance fuel « {e['redevance_fuel'] or 'case vide'} » (site absent de KPIs par site)."})
             elif e["methode"] == M_KPI:
                 st["targets_kpis"] += 1
+                if _n(e["redevance_fuel"]) != "oui":
+                    st["targets_kpis_sans_redevance"] += 1
+                    msgs.append({"code": "KPIS_SANS_REDEVANCE", "message": "Target « KPIs par site » retenu malgré une redevance "
+                                 f"fuel « {e['redevance_fuel'] or 'case vide'} » (KPIs par site prioritaire, comme le closing)."})
             elif e["methode"] == M_ABQ:
                 st["targets_abaque"] += 1
             else:

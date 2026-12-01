@@ -2949,8 +2949,7 @@ def targets_workbook(date_facture=datetime(2026, 10, 1)) -> dict:
            ["DKR_0003", "E", "A_Ax_S6", 1300, "Oui", "Oui", "0"]]          # puissance hors abaque
     kpi = [[None]] * 5 + [["Site ID", "Site Name", "Statut", "Batch", "Configuration", "Zone", "typo", "Load", None,
                            "Genset fuel conso [L/y] -->"]] + [
-        ["KLK_0497", "DIANKE", None, None, None, None, "A_Ax_S6", 1000, None, 8698.0],
-        ["ZIG_0349", "C", None, None, None, None, "A_Ax_S6", 1000, None, 5000.0]]
+        ["KLK_0497", "DIANKE", None, None, None, None, "A_Ax_S6", 1000, None, 8698.0]]
     abq = [[None], [None, "Genset fuel conso [L/yr]"], [None, None, 1000, 1500, 2000],
            [None, "A_Ax_S6", 4000, 5000, 6000], [None, "D2_GG S3 GE ", 7000, 8400, 9000], [None],
            [None, "Grid Purchase [kWh/year]"], [None, None, 1000, 1500, 2000], [None, "A_Ax_S6", 1, 2, 3]]
@@ -2970,7 +2969,7 @@ class TargetCalcTests(SimpleTestCase):
         self.assertEqual((res["KLK_0497"]["target_annuel_l"], res["KLK_0497"]["methode"]), (8698.0, TC.M_KPI))
         self.assertAlmostEqual(res["KLK_0497"]["target_mensuel_l"], 724.833333, places=5)     # = Ops octobre (724,83)
         self.assertEqual((res["DKR_0002"]["target_annuel_l"], res["DKR_0002"]["methode"]), (8400.0, TC.M_ABQ))   # libellé avec espace final
-        self.assertEqual((res["ZIG_0349"]["target_mensuel_l"], res["ZIG_0349"]["motif"]), (None, TC.MOTIF_NON_FACTUREE))  # KPIs ignoré
+        self.assertEqual((res["ZIG_0349"]["target_mensuel_l"], res["ZIG_0349"]["motif"]), (None, TC.MOTIF_NON_FACTUREE))  # ni KPIs ni New Target
         self.assertIsNone(res["THS_0001"]["target_mensuel_l"])
         self.assertIn("absente de l'abaque", res["THS_0001"]["motif"])
         self.assertIn("puissance facturée 1300", res["DKR_0003"]["motif"])
@@ -2997,7 +2996,7 @@ class TargetCalcTests(SimpleTestCase):
         self.assertIn("Akt Inv. Senegal", a["facturation_source"])
         self.assertTrue(a["target_source"].startswith(TC.SRC_CALC))
         a = S.target_analysis(row(), closing, {"KLK_0497": 1550.0}, None, calc)
-        self.assertEqual(a["target_mois_l"], 1550.0)                                     # Snowflake reste prioritaire
+        self.assertAlmostEqual(a["target_mois_l"], 724.833, places=3)                    # KPIs par site avant Snowflake (v3)
         z = dict(row(), site_id="ZIG_0349")
         a = S.target_analysis(z, closing, {}, None, calc)
         self.assertEqual((a["target_mois_l"], a["delta_l"], a["alerte"]), (None, None, None))   # pas de repli sur le closing
@@ -3061,14 +3060,14 @@ class StockEstimateTests(SimpleTestCase):
 
 
 class NewTargetSenegalTests(SimpleTestCase):
-    """Onglet « New Target Senegal » : prioritaire même sans redevance fuel (décision du 01/12/2026), ÷ 12."""
+    """Onglet « New Target Senegal » : après KPIs par site, avant l'abaque, même sans redevance fuel (règle v3), ÷ 12."""
 
     @staticmethod
     def wb():
         wb = targets_workbook()
         wb["New Target Senegal"] = [[None], ["CODE SITE ORANGE", "SITE NAME", "New/Old", "Genset fuel conso [L/y]", "Juillet"],
                                     ["ZIG_0349", "C", "New", 2400.0, 999.0],     # redevance 0 → New Target quand même
-                                    ["KLK_0497", "DIANKE", "New", 6000.0, 1.0],  # remplace KPIs (8698)
+                                    ["KLK_0497", "DIANKE", "New", 6000.0, 1.0],  # KPIs (8698) reste prioritaire
                                     ["NEW_0001", "X", "New", 1200.0, None],      # absent d'Akt → ajouté
                                     ["DKR_0002", "B", "Old", None, None]]        # case vide → règle habituelle (abaque)
         return wb
@@ -3083,10 +3082,40 @@ class NewTargetSenegalTests(SimpleTestCase):
         res = TC.compute(akt, TC.parse_kpis(wb["KPIs par site"]), TC.parse_abaque(wb["Senegal grid&fuel"]), new)
         self.assertEqual((res["ZIG_0349"]["target_mensuel_l"], res["ZIG_0349"]["methode"], res["ZIG_0349"]["motif"]),
                          (200.0, TC.M_NEW, None))
-        self.assertEqual((res["KLK_0497"]["target_mensuel_l"], res["KLK_0497"]["methode"]), (500.0, TC.M_NEW))
+        self.assertAlmostEqual(res["KLK_0497"]["target_mensuel_l"], 724.833333, places=5)        # KPIs avant New Target
+        self.assertEqual(res["KLK_0497"]["methode"], TC.M_KPI)
         self.assertEqual((res["NEW_0001"]["target_mensuel_l"], res["NEW_0001"]["redevance_fuel"]), (100.0, None))
         self.assertEqual((res["DKR_0002"]["target_annuel_l"], res["DKR_0002"]["methode"]), (8400.0, TC.M_ABQ))
         self.assertEqual(res["THS_0001"]["target_mensuel_l"], None)                       # hors New Target : inchangé
+
+    def test_regle_v3_reference_closing(self):
+        """Ordre KPIs par site → New Target → abaque (redevance Oui), = « Reference Monthly Fuel Targets » du closing
+        d'octobre 2026 (THS_0046 : KPIs 3488 → 290,67 ; New Target 2483 ignoré)."""
+        from fuel_tracking.services import fuel_targets_calc as TC
+
+        akt = {"THS_0046": {"redevance": "Oui", "typologie": "A_Ax_S6", "puissance": 1000, "row": 1, "doublons": 0},
+               "DBL_0102": {"redevance": 0, "typologie": "A_Ax_S6", "puissance": 1000, "row": 2, "doublons": 0},
+               "DKR_0028": {"redevance": 0, "typologie": "A_Ax_S6", "puissance": 1000, "row": 3, "doublons": 0},
+               "ZIG_0219": {"redevance": "Oui", "typologie": "A_Ax_S6", "puissance": 1000, "row": 4, "doublons": 0}}
+        abq = {"a_ax_s6": {1000.0: 2666.0}}
+        res = TC.compute(akt, {"THS_0046": 3488.0, "DBL_0102": 700.0}, abq, {"THS_0046": 2483.0, "DBL_0102": 999.0})
+        self.assertEqual((round(res["THS_0046"]["target_mensuel_l"], 2), res["THS_0046"]["methode"]), (290.67, TC.M_KPI))
+        self.assertEqual((round(res["DBL_0102"]["target_mensuel_l"], 2), res["DBL_0102"]["methode"]), (58.33, TC.M_KPI))  # redevance 0
+        self.assertEqual((res["DKR_0028"]["target_mensuel_l"], res["DKR_0028"]["motif"]), (None, TC.MOTIF_NON_FACTUREE))
+        self.assertEqual((round(res["ZIG_0219"]["target_mensuel_l"], 2), res["ZIG_0219"]["methode"]), (222.17, TC.M_ABQ))
+        self.assertEqual(TC.RULE, "target-fuel-calc-v3")
+
+    def test_kpis_avant_snowflake(self):
+        from fuel_tracking.services import fuel_targets_calc as TC
+        from fuel_tracking.services import stock_initial_sources as S
+
+        row = dict(TargetAnalysisTests.row(), site_id="THS_0046")
+        calc = {"fichier": "T.xlsx", "date_facture": "2026-10-01", "sites": {"THS_0046": {"target_mensuel_l": 290.67, "methode": TC.M_KPI}}}
+        a = S.target_analysis(row, {}, {"THS_0046": 1550.0}, None, calc)
+        self.assertEqual(a["target_mois_l"], 290.67)
+        self.assertIn(TC.M_KPI, a["target_source"])
+        calc["sites"]["THS_0046"]["methode"] = TC.M_ABQ                                  # abaque : Snowflake passe avant
+        self.assertEqual(S.target_analysis(row, {}, {"THS_0046": 1550.0}, None, calc)["target_mois_l"], 1550.0)
 
     def test_new_target_avant_snowflake(self):
         from fuel_tracking.services import fuel_targets_calc as TC
@@ -3524,14 +3553,15 @@ class AuditCorrectifsConsoTests(SimpleTestCase):
                 self.row("D", var=200.0, tm_compteur_a_verifier=True, tm_controleur_h=3.0),
                 self.row("E", p_retenue_kw=None, tm_rectifier_off_grid=True, tm_rectifier_h=10.0,
                          tm_rectifier_source="GOLD.RECTIFIER_REPORT (énergie ÷ puissance moyenne)")]
-        lines, det = report(rows, 1000.0, {"id": 10, "fichier": "T.xlsx", "regle": "target-fuel-calc-v2", "targets_new": 335,
-                                           "targets_new_sans_redevance": 29})
+        lines, det = report(rows, 1000.0, {"id": 10, "fichier": "T.xlsx", "regle": "target-fuel-calc-v3", "targets_new": 335,
+                                           "targets_new_sans_redevance": 29, "targets_kpis": 404, "targets_kpis_sans_redevance": 24,
+                                           "targets_abaque": 12})
         txt = "\n".join(lines)
         self.assertEqual([d["categorie"] for d in det], ["Calculé", CAT_FLAG, CAT_ZERO, CAT_TM_INCOHERENT,
                                                          "n.d. — 1. Puissance retenue n.d."])
         self.assertIn("Conso théorique : 440 L sur 3 site(s) / 5", txt)          # n.d. jamais compté comme 0
         self.assertIn("écart 560 L (44 % atteint)", txt)
-        self.assertIn("New Targets du fichier : 335 (dont 29 sans redevance fuel)", txt)
+        self.assertIn("Targets du fichier : KPIs par site 404 (dont 24 sans redevance fuel), New Target 335 (dont 29 sans redevance fuel), abaque 12", txt)
         self.assertIn("C2 compteur à vérifier    : 2 site(s) (dont 1 sans autre source cohérente → n.d.)", txt)
         self.assertIn("C3 RECTIFIER_REPORT       : 1 site(s) hors réseau sur 1", txt)
         self.assertIn("C4 0 h → 0 L              : 1 site(s)", txt)
@@ -3544,7 +3574,7 @@ class AuditCorrectifsConsoTests(SimpleTestCase):
 
         r = {"site_id": "X", "estimation_theorique": {"conso_theorique_l": 10.0}, "analyse_target": {}, "analyse_variation": {}}
         txt = "\n".join(report([r], 80000.0, {"id": 8, "fichier": "T.xlsx", "regle": "target-fuel-calc-v1"})[0])
-        self.assertIn("ANCIENNE RÈGLE : relancer ce lot", txt)
+        self.assertIn("ANCIENNE RÈGLE : réimporter le fichier", txt)
         self.assertIn("CORRECTIFS C1-C4 ABSENTS", txt)
 
 

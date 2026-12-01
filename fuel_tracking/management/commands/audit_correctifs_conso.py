@@ -56,10 +56,12 @@ def target_kind(src: str | None) -> str:
     s = src or ""
     if "New Target" in s:
         return "New Target Senegal"
+    if "KPIs par site" in s:
+        return "KPIs par site"
     if "Snowflake" in s:
         return "Snowflake (FACT_ENERGY_TARGETS_MTH)"
     if "Fuel & Grid Targets" in s:
-        return "Fichier Fuel & Grid Targets (KPIs / abaque)"
+        return "Fichier Fuel & Grid Targets (abaque)"
     return "Fichier de clôture" if s else "n.d."
 
 
@@ -124,12 +126,17 @@ def report(rows: list[dict], objectif: float, targets_batch: dict | None) -> tup
         out.append("Targets : aucun fichier « Fuel & Grid Targets » applicable à ce mois")
     else:
         regle = targets_batch.get("regle")
-        ok = regle == "target-fuel-calc-v2"
+        from fuel_tracking.services.fuel_targets_calc import RULE
+
+        ok = regle == RULE
         out.append(f"Targets : lot #{targets_batch.get('id')} « {targets_batch.get('fichier')} », règle {regle or 'n.d.'} — "
-                   + ("onglet New Target Senegal lu" if ok else "ANCIENNE RÈGLE : relancer ce lot (historique des imports → Relancer)"))
+                   + ("règle en vigueur (KPIs par site, puis New Target, puis abaque)" if ok
+                      else "ANCIENNE RÈGLE : réimporter le fichier (Configuration → Targets Fuel & Grid)"))
         if ok:
-            out.append(f"  New Targets du fichier : {targets_batch.get('targets_new')} "
-                       f"(dont {targets_batch.get('targets_new_sans_redevance')} sans redevance fuel)")
+            out.append(f"  Targets du fichier : KPIs par site {targets_batch.get('targets_kpis')} "
+                       f"(dont {targets_batch.get('targets_kpis_sans_redevance') or 0} sans redevance fuel), New Target "
+                       f"{targets_batch.get('targets_new')} (dont {targets_batch.get('targets_new_sans_redevance')} sans redevance fuel), "
+                       f"abaque {targets_batch.get('targets_abaque')}")
     tk = Counter(d["target_source"] for d in det)
     out.append("  Source du target par site : " + ", ".join(f"{k} {v}" for k, v in tk.most_common()))
     deployed = any("tm_compteur_a_verifier" in e for e in es)

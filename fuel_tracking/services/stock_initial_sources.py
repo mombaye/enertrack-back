@@ -807,9 +807,10 @@ def monthly_alert(delta, est, eq, mois_n: str | None, mois_n1: str | None, var=N
 
 
 # ── ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs TARGET (colonnes CE → CH du fichier Output App Fuel d'Ops) ─────────────
-# Source du target : onglet « New Target Senegal » du fichier Fuel & Grid Targets (priorité, même sans redevance fuel — décision
-# du 01/12/2026), sinon Snowflake FACT_ENERGY_TARGETS_MTH.MTH_FUEL_TARGET du mois N s'il est renseigné, sinon target calculé du
-# fichier Fuel & Grid Targets (KPIs par site / abaque), sinon le target du fichier de clôture du mois.
+# Source du target : target du fichier Fuel & Grid Targets venant des onglets « KPIs par site » ou « New Target Senegal » (priorité,
+# quelle que soit la redevance — règle v3 du 01/12/2026, = Reference Monthly Fuel Targets du closing), sinon Snowflake
+# FACT_ENERGY_TARGETS_MTH.MTH_FUEL_TARGET du mois N s'il est renseigné, sinon target du fichier par l'abaque, sinon le target du
+# fichier de clôture du mois.
 # Delta = Target − Estimation (comme Ops : négatif = consommation au-dessus du target) ; target 0 comparé comme Ops ;
 # alerte : |Delta| < 200 L conforme (mise en forme de la colonne CG du fichier).
 SRC_TARGET_SF = "Snowflake FACT_ENERGY_TARGETS_MTH (MTH_FUEL_TARGET)"
@@ -921,9 +922,9 @@ def target_alert(delta, est, tgt, mois_n: str | None, var=None, s: float = SEUIL
 def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = None, calc: dict | None = None,
                     seuil: str | None = None) -> dict:
     """Bloc « ANALYSE ESTIMATION CONSOMMATION FUEL MENSUELLE Vs TARGET » (formules du fichier Output App Fuel, CE → CH) :
-      - target_mois_l = Fuel target [L/mois] : onglet « New Target Senegal » du fichier Fuel & Grid Targets (target annuel ÷ 12,
-        même sans redevance fuel — décision du 01/12/2026), sinon Snowflake MTH_FUEL_TARGET du mois N, sinon target calculé du fichier
-        Fuel & Grid Targets (redevance fuel « Oui » : KPIs par site sinon abaque, ÷ 12 ; redevance « 0 » : pas de target),
+      - target_mois_l = Fuel target [L/mois] : fichier Fuel & Grid Targets, onglet « KPIs par site » puis « New Target Senegal »
+        (target annuel ÷ 12, quelle que soit la redevance — règle v3), sinon Snowflake MTH_FUEL_TARGET du mois N, sinon target du
+        fichier par l'abaque (redevance « Oui » ; redevance « 0 » : pas de target),
         sinon (site absent de ce fichier) target du fichier de clôture ;
       - target_l_j = Fuel target [L/jr] = target_mois_l ÷ jours du mois N ;
       - delta_l = target_mois_l − estimation_mois_l (Estimation Consommation Mois N du bloc mensuel) ;
@@ -936,14 +937,14 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
     fin = (lines.get(r["site_id"]) or {}).get("fin") or {}
     v_sf = (sf or {}).get(r["site_id"].upper())
     tc = ((calc or {}).get("sites") or {}).get(r["site_id"].upper())
-    from fuel_tracking.services.fuel_targets_calc import M_NEW
+    from fuel_tracking.services.fuel_targets_calc import M_KPI, M_NEW
 
-    new_t = tc is not None and tc.get("methode") == M_NEW and tc.get("target_mensuel_l") is not None
-    if new_t:   # priorité aux nouveaux targets (onglet New Target Senegal, décision du 01/12/2026), même sans redevance fuel
+    site_t = tc is not None and tc.get("methode") in (M_KPI, M_NEW) and tc.get("target_mensuel_l") is not None
+    if site_t:   # target propre au site (KPIs par site, puis New Target Senegal — règle v3), quelle que soit la redevance fuel
         from fuel_tracking.services.fuel_targets_calc import SRC_CALC
 
         tgt, motif = float(tc["target_mensuel_l"]), None
-        src = f"{SRC_CALC} ({M_NEW}) — {calc.get('fichier')}, date facture {calc.get('date_facture')}"
+        src = f"{SRC_CALC} ({tc['methode']}) — {calc.get('fichier')}, date facture {calc.get('date_facture')}"
     elif v_sf is not None:
         tgt, src, motif = float(v_sf), f"{SRC_TARGET_SF}, {m:%Y-%m}", None
     elif tc is not None:

@@ -611,10 +611,11 @@ class TargetsCalcView(APIView):
             "fichier": None if b is None else {
                 "id": b.pk, "file_name": b.file_name, "received_at": b.received_at, "date_facture": s.get("date_facture"),
                 **{k: s.get(k) for k in ("sites", "redevance_oui", "redevance_non_facturee", "targets_new", "targets_new_sans_redevance",
-                                         "targets_kpis", "targets_abaque", "non_calculables", "sites_inconnus", "onglet_new_target")}},
-            "regle": "Priorité à l'onglet « New Target Senegal » (target annuelle à considérer dorénavant), même sans redevance "
-                     "fuel ; sinon, Redevance Fuel facturée = Oui : KPIs par site « Genset fuel conso [L/y] », sinon abaque Senegal "
-                     "grid&fuel (Typologie × Puissance facturées). Target mensuel = annuel ÷ 12. Redevance = 0 sans New Target : pas de target.",
+                                         "targets_kpis", "targets_kpis_sans_redevance", "targets_abaque", "non_calculables", "sites_inconnus", "onglet_new_target")}},
+            "regle": "1. KPIs par site « Genset fuel conso [L/y] » si le site y figure ; 2. sinon onglet « New Target Senegal » ; "
+                     "ces deux onglets quelle que soit la redevance fuel ; 3. sinon, Redevance Fuel facturée = Oui : abaque Senegal "
+                     "grid&fuel (Typologie × Puissance facturées). Target mensuel = annuel ÷ 12. Redevance = 0 hors KPIs / New Target : "
+                     "pas de target (= « Reference Monthly Fuel Targets » du closing).",
             "data": rows[(page - 1) * limit:page * limit],
             "pagination": _pagination(page, limit, len(rows)),
         })
