@@ -75,6 +75,22 @@ def find_duplicate(file_hash: str, source_type: str | None = None):
     return qs.order_by("received_at").first()
 
 
+def stale_rule(file_hash: str, source_type: str, dup) -> str | None:
+    """Règle de calcul du lot ``dup`` quand ce même fichier n'a encore AUCUN lot accepté calculé avec la règle en vigueur
+    (fichier Fuel & Grid Targets importé avant un changement de règle) ; None sinon. Le réimport du même fichier est alors
+    recalculé au lieu d'être rejeté comme doublon (même effet que la relance tracée, sans passer par l'historique)."""
+    from fuel_tracking.models import FuelImportBatch as B
+    from fuel_tracking.services import fuel_targets_calc as TC
+
+    if source_type != "TARGET_FUEL" or (dup.summary or {}).get("format") != TC.FORMAT:
+        return None
+    lots = (B.objects.filter(file_hash=file_hash, source_type=source_type, status=B.Status.ACCEPTED, summary__format=TC.FORMAT)
+            .exclude(summary__has_key="annulation"))
+    if any((b.summary or {}).get("regle") == TC.RULE for b in lots.only("summary")):
+        return None
+    return (dup.summary or {}).get("regle") or "règle antérieure"
+
+
 def write_report(batch, folder: Path) -> Path | None:
     rows = batch.rows.exclude(validation_status="ACCEPTED").order_by("sheet_name", "row_number")
     path = folder / f"{batch.file_name}.rapport_lot_{batch.pk}.csv"
@@ -167,6 +183,17 @@ def process_bytes(data: bytes, file_name: str, source_type: str, *, origin: str 
     r = ensure_dirs() if move_files else None
 
     dup = None if relaunch_of else find_duplicate(file_hash, source_type)
+    regle = stale_rule(file_hash, source_type, dup) if dup is not None and dup.pk != batch.pk else None
+    if regle is not None:
+        from fuel_tracking.services import fuel_targets_calc as TC
+        from fuel_tracking.services.stock_registry import log_correction
+
+        batch.relaunch_of = dup
+        batch.relaunch_reason = (f"Réimport du même fichier : lot #{dup.pk} calculé avec la règle « {regle} », "
+                                 f"recalculé avec la règle en vigueur « {TC.RULE} ».")
+        log_correction("BATCH", dup.pk, "RELAUNCH", batch.relaunch_reason, user=user if (user and user.is_authenticated) else None,
+                       author_label=None if (user and user.is_authenticated) else "système")
+        dup = None
     if dup is not None and dup.pk != batch.pk:
         batch.duplicate_of = dup
         batch.status = B.Status.REJECTED

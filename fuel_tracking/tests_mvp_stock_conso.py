@@ -3181,6 +3181,25 @@ class TargetCalcImportTests(TmpRootMixin, TestCase):
 
         cache.clear()
 
+    def test_reimport_meme_fichier_apres_changement_de_regle(self):
+        """Fichier importé avec l'ancienne règle : le réimporter (même empreinte) le recalcule au lieu d'un rejet « doublon » ;
+        une fois recalculé avec la règle en vigueur, un nouveau réimport redevient un doublon."""
+        from fuel_tracking.models import FuelImportBatch as B, FuelRegistryCorrection
+        from fuel_tracking.services import fuel_targets_calc as TC
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        data = xlsx(targets_workbook())
+        v1 = P.process_bytes(data, "Targets.xlsx", "TARGET_FUEL", origin="UPLOAD")
+        B.objects.filter(pk=v1.pk).update(summary={**v1.summary, "regle": "target-fuel-calc-v1"})
+        v2 = P.process_bytes(data, "Targets.xlsx", "TARGET_FUEL", origin="UPLOAD")
+        self.assertEqual((v2.status, v2.summary["regle"], v2.relaunch_of_id), ("ACCEPTED", TC.RULE, v1.pk), v2.status_message)
+        self.assertIn("target-fuel-calc-v1", v2.relaunch_reason)
+        self.assertTrue(FuelRegistryCorrection.objects.filter(entity="BATCH", entity_id=v1.pk, action="RELAUNCH").exists())
+        self.assertEqual(TC.batch_for("2026-10").pk, v2.pk)                     # le lot recalculé est celui en vigueur
+        again = P.process_bytes(data, "Targets.xlsx", "TARGET_FUEL", origin="UPLOAD")
+        self.assertEqual((again.status, again.duplicate_of_id), ("REJECTED", v1.pk))
+        self.assertEqual(TC.batch_for("2026-10").pk, v2.pk)
+
     def test_import_et_lecture_par_mois(self):
         from fuel_tracking.models import FuelImportRow, FuelSiteTarget
         from fuel_tracking.services import fuel_targets_calc as TC
