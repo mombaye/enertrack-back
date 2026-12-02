@@ -2699,6 +2699,50 @@ class ColumnFiltersTests(SimpleTestCase):
         self.assertEqual(C._filter(rows, {"avec_ge": "non"}), [rows[1]])
 
 
+class ConsoPondereeTests(SimpleTestCase):
+    """% du temps par niveau de puissance (crête / médiane / minimale, ± 20 % de la médiane) et conso théorique pondérée."""
+
+    def test_bandes_par_rapport_a_la_mediane(self):
+        from fuel_tracking.services.stock_initial_sources import _bandes
+
+        # médiane 10 kW : crête ≥ 12, minimale ≤ 8 ; une valeur par jour, poids 1
+        r = _bandes("p_ge", [14, 13, 10, 10, 10, 11, 9, 10, 5, 7], 10.0)
+        self.assertEqual((r["p_ge_pct_crete"], r["p_ge_pct_mediane"], r["p_ge_pct_min"]), (20.0, 60.0, 20.0))
+        self.assertEqual((r["p_ge_crete_moy_kw"], r["p_ge_min_moy_kw"]), (13.5, 6.0))
+        # pondération par les heures de marche du jour (générateur)
+        r = _bandes("p_ge", [14, 10, 5], 10.0, [1, 8, 1])
+        self.assertEqual((r["p_ge_pct_crete"], r["p_ge_pct_mediane"], r["p_ge_pct_min"]), (10.0, 80.0, 10.0))
+        # aucune valeur : n.d., jamais 0
+        self.assertIsNone(_bandes("p_grid", [], None)["p_grid_pct_crete"])
+
+    def test_exemple_du_fuel_manager(self):
+        """360 h de marche : 3 % à la crête (CPH 4 L/h), 90 % à la médiane (3 L/h), 7 % à la minimale (2 L/h) → 1 065,6 L."""
+        from fuel_tracking.services.stock_initial_sources import theoretical_conso
+
+        # courbe linéaire CPH = 10·x (a = 0, b = 10, c = 0) et PRP 10 kW : CPH (L/h) = P (kW) × 1
+        e = {"p_ge_kw": 3.0, "p_rect_kw": None, "p_load_dc_kw": None, "p_batt_kw": None, "prp_kw": [10.0], "courbes_cph": [(0.0, 10.0, 0.0)],
+             "tm_retenu_h": 360.0, "type_ge": "T", "p_ge_pct_crete": 3.0, "p_ge_pct_mediane": 90.0, "p_ge_pct_min": 7.0,
+             "p_ge_crete_moy_kw": 4.0, "p_ge_min_moy_kw": 2.0}
+        r = theoretical_conso(e)
+        self.assertEqual(r["conso_theorique_l"], 1080.0)                       # conso théorique actuelle : CPH médian × 360 h, inchangée
+        self.assertEqual(r["conso_ponderee_l"], 1065.6)                        # 43,2 + 972 + 50,4
+        self.assertEqual([d["litres"] for d in r["conso_ponderee_detail"]], [43.2, 972.0, 50.4])
+        self.assertEqual([d["heures"] for d in r["conso_ponderee_detail"]], [10.8, 324.0, 25.2])
+
+    def test_raisons_quand_non_calculable(self):
+        from fuel_tracking.services.stock_initial_sources import theoretical_conso
+
+        base = {"p_ge_kw": 3.0, "prp_kw": [10.0], "courbes_cph": [(0.0, 10.0, 0.0)], "tm_retenu_h": 100.0, "type_ge": "T"}
+        r = theoretical_conso(dict(base))
+        self.assertIsNone(r["conso_ponderee_l"])
+        self.assertIn("répartition du temps", r["conso_ponderee_motif"])
+        r = theoretical_conso(dict(base, p_ge_pct_crete=10.0, p_ge_pct_mediane=90.0, p_ge_pct_min=0.0, p_ge_crete_moy_kw=11.0, p_ge_min_moy_kw=None))
+        self.assertIsNone(r["conso_ponderee_l"])
+        self.assertIn("105 % de la PRP", r["conso_ponderee_motif"])            # crête au-delà de la PRP : jamais plafonnée en silence
+        r = theoretical_conso(dict(base, tm_retenu_h=0))
+        self.assertEqual(r["conso_ponderee_l"], 0.0)                           # GE à l'arrêt
+
+
 class StockVsTheoreticalTests(MvpBase):
     """Bloc « ANALYSE VARIATION DE STOCK Vs ESTIMATION THÉORIQUE » : règles du fichier Output App Fuel d'Ops (octobre 2026)."""
 
