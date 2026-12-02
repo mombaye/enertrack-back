@@ -1377,7 +1377,8 @@ def _power_medians(rows, lines, kinds: dict, kva: dict) -> dict:
                       "battery_telemetry_points", "battery_charge_slots", "battery_charge_median_kw",
                       "battery_charge_median_current_a", "battery_charge_median_voltage_v", "battery_charge_values_kw",
                       "rect_power_points",
-                      "rect_power_median_kw", "rect_power_values_kw", "measured_conso_l")):
+                      "rect_power_median_kw", "rect_power_values_kw", "rect_power_min_kw", "rect_power_max_kw",
+                      "rect_power_n_min", "rect_power_n_max", "measured_conso_l")):
         sid = f["site_id"].upper()
         d0, d1 = span.get(sid, (None, None))
         if d0 and d0 < f["date"] <= d1:
@@ -1859,6 +1860,55 @@ def _batt_power(facts, nb_jours: int) -> dict:
             "p_batt_pos": pos, "p_batt_source": src, "p_batt_motif": motif, "p_batt_reserve": reserve}
 
 
+def _rect_minmax(mins: list, maxs: list, n_min: int, n_max: int, n: int, motif: str | None) -> dict:
+    moy = lambda xs: round(sum(xs) / len(xs), 2) if xs else None  # noqa: E731
+    pmin, pmax = moy(mins), moy(maxs)
+    out = {"p_rect_min_kw": pmin, "p_rect_max_kw": pmax, "p_rect_min_max_jours": len(mins), "p_rect_min_max_motif": motif,
+           "p_rect_pct_crete": None, "p_rect_pct_mediane": None, "p_rect_pct_min": None,
+           "p_rect_crete_moy_kw": pmax, "p_rect_min_moy_kw": pmin}   # niveaux de la conso pondérée = moyennes des max / min journaliers
+    if n > 0:
+        pc, pm = 100 * n_max / n, 100 * n_min / n
+        out.update({"p_rect_pct_crete": round(pc, 1), "p_rect_pct_min": round(pm, 1), "p_rect_pct_mediane": round(100 - pc - pm, 1)})
+    return out
+
+
+def _rect_minmax_jours(jours: list) -> dict:
+    """Puissance min / max du redresseur (décision du 03/12/2026) sur les jours qualifiés de la période du site (Date initiale →
+    Date finale) : MOYENNE des plus petites mesures de chaque jour et MOYENNE des plus grandes ; % du temps = part des mesures de
+    5 min de ces jours rattachées au min, à la médiane ou au max de leur jour (niveau le plus proche ; égalité → médiane).
+    Jours synchronisés avant cette version (min / max journaliers absents) : n.d. + raison, jamais l'ancien calcul en silence."""
+    ok = [f for f in jours if f.get("rect_power_min_kw") is not None and f.get("rect_power_max_kw") is not None]
+    if not ok:
+        motif = ("min / max journaliers du redresseur absents : relancer la synchronisation Snowflake de la période "
+                 "(sync_fuel_daily_facts)" if jours else None)
+        return _rect_minmax([], [], 0, 0, 0, motif)
+    motif = None if len(ok) == len(jours) else f"min / max journaliers disponibles sur {len(ok)} jour(s) sur {len(jours)} : resynchronisation partielle"
+    avec_n = [f for f in ok if f.get("rect_power_n_min") is not None and f.get("rect_power_n_max") is not None and f.get("rect_power_points")]
+    return _rect_minmax([float(f["rect_power_min_kw"]) for f in ok], [float(f["rect_power_max_kw"]) for f in ok],
+                        sum(f["rect_power_n_min"] for f in avec_n), sum(f["rect_power_n_max"] for f in avec_n),
+                        sum(f["rect_power_points"] for f in avec_n), motif)
+
+
+def _rect_minmax_valeurs(jours: list) -> dict:
+    """Même règle quand aucun jour n'est qualifié : min / max et niveaux calculés sur les mesures valides gardées pour chaque jour."""
+    from statistics import median
+
+    mins, maxs, n_min, n_max, n = [], [], 0, 0, 0
+    for vals in jours:
+        vals = [float(v) for v in vals if v is not None]
+        if not vals:
+            continue
+        lo, md, hi = min(vals), median(vals), max(vals)
+        mins.append(lo)
+        maxs.append(hi)
+        for v in vals:
+            d_lo, d_md, d_hi = abs(v - lo), abs(v - md), abs(v - hi)
+            n_max += d_hi < d_md and d_hi <= d_lo
+            n_min += d_lo < d_md and d_lo < d_hi
+        n += len(vals)
+    return _rect_minmax(mins, maxs, n_min, n_max, n, None)
+
+
 RECT_DAY_SLOTS = 288          # pas de 5 min par jour
 RECT_QUALIFIED_RATIO = 0.5    # jour qualifié : mesures valides ≥ 50 % des pas attendus
 RECT_SRC_DAY, RECT_SRC_PERIOD, RECT_SRC_NONE = "RECTIFIER_MEDIAN_DAY", "RECTIFIER_MEDIAN_PERIOD", "PUISSANCE_REDRESSEUR_INDISPONIBLE"
@@ -1888,10 +1938,16 @@ def _rect_power(facts, nb_jours: int) -> dict:
         kw, src = None, RECT_SRC_NONE
         motif = ("aucune mesure redresseur valide sur la période (statut Good/Aged/Warning, P_DC > 0, rendement 70-100 %)"
                  if not days else "mesures redresseur valides sans détail disponible : resynchronisation nécessaire")
-    used = qualified if day_kw is not None else (values if period_kw is not None else [])   # valeurs de la médiane retenue
-    return {**_bandes("p_rect", used, round(kw, 2) if kw is not None and used else None),
+    if day_kw is not None:
+        mm = _rect_minmax_jours([f for f in days if f["rect_power_median_kw"] is not None
+                                 and f["rect_power_points"] / RECT_DAY_SLOTS >= RECT_QUALIFIED_RATIO])
+    elif period_kw is not None:
+        mm = _rect_minmax_valeurs([f.get("rect_power_values_kw") or [] for f in days
+                                   if not (f["rect_power_points"] / RECT_DAY_SLOTS >= RECT_QUALIFIED_RATIO)])
+    else:
+        mm = _rect_minmax_jours([])
+    return {**mm,
             "p_rect_kw": round(kw, 2) if kw is not None else None, "p_rect_jours": len(qualified),
-            "p_rect_min_kw": round(min(used), 2) if used else None, "p_rect_max_kw": round(max(used), 2) if used else None,
             "p_rect_median_day_kw": day_kw, "p_rect_median_period_kw": period_kw, "p_rect_dispo_pct": dispo,
             "p_rect_source": src, "p_rect_motif": motif}
 
@@ -2019,7 +2075,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
                                          p_grid_kw=pw.get("p_grid_kw"), p_grid_jours=pw.get("p_grid_jours"),
                                          # min / max : mêmes valeurs journalières que la médiane (même filtre, même période)
                                          **{k: pw.get(k) for k in ("p_rect_min_kw", "p_rect_max_kw", "p_ge_min_kw", "p_ge_max_kw",
-                                                                   "p_grid_min_kw", "p_grid_max_kw")},
+                                                                   "p_grid_min_kw", "p_grid_max_kw", "p_rect_min_max_motif", "p_rect_min_max_jours")},
                                          # % du temps à chaque niveau (crête / médiane / minimale) et puissances moyennes des niveaux
                                          **{f"{pre}_{k}": pw.get(f"{pre}_{k}") for pre in ("p_rect", "p_ge", "p_grid", "p_load_dc")
                                             for k in ("pct_crete", "pct_mediane", "pct_min", "crete_moy_kw", "min_moy_kw")},

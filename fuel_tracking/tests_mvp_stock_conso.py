@@ -1350,6 +1350,10 @@ class FmsFromDailyFactsTests(MvpBase):
             q = build_daily_facts_sql([1], with_tracker=tr)
             self.assertEqual(re.findall(r"%(?!\(\w+\)s|%)", q), [], f"« % » littéral (tracker={tr})")
         self.assertIn("rect_power_daily AS (", sql)   # la puissance redresseur reste calculée
+        # min / max journaliers et mesures de 5 min par niveau (décision du 03/12/2026)
+        self.assertIn("MIN(rect_kw) AS rect_power_min_kw, MAX(rect_kw) AS rect_power_max_kw", sql)
+        self.assertIn("MEDIAN(rect_kw) OVER (PARTITION BY data_id, day) AS d_med", sql)
+        self.assertIn("rp.rect_power_min_kw, rp.rect_power_max_kw, rp.rect_power_n_min, rp.rect_power_n_max", sql)
 
 
 class StockInitialPairCacheTests(MvpBase):
@@ -2130,17 +2134,36 @@ class PowerMediansTests(MvpBase):
         r = S._rect_power([jour(204, 4.985), jour(160, 5.2), jour(20, 9.0, [9.0] * 20)], 3)
         self.assertEqual((r["p_rect_kw"], r["p_rect_jours"], r["p_rect_source"], r["p_rect_motif"]), (5.09, 2, "RECTIFIER_MEDIAN_DAY", None))
         self.assertEqual((r["p_rect_median_day_kw"], r["p_rect_median_period_kw"], r["p_rect_dispo_pct"]), (5.093, None, 44.4))
-        self.assertEqual((r["p_rect_min_kw"], r["p_rect_max_kw"]), (round(4.985, 2), 5.2))   # jour non qualifié (9 kW) exclu
-        # Aucun jour qualifié : médiane de toutes les mesures valides de la période
+        # jours synchronisés avant le 03/12/2026 (sans min / max journaliers) : n.d. + raison, jamais l'ancien min / max en silence
+        self.assertEqual((r["p_rect_min_kw"], r["p_rect_max_kw"], r["p_rect_pct_min"]), (None, None, None))
+        self.assertIn("relancer la synchronisation", r["p_rect_min_max_motif"])
+        # Aucun jour qualifié : médiane de toutes les mesures valides de la période ; min / max = moyenne des min / max de chaque jour
         r = S._rect_power([jour(100, 3.0, [2.0, 3.0, 4.0]), jour(50, 6.0, [5.0, 6.0])], 2)
         self.assertEqual((r["p_rect_kw"], r["p_rect_source"], r["p_rect_median_period_kw"]), (4.0, "RECTIFIER_MEDIAN_PERIOD", 4.0))
         self.assertIn("aucun jour ≥ 50 %", r["p_rect_motif"])
-        self.assertEqual((r["p_rect_min_kw"], r["p_rect_max_kw"]), (2.0, 6.0))   # toutes les mesures valides de la période
+        self.assertEqual((r["p_rect_min_kw"], r["p_rect_max_kw"]), (3.5, 5.0))   # (2 + 5) / 2 et (4 + 6) / 2
         # Aucune mesure valide : null, jamais 0
         r = S._rect_power([jour(None, None), {}], 2)
         self.assertEqual((r["p_rect_kw"], r["p_rect_source"]), (None, "PUISSANCE_REDRESSEUR_INDISPONIBLE"))
         self.assertEqual((r["p_rect_min_kw"], r["p_rect_max_kw"]), (None, None))
         self.assertIn("aucune mesure redresseur valide", r["p_rect_motif"])
+
+    def test_redresseur_moyenne_des_min_max_journaliers(self):
+        """Décision du 03/12/2026 : min / max du redresseur = moyenne des min / max de chaque jour de la période du site ;
+        % du temps = part des mesures de 5 min rattachées au min, à la médiane ou au max de leur jour."""
+        from fuel_tracking.services import stock_initial_sources as S
+
+        j = lambda med, mn, mx, n_min, n_max, pts=200: {"rect_power_points": pts, "rect_power_median_kw": med, "rect_power_values_kw": None,  # noqa: E731
+                                                         "rect_power_min_kw": mn, "rect_power_max_kw": mx, "rect_power_n_min": n_min, "rect_power_n_max": n_max}
+        r = S._rect_power([j(3.6, 3.0, 4.0, 20, 30), j(3.7, 3.2, 4.4, 10, 40)], 2)
+        self.assertEqual((r["p_rect_min_kw"], r["p_rect_max_kw"]), (3.1, 4.2))                  # (3,0 + 3,2) / 2 ; (4,0 + 4,4) / 2
+        self.assertEqual((r["p_rect_pct_min"], r["p_rect_pct_crete"], r["p_rect_pct_mediane"]), (7.5, 17.5, 75.0))   # 30 / 400 ; 70 / 400
+        self.assertEqual((r["p_rect_min_moy_kw"], r["p_rect_crete_moy_kw"]), (3.1, 4.2))        # niveaux de la conso pondérée
+        self.assertIsNone(r["p_rect_min_max_motif"])
+        # resynchronisation partielle : moyenne sur les jours disponibles, signalée
+        r = S._rect_power([j(3.6, 3.0, 4.0, 20, 30), j(3.7, None, None, None, None)], 2)
+        self.assertEqual((r["p_rect_min_kw"], r["p_rect_max_kw"]), (3.0, 4.0))
+        self.assertIn("1 jour(s) sur 2", r["p_rect_min_max_motif"])
 
     def test_load_dc(self):
         """Load DC = médiane LOAD_W journaliers (W → kW), 0 non compté."""

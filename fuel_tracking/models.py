@@ -997,6 +997,16 @@ class FuelSiteDailyFacts(models.Model):
                                                help_text="Médiane du jour de P_DC ÷ (rendement/100) ÷ 1000 (kW), mesures valides.")
     rect_power_values_kw = models.JSONField(null=True, blank=True,
                                             help_text="Mesures valides (kW) des jours NON qualifiés (< 50 % de 288) : repli médiane période.")
+    # Décision du 03/12/2026 : puissance min / max du redresseur = MOYENNE des min / max journaliers sur la période du site ;
+    # % du temps = part des mesures de 5 min rattachées au min, à la médiane ou au max du jour (niveau le plus proche).
+    rect_power_min_kw = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True,
+                                            help_text="Plus petite mesure valide du jour (kW).")
+    rect_power_max_kw = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True,
+                                            help_text="Plus grande mesure valide du jour (kW).")
+    rect_power_n_min = models.IntegerField(null=True, blank=True,
+                                           help_text="Mesures de 5 min du jour plus proches du min du jour que de la médiane et du max.")
+    rect_power_n_max = models.IntegerField(null=True, blank=True,
+                                           help_text="Mesures de 5 min du jour plus proches du max du jour que de la médiane (égalité min / max → max).")
 
     synced_at = models.DateTimeField(default=timezone.now)
 

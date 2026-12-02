@@ -227,10 +227,21 @@ rect_power_valid AS (
       AND P_DC > 0
       AND RECTIFIER_EFFICIENCY BETWEEN {eff_min} AND {eff_max}
 ),
+rect_power_banded AS (
+    -- min, médiane et max du jour à côté de chaque mesure (décision du 03/12/2026 : part du temps par niveau, mesures de 5 min)
+    SELECT data_id, day, rect_kw,
+           MIN(rect_kw) OVER (PARTITION BY data_id, day) AS d_min,
+           MEDIAN(rect_kw) OVER (PARTITION BY data_id, day) AS d_med,
+           MAX(rect_kw) OVER (PARTITION BY data_id, day) AS d_max
+    FROM rect_power_valid
+),
 rect_power_daily AS (
     SELECT data_id, day, COUNT(*) AS rect_power_points, MEDIAN(rect_kw) AS rect_power_median_kw,
-           IFF(COUNT(*) < {day_slots} * {qualified_ratio}, ARRAY_AGG(ROUND(rect_kw, 4)), NULL) AS rect_power_values
-    FROM rect_power_valid GROUP BY data_id, day
+           IFF(COUNT(*) < {day_slots} * {qualified_ratio}, ARRAY_AGG(ROUND(rect_kw, 4)), NULL) AS rect_power_values,
+           MIN(rect_kw) AS rect_power_min_kw, MAX(rect_kw) AS rect_power_max_kw,
+           COUNT_IF(ABS(rect_kw - d_min) < ABS(rect_kw - d_med) AND ABS(rect_kw - d_min) < ABS(rect_kw - d_max)) AS rect_power_n_min,
+           COUNT_IF(ABS(rect_kw - d_max) < ABS(rect_kw - d_med) AND ABS(rect_kw - d_max) <= ABS(rect_kw - d_min)) AS rect_power_n_max
+    FROM rect_power_banded GROUP BY data_id, day
 ),
 universe AS (
     SELECT data_id, day FROM genset
@@ -252,7 +263,8 @@ SELECT u.data_id, u.day,
        f.measured_l, f.raw_points, g.total_h, f.fms_level,
        ld.load_w, b.charge_ah, b.discharge_ah, bd.batt_points, bd.batt_pos, bd.batt_i_med, bd.batt_v_med,
        bd.batt_kw_med, bd.batt_values,
-       rp.rect_power_points, rp.rect_power_median_kw, rp.rect_power_values
+       rp.rect_power_points, rp.rect_power_median_kw, rp.rect_power_values,
+       rp.rect_power_min_kw, rp.rect_power_max_kw, rp.rect_power_n_min, rp.rect_power_n_max
 FROM universe u
 LEFT JOIN genset g ON g.data_id = u.data_id AND g.day = u.day
 LEFT JOIN tracker_daily td ON td.data_id = u.data_id AND td.day = u.day
@@ -333,7 +345,7 @@ def fetch_daily_facts(data_ids: list[int], d_start: date, d_end: date, country: 
                  slots, active_slots, p_dc_ge, eff_ge, p_dc_act, eff_act, p_dc_day, eff_day,
                  ac_w, ac_energy, ac_points, measured_l, raw_points, total_h, fms_level,
                  load_w, charge_ah, discharge_ah, b_pts, b_pos, b_i, b_v, b_kw, b_vals,
-                 rect_pts, rect_med, rect_vals) in cur.fetchall():
+                 rect_pts, rect_med, rect_vals, rect_min, rect_max, rect_n_min, rect_n_max) in cur.fetchall():
                 rows.append({
                     "data_id": int(data_id), "date": day,
                     "dse_runtime_h": _dec(dse_h), "dg_on_runtime_h": _dec(dg_on_h), "dg_production_kwh": _dec(prod_kwh),
@@ -359,6 +371,9 @@ def fetch_daily_facts(data_ids: list[int], d_start: date, d_end: date, country: 
                     "rect_power_points": int(rect_pts) if rect_pts is not None else None,
                     "rect_power_median_kw": _dec(rect_med),
                     "rect_power_values_kw": _values(rect_vals),
+                    "rect_power_min_kw": _dec(rect_min), "rect_power_max_kw": _dec(rect_max),
+                    "rect_power_n_min": int(rect_n_min) if rect_n_min is not None else None,
+                    "rect_power_n_max": int(rect_n_max) if rect_n_max is not None else None,
                 })
     finally:
         conn.close()
