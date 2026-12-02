@@ -139,3 +139,90 @@ class ResumeCampaignTests(TestCase):
         self.cert.refresh_from_db()
         self.assertEqual(self.cert.status, CertificationBatch.Status.DONE)
         self.assertEqual(self.cert.fms_unavailable, 2)
+
+
+class LaunchSequentialTests(TestCase):
+    """Lancement d'une campagne : préchargement puis calcul de TOUTES les factures dans la même tâche (02/12/2026 :
+    1 808 factures restées à 26 / 1 808 derrière les synchros de la file « celery »). La campagne se termine toujours."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.site = Site.objects.create(site_id="DKR_0303", name="S")
+        self.batch = ImportBatch.objects.create(source_filename="octobre.xlsx")
+        for n in range(3):
+            SonatelInvoice.objects.create(batch=self.batch, numero_compte_contrat=f"C{n}", numero_facture=f"F{n}", site=self.site,
+                                          date_debut_periode=date(2026, 9, 1), date_fin_periode=date(2026, 9, 30),
+                                          conso_facturee=Decimal("900"))
+        SonatelInvoice.objects.create(batch=self.batch, numero_compte_contrat="INCONNU", numero_facture="FX",
+                                      date_debut_periode=date(2026, 9, 1), date_fin_periode=date(2026, 9, 30))
+        self.cert = CertificationBatch.objects.create(import_batch=self.batch)
+
+    def _service(self, fail_prefetch=False):
+        from django.core.cache import cache
+
+        from certification.services.efms import EfmsConnectionError
+        from certification.services.snowflake_efms import SnowflakeEfmsService as Real
+
+        class Svc(Real):
+            calls = []
+
+            def __init__(self, cert_batch=None):
+                self.cert_batch = cert_batch
+
+            def prefetch_batch(self, cert_batch_id, groups):
+                if fail_prefetch:
+                    raise EfmsConnectionError("Snowflake injoignable")
+                entry = {self._cache_entry_key(s, d1, d2): {"periode": Decimal("900"), "30j": Decimal("900"),
+                                                            "last_month_date": None}
+                         for sites, d1, d2 in groups for s in sites}
+                cache.set(self._cache_key_grid(cert_batch_id), entry)
+                cache.set(self._cache_key_acm(cert_batch_id), {})
+
+            def get_conso_periode(self, *a):
+                Svc.calls.append("repli")
+                return None, "none"
+
+        return Svc
+
+    def _launch(self, svc, boom=None):
+        from certification.tasks import _certify_result, launch_certification_batch
+
+        def certify(result, efms):
+            if boom and result.invoice.numero_facture == boom:
+                raise RuntimeError("erreur sur une facture")
+            return _certify_result(result, efms)
+
+        with mock.patch("certification.tasks.EfmsService", svc), mock.patch("certification.tasks._certify_result", certify), \
+                mock.patch("certification.tasks.check_montant_coherence", return_value=(None, None, None, None)):
+            try:
+                launch_certification_batch(self.cert.id)
+            except Exception:
+                pass
+        self.cert.refresh_from_db()
+        return {r.invoice.numero_facture: r.status for r in CertificationResult.objects.filter(cert_batch=self.cert)
+                .select_related("invoice")}
+
+    def test_toutes_les_factures_calculees_et_campagne_terminee(self):
+        svc = self._service()
+        st = self._launch(svc)
+        P = CertificationResult.Status.PENDING_CERTIFICATION
+        self.assertEqual(st["FX"], CertificationResult.Status.UNKNOWN_CONTRACT)
+        self.assertTrue(all(st[f] != P for f in ("F0", "F1", "F2")))
+        self.assertEqual(self.cert.status, CertificationBatch.Status.DONE)
+        self.assertIsNotNone(self.cert.finished_at)
+        self.assertEqual(self.cert.total, 4)
+        self.assertEqual(svc.calls, [])                       # valeurs préchargées : aucune requête de repli
+
+    def test_facture_en_erreur_reste_en_attente_sans_bloquer_les_autres(self):
+        st = self._launch(self._service(), boom="F1")
+        self.assertEqual(st["F1"], CertificationResult.Status.PENDING_CERTIFICATION)
+        self.assertNotEqual(st["F0"], CertificationResult.Status.PENDING_CERTIFICATION)
+        self.assertNotEqual(st["F2"], CertificationResult.Status.PENDING_CERTIFICATION)
+        self.assertEqual(self.cert.status, CertificationBatch.Status.DONE)   # « Reprendre le calcul » proposera F1
+
+    def test_snowflake_injoignable_campagne_en_echec_reprise_possible(self):
+        st = self._launch(self._service(fail_prefetch=True))
+        self.assertEqual(self.cert.status, CertificationBatch.Status.FAILED)
+        self.assertEqual(sorted(s for f, s in st.items() if f != "FX"), [CertificationResult.Status.PENDING_CERTIFICATION] * 3)

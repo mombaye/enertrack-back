@@ -20,8 +20,9 @@
 import logging
 from decimal import Decimal, InvalidOperation
 
-from celery import shared_task, chord, group
+from celery import shared_task
 from django.db import DatabaseError, transaction
+from django.core.cache import cache
 from django.db.models import F
 from django.utils import timezone
 
@@ -260,138 +261,143 @@ def certify_single_invoice(self, result_id: int) -> dict:
         logger.error(f"[certify] CertificationResult #{result_id} introuvable.")
         return {"result_id": result_id, "status": "ERROR", "error": "not_found"}
 
+    try:
+        return _certify_result(result, EfmsService(cert_batch=result.cert_batch))
+    except Exception as exc:
+        logger.exception(f"[certify] Erreur inattendue result #{result_id}: {exc}")
+        raise self.retry(exc=exc)
+
+
+def _certify_result(result, efms) -> dict:
+    """Calcul complet d'UNE facture (étapes 4 à 8) et enregistrement de son statut. `efms` fournit les valeurs
+    préchargées (get_prefetched_entries) et, si une entrée manque, les requêtes de repli. Lève en cas d'erreur."""
+    result_id     = result.id
     invoice       = result.invoice
     cert_batch_id = result.cert_batch_id
     site_id       = result.site.site_id
 
-    try:
-        efms = EfmsService(cert_batch=result.cert_batch)
 
-        # ── Étape 4 : Normalisation conso facturée ────────────────────────────
-        nb_jours = None
-        if invoice.date_debut_periode and invoice.date_fin_periode:
-            nb_jours = (invoice.date_fin_periode - invoice.date_debut_periode).days + 1
+    # ── Étape 4 : Normalisation conso facturée ────────────────────────────
+    nb_jours = None
+    if invoice.date_debut_periode and invoice.date_fin_periode:
+        nb_jours = (invoice.date_fin_periode - invoice.date_debut_periode).days + 1
 
-        conso_p   = invoice.conso_facturee
-        conso_30j = (
-            Decimal(str(conso_p)) * 30 / Decimal(str(nb_jours))
-            if conso_p and nb_jours and nb_jours > 0 else None
-        )
+    conso_p   = invoice.conso_facturee
+    conso_30j = (
+        Decimal(str(conso_p)) * 30 / Decimal(str(nb_jours))
+        if conso_p and nb_jours and nb_jours > 0 else None
+    )
 
-        result.conso_facturee_periode = conso_p
-        result.nb_jours_facturation   = nb_jours
-        result.conso_facturee_30j     = conso_30j
+    result.conso_facturee_periode = conso_p
+    result.nb_jours_facturation   = nb_jours
+    result.conso_facturee_30j     = conso_30j
 
-        date_debut = invoice.date_debut_periode
-        date_fin   = invoice.date_fin_periode
+    date_debut = invoice.date_debut_periode
+    date_fin   = invoice.date_fin_periode
 
-        # ── Étape 5 : Source PRIMAIRE — Grid ─────────────────────────────────
-        # Une lecture de cache par source. Entrée présente mais vide = le préchargement a déjà interrogé
-        # Snowflake pour cette période exacte sans rien trouver : les requêtes de repli (mêmes fenêtres,
-        # mêmes filtres) redonneraient le même « rien », au prix de 3 connexions par facture.
-        grid_entry, acm_entry = (
-            efms.get_prefetched_entries(cert_batch_id, site_id, date_debut, date_fin)
-            if date_debut and date_fin else (None, None)
-        )
-        grid_p, grid_30j, last_month = (
-            (grid_entry.get("periode"), grid_entry.get("30j"), grid_entry.get("last_month_date"))
-            if grid_entry else (None, None, None)
-        )
+    # ── Étape 5 : Source PRIMAIRE — Grid ─────────────────────────────────
+    # Une lecture de cache par source. Entrée présente mais vide = le préchargement a déjà interrogé
+    # Snowflake pour cette période exacte sans rien trouver : les requêtes de repli (mêmes fenêtres,
+    # mêmes filtres) redonneraient le même « rien », au prix de 3 connexions par facture.
+    grid_entry, acm_entry = (
+        efms.get_prefetched_entries(cert_batch_id, site_id, date_debut, date_fin)
+        if date_debut and date_fin else (None, None)
+    )
+    grid_p, grid_30j, last_month = (
+        (grid_entry.get("periode"), grid_entry.get("30j"), grid_entry.get("last_month_date"))
+        if grid_entry else (None, None, None)
+    )
 
-        if grid_p is None and grid_30j is None and grid_entry is None and date_debut and date_fin:
-            try:
-                grid_p, method = efms.get_conso_periode(site_id, date_debut, date_fin)
-                if grid_p is None:
-                    grid_30j_val, last_month = efms.get_conso_last_complete_month(site_id, date_debut)
-                    grid_30j = grid_30j_val
-                else:
-                    grid_30j = grid_p * 30 / Decimal(str(nb_jours)) if nb_jours else None
-            except EfmsConnectionError as e:
-                result.fms_error = f"eFMS inaccessible: {e}"
-            except EfmsQueryError as e:
-                result.fms_error = str(e)
-
-        if grid_p is not None or grid_30j is not None:
-            # Grid disponible → source principale
-            result.fms_available           = True
-            result.conso_fms_periode       = grid_p
-            result.conso_fms_30j           = grid_30j
-            result.fms_last_complete_month = last_month
-
-            # Charger ACM informatif (Grid primaire mais ACM affiché)
-            acm_p_info, acm_30j_info = (
-                (acm_entry.get("periode"), acm_entry.get("30j")) if acm_entry else (None, None)
-            )
-            if acm_p_info is not None or acm_30j_info is not None:
-                result.estim_conso_acm_periode = acm_p_info
-                result.estim_conso_acm_30j     = acm_30j_info
-
-        else:
-            # ── Étape 5B : Fallback — ACM ─────────────────────────────────────
-            acm_p, acm_30j = (
-                (acm_entry.get("periode"), acm_entry.get("30j")) if acm_entry else (None, None)
-            )
-
-            if acm_p is None and acm_30j is None and acm_entry is None and date_debut and date_fin:
-                try:
-                    acm_p, acm_30j = efms.get_conso_acm(site_id, date_debut, date_fin)
-                except EfmsConnectionError as e:
-                    result.acm_error = f"eFMS inaccessible: {e}"
-                except EfmsQueryError as e:
-                    result.acm_error = str(e)
-
-            if acm_p is not None or acm_30j is not None:
-                result.fms_available           = True
-                result.conso_fms_periode       = acm_p
-                result.conso_fms_30j           = acm_30j
-                result.acm_available           = True
-                result.estim_conso_acm_periode = acm_p
-                result.estim_conso_acm_30j     = acm_30j
+    if grid_p is None and grid_30j is None and grid_entry is None and date_debut and date_fin:
+        try:
+            grid_p, method = efms.get_conso_periode(site_id, date_debut, date_fin)
+            if grid_p is None:
+                grid_30j_val, last_month = efms.get_conso_last_complete_month(site_id, date_debut)
+                grid_30j = grid_30j_val
             else:
-                result.fms_available = False
-                if not result.fms_error and not result.acm_error:
-                    result.fms_error = "Grid et ACM indisponibles pour ce site"
+                grid_30j = grid_p * 30 / Decimal(str(nb_jours)) if nb_jours else None
+        except EfmsConnectionError as e:
+            result.fms_error = f"eFMS inaccessible: {e}"
+        except EfmsQueryError as e:
+            result.fms_error = str(e)
 
-        # ── Étape 6 : Historique interne Senelec ─────────────────────────────
-        result.histo_last_conso, result.histo_3mois_avg = _fetch_internal_history(invoice)
+    if grid_p is not None or grid_30j is not None:
+        # Grid disponible → source principale
+        result.fms_available           = True
+        result.conso_fms_periode       = grid_p
+        result.conso_fms_30j           = grid_30j
+        result.fms_last_complete_month = last_month
 
-        # ── Étape 7 : Règles de certification (v5) ────────────────────────────
-        _apply_certification_rules(result)
-
-        # ── Étape 8 : Cohérence montant ───────────────────────────────────────
-        try:
-            mhtva, variation, coherent, err8 = check_montant_coherence(invoice)
-            result.montant_htva_calcule  = mhtva
-            result.variation_montant_pct = variation
-            result.montant_coherent      = coherent
-            result.montant_check_error   = err8
-        except Exception as exc8:
-            result.montant_check_error = f"Erreur étape 8: {exc8}"
-
-        # force_update : si la campagne a été supprimée pendant le calcul, ne jamais recréer le résultat.
-        try:
-            with transaction.atomic():  # point de sauvegarde : l'échec n'invalide pas la transaction englobante
-                result.save(force_update=True)
-        except DatabaseError:
-            if not CertificationResult.objects.filter(pk=result_id).exists():
-                logger.info("[certify] #%d : campagne supprimée pendant le calcul — abandon", result_id)
-                return {"result_id": result_id, "status": "CANCELLED"}
-            raise
-        _increment_batch_counter(cert_batch_id, result.status)
-
-        logger.info(
-            "[certify] #%d → %s | rule=%s | grid=%s | acm_fallback=%s | acm_info=%s | alert=%s",
-            result_id, result.status, result.certified_by_rule,
-            result.fms_available and not result.acm_available,
-            result.acm_available,
-            result.estim_conso_acm_periode is not None,
-            result.flag_mesure_alert,
+        # Charger ACM informatif (Grid primaire mais ACM affiché)
+        acm_p_info, acm_30j_info = (
+            (acm_entry.get("periode"), acm_entry.get("30j")) if acm_entry else (None, None)
         )
-        return {"result_id": result_id, "status": result.status}
+        if acm_p_info is not None or acm_30j_info is not None:
+            result.estim_conso_acm_periode = acm_p_info
+            result.estim_conso_acm_30j     = acm_30j_info
 
-    except Exception as exc:
-        logger.exception(f"[certify] Erreur inattendue result #{result_id}: {exc}")
-        raise self.retry(exc=exc)
+    else:
+        # ── Étape 5B : Fallback — ACM ─────────────────────────────────────
+        acm_p, acm_30j = (
+            (acm_entry.get("periode"), acm_entry.get("30j")) if acm_entry else (None, None)
+        )
+
+        if acm_p is None and acm_30j is None and acm_entry is None and date_debut and date_fin:
+            try:
+                acm_p, acm_30j = efms.get_conso_acm(site_id, date_debut, date_fin)
+            except EfmsConnectionError as e:
+                result.acm_error = f"eFMS inaccessible: {e}"
+            except EfmsQueryError as e:
+                result.acm_error = str(e)
+
+        if acm_p is not None or acm_30j is not None:
+            result.fms_available           = True
+            result.conso_fms_periode       = acm_p
+            result.conso_fms_30j           = acm_30j
+            result.acm_available           = True
+            result.estim_conso_acm_periode = acm_p
+            result.estim_conso_acm_30j     = acm_30j
+        else:
+            result.fms_available = False
+            if not result.fms_error and not result.acm_error:
+                result.fms_error = "Grid et ACM indisponibles pour ce site"
+
+    # ── Étape 6 : Historique interne Senelec ─────────────────────────────
+    result.histo_last_conso, result.histo_3mois_avg = _fetch_internal_history(invoice)
+
+    # ── Étape 7 : Règles de certification (v5) ────────────────────────────
+    _apply_certification_rules(result)
+
+    # ── Étape 8 : Cohérence montant ───────────────────────────────────────
+    try:
+        mhtva, variation, coherent, err8 = check_montant_coherence(invoice)
+        result.montant_htva_calcule  = mhtva
+        result.variation_montant_pct = variation
+        result.montant_coherent      = coherent
+        result.montant_check_error   = err8
+    except Exception as exc8:
+        result.montant_check_error = f"Erreur étape 8: {exc8}"
+
+    # force_update : si la campagne a été supprimée pendant le calcul, ne jamais recréer le résultat.
+    try:
+        with transaction.atomic():  # point de sauvegarde : l'échec n'invalide pas la transaction englobante
+            result.save(force_update=True)
+    except DatabaseError:
+        if not CertificationResult.objects.filter(pk=result_id).exists():
+            logger.info("[certify] #%d : campagne supprimée pendant le calcul — abandon", result_id)
+            return {"result_id": result_id, "status": "CANCELLED"}
+        raise
+    _increment_batch_counter(cert_batch_id, result.status)
+
+    logger.info(
+        "[certify] #%d → %s | rule=%s | grid=%s | acm_fallback=%s | acm_info=%s | alert=%s",
+        result_id, result.status, result.certified_by_rule,
+        result.fms_available and not result.acm_available,
+        result.acm_available,
+        result.estim_conso_acm_periode is not None,
+        result.flag_mesure_alert,
+    )
+    return {"result_id": result_id, "status": result.status}
 
 
 @shared_task(name="certification.finalize_certification_batch")
@@ -494,7 +500,7 @@ def _sites_for_unlinked_invoices(invoices) -> dict:
 
 
 def _prefetch_and_dispatch(cert_batch, result_ids: list[int]) -> None:
-    """Précharge Grid/ACM des factures à calculer puis envoie une sous-tâche par facture (chord → finalisation).
+    """Précharge Grid/ACM des factures à calculer puis les calcule une par une (voir _process_results).
     Commun au lancement et à la reprise d'une campagne."""
     cert_batch_id = cert_batch.id
     site_ids_with_dates = (
@@ -527,18 +533,66 @@ def _prefetch_and_dispatch(cert_batch, result_ids: list[int]) -> None:
                     for (d_debut, d_fin), site_ids in period_groups.items()
                 ],
             )
+        except EfmsConnectionError:
+            raise   # Snowflake injoignable : pas 1 800 requêtes de repli, la campagne passe en Échec (reprise possible)
         except Exception as e:
             logger.warning("[launch] Prefetch échoué (%s)", e)
 
-    # Sous-tâches sur une file réellement écoutée (« celery » via CELERY_TASK_ROUTES,
-    # sinon repli « interactive ») : jamais devant les imports de l'utilisateur, jamais orphelines.
-    from enertrack_backend.task_dispatch import pick_queue
-    queue = pick_queue("celery", fallbacks=("interactive",))
-    options = {"queue": queue} if queue else {}
-    chord(
-        group([certify_single_invoice.s(rid).set(**options) for rid in result_ids]),
-        finalize_certification_batch.s(cert_batch_id).set(**options),
-    ).apply_async()
+    _process_results(cert_batch, result_ids)
+
+
+class _InMemoryPrefetch:
+    """Valeurs préchargées lues UNE fois (et non une lecture de cache Redis par facture) ; requêtes de repli déléguées."""
+
+    def __init__(self, efms, cert_batch_id: int):
+        self._efms = efms
+        self._grid = cache.get(efms._cache_key_grid(cert_batch_id)) or {}
+        self._acm = cache.get(efms._cache_key_acm(cert_batch_id)) or {}
+
+    def get_prefetched_entries(self, cert_batch_id, site_id, date_debut, date_fin):
+        k = self._efms._cache_entry_key(site_id, date_debut, date_fin)
+        return self._grid.get(k), self._acm.get(k)
+
+    def __getattr__(self, name):
+        return getattr(self._efms, name)
+
+
+def _process_results(cert_batch, result_ids: list[int]) -> dict:
+    """Calcule les factures UNE PAR UNE dans la tâche de lancement (ou de reprise), juste après le préchargement.
+
+    Avant (constaté en prod le 02/12/2026, fichier d'octobre, 1 808 factures) : une sous-tâche Celery par facture sur la
+    file « celery », partagée avec les synchros Snowflake longues → 26 / 1 808 (les seuls contrats inconnus) pendant des
+    heures, et préchargement expiré (2 h) avant que les sous-tâches ne démarrent → une requête Snowflake de repli par
+    facture. Maintenant : le calcul suit le préchargement dans la même tâche (file « interactive », jamais derrière les
+    synchros), la progression est enregistrée facture par facture, une facture en erreur reste « En attente » (reprise
+    possible) sans bloquer les autres, et la campagne se termine toujours (Terminée ou Échec)."""
+    cert_batch_id = cert_batch.id
+    efms = _InMemoryPrefetch(EfmsService(cert_batch=cert_batch), cert_batch_id)
+    done, errors = 0, 0
+    for n, rid in enumerate(result_ids, 1):
+        if n % 50 == 1 and not CertificationBatch.objects.filter(pk=cert_batch_id).exists():
+            logger.info("[certify] campagne #%s supprimée pendant le calcul — arrêt", cert_batch_id)
+            return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done}
+        try:
+            result = CertificationResult.objects.select_related("invoice", "site", "cert_batch").get(id=rid)
+        except CertificationResult.DoesNotExist:
+            continue
+        if result.is_terminal:
+            continue
+        try:
+            out = _certify_result(result, efms)
+            if out.get("status") == "CANCELLED":
+                return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done}
+            done += 1
+        except Exception as exc:   # une facture en erreur reste « En attente » : « Reprendre le calcul » la recalculera
+            errors += 1
+            logger.exception("[certify] #%s : erreur, facture laissée en attente (%s)", rid, exc)
+    if not CertificationBatch.objects.filter(pk=cert_batch_id).exists():
+        return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done}
+    out = finalize_certification_batch([], cert_batch_id)
+    logger.info("[certify] campagne #%s terminée : %d calculée(s), %d erreur(s) laissée(s) en attente",
+                cert_batch_id, done, errors)
+    return {**out, "done": done, "errors": errors}
 
 
 @shared_task(name="certification.launch_certification_batch")
