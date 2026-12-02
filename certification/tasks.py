@@ -26,7 +26,7 @@ from django.core.cache import cache
 from django.db.models import F
 from django.utils import timezone
 
-from .models import CertificationBatch, CertificationResult
+from .models import STATUS_COUNTER_FIELDS, CertificationBatch, CertificationResult, CertificationStatusHistory
 from .services.efms import EfmsConnectionError, EfmsQueryError
 from .services.snowflake_efms import SnowflakeEfmsService as EfmsService
 from .services.billing_check import check_montant_coherence
@@ -81,6 +81,77 @@ def _fetch_internal_history(invoice) -> tuple[Decimal | None, Decimal | None]:
     if not consos_30j:
         return None, None
     return last_conso, sum(consos_30j) / Decimal(str(len(consos_30j)))
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# ÉTAPE 4 — DOUBLONS DE PÉRIODE / ÉTAPE 5 — CONTINUITÉ DES INDEX
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _check_period_duplicate(invoice):
+    """Étape 4 : facture du même contrat déjà reçue dont la période chevauche celle-ci.
+
+    « Historique » = factures d'un import antérieur (ou plus anciennes dans le même fichier), hors facture annulée
+    et hors réimport de la même facture (même numéro). Les factures successives d'un contrat s'enchaînent sans se
+    chevaucher (début = fin précédente + 1 jour) : seul un vrai chevauchement est un doublon.
+    Retourne (statut, facture historique) ou (None, None). Doublon payé → « Période déjà facturée », sinon
+    (impayé ou paiement non renseigné) → « Période facturée Impayée ».
+    """
+    from django.db.models import Q
+    from billing.models import SonatelInvoice
+
+    if not (invoice.date_debut_periode and invoice.date_fin_periode):
+        return None, None
+    hist = list(
+        SonatelInvoice.objects.filter(
+            numero_compte_contrat=invoice.numero_compte_contrat,
+            date_debut_periode__lte=invoice.date_fin_periode,
+            date_fin_periode__gte=invoice.date_debut_periode,
+        )
+        .filter(Q(batch__imported_at__lt=invoice.batch.imported_at) | Q(batch_id=invoice.batch_id, id__lt=invoice.id))
+        .exclude(numero_facture=invoice.numero_facture)
+        .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
+        .order_by("-date_fin_periode", "-id")
+    )
+    if not hist:
+        return None, None
+    paid = [h for h in hist if h.payment_status == SonatelInvoice.PaymentStatus.PAID]
+    if paid:
+        return CertificationResult.Status.PERIODE_DEJA_FACTUREE, paid[0]
+    return CertificationResult.Status.PERIODE_IMPAYEE, hist[0]
+
+
+def _index_observations(invoice) -> tuple[bool, bool, list[str]]:
+    """Étape 5 : ancien index K1/K2 = nouvel index de la facture précédente du contrat ; index identiques = facture
+    estimée. Observation seulement : le traitement continue. Retourne (incohérence, estimée, observations)."""
+    from billing.models import SonatelInvoice
+
+    obs, incoherent, estimee = [], False, False
+    a1, a2, n1, n2 = (invoice.ancien_index_k1, invoice.ancien_index_k2, invoice.nouvel_index_k1, invoice.nouvel_index_k2)
+    if a1 is not None and n1 is not None and a1 == n1 and (a2 is None or n2 is None or a2 == n2):
+        estimee = True
+        obs.append("Facture estimée : ancien et nouvel index identiques")
+    if invoice.date_debut_periode:
+        prev = (
+            SonatelInvoice.objects.filter(numero_compte_contrat=invoice.numero_compte_contrat,
+                                          date_fin_periode__lt=invoice.date_debut_periode)
+            .exclude(numero_facture=invoice.numero_facture)
+            .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
+            .order_by("-date_fin_periode", "-id").first()
+        )
+        if prev is not None:
+            for k, cur, before in (("K1", a1, prev.nouvel_index_k1), ("K2", a2, prev.nouvel_index_k2)):
+                if cur is not None and before is not None and cur != before:
+                    incoherent = True
+                    obs.append(f"Incohérence index {k} : ancien index {cur:g} ≠ nouvel index {before:g} "
+                               f"de la facture précédente {prev.numero_facture}")
+    return incoherent, estimee, obs
+
+
+def _record_status(result, from_status, source=None, user=None, comment=None):
+    CertificationStatusHistory.objects.create(
+        result=result, from_status=from_status, to_status=result.status,
+        source=source or CertificationStatusHistory.Source.AUTO, changed_by=user, comment=comment,
+    )
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -162,7 +233,16 @@ def _apply_certification_rules(result: CertificationResult) -> None:
 
     result.flag_mesure_alert = flag_mesure
 
-    # ── 2. DÉTERMINATION DU STATUT (indépendant de flag_mesure_alert) ────────
+    # ── 2. ALERTE MESURE PRIORITAIRE (cahier des charges v4, étape 9) ─────────
+    # « Avant toute vérification de seuil » : une mesure suspecte passe en « Mesure à vérifier »,
+    # résolue ensuite par Approuver / Rejeter après vérification de la facture ET de la source.
+    if flag_mesure:
+        result.status = CertificationResult.Status.MESURE_A_VERIFIER
+        result.certified_by_rule = None
+        logger.info("[rules] %s → MESURE_A_VERIFIER | %s", result.invoice.numero_facture, " | ".join(triggers))
+        return
+
+    # ── 3. COHÉRENCES 1 (FMS) PUIS 2 (Senelec) ───────────────────────────────
     # Cohérence 1 : FMS (Grid primaire ou ACM fallback)
     if result.fms_available:
         fms_ok = (
@@ -205,19 +285,11 @@ def _apply_certification_rules(result: CertificationResult) -> None:
         )
         return
 
-    # Aucune certif possible → bascule selon présence d'alerte
-    if flag_mesure:
-        result.status = CertificationResult.Status.MESURE_A_VERIFIER
-        logger.info(
-            "[rules] %s → MESURE_A_VERIFIER (non certifié + alerte) | %s",
-            result.invoice.numero_facture, " | ".join(triggers),
-        )
-    else:
-        result.status = CertificationResult.Status.NEEDS_REVIEW
-        logger.info(
-            "[rules] %s → NEEDS_REVIEW (non certifié, sans alerte)",
-            result.invoice.numero_facture,
-        )
+    # Aucune certification : « Analyses FMS à faire » si une mesure FMS existe (ratios hors seuil),
+    # sinon « Analyses Senelec à faire » (historique hors seuil ou absent).
+    result.status = (CertificationResult.Status.NEEDS_REVIEW if result.fms_available
+                     else CertificationResult.Status.ANALYSES_SENELEC)
+    logger.info("[rules] %s → %s", result.invoice.numero_facture, result.status)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -228,14 +300,7 @@ def _apply_certification_rules(result: CertificationResult) -> None:
 # pour garder la barre de progression cohérente (segments mutuellement exclusifs).
 # Le total des certifiées-avec-alerte se voit au niveau des lignes (icône + bg peach)
 # et via le filtre "Alertes seulement" qui filtre sur flag_mesure_alert=True.
-_STATUS_TO_COUNTER = {
-    CertificationResult.Status.CERTIFIED_FMS:     "certified_fms",
-    CertificationResult.Status.CERTIFIED_SENELEC: "certified_senelec",
-    CertificationResult.Status.NEEDS_REVIEW:      "needs_review",
-    CertificationResult.Status.UNKNOWN_CONTRACT:  "unknown_contract",
-    CertificationResult.Status.FMS_UNAVAILABLE:   "fms_unavailable",
-    CertificationResult.Status.MESURE_A_VERIFIER: "mesure_alert",
-}
+_STATUS_TO_COUNTER = STATUS_COUNTER_FIELDS
 
 
 def _increment_batch_counter(cert_batch_id: int, status: str) -> None:
@@ -291,6 +356,21 @@ def _certify_result(result, efms) -> dict:
     result.conso_facturee_periode = conso_p
     result.nb_jours_facturation   = nb_jours
     result.conso_facturee_30j     = conso_30j
+    previous_status = result.status
+
+    # ── Étape 5 (cahier v4) : continuité des index — observation, traitement non bloqué ──
+    result.flag_index_incoherent, result.flag_facture_estimee, observations = _index_observations(invoice)
+
+    # ── Étape 4 (cahier v4) : doublon de période → rejet automatique, arrêt du traitement ──
+    dup_status, dup = _check_period_duplicate(invoice)
+    if dup_status:
+        result.status = dup_status
+        result.doublon_facture = dup.numero_facture
+        observations.insert(0, f"Période {dup.date_debut_periode:%d/%m/%Y} – {dup.date_fin_periode:%d/%m/%Y} "
+                               f"déjà facturée (facture {dup.numero_facture}, "
+                               f"{dup.get_payment_status_display() if dup.payment_status else 'paiement non renseigné'})")
+        result.observations = "\n".join(observations) or None
+        return _save_result(result, previous_status)
 
     date_debut = invoice.date_debut_periode
     date_fin   = invoice.date_fin_periode
@@ -378,10 +458,27 @@ def _certify_result(result, efms) -> dict:
     except Exception as exc8:
         result.montant_check_error = f"Erreur étape 8: {exc8}"
 
+    # ── Étape 10 (cahier v4) : consommation certifiée mais montant HTVA hors tolérance (≥ 7 %) ──
+    if result.montant_coherent is False and result.status in (CertificationResult.Status.CERTIFIED_FMS,
+                                                               CertificationResult.Status.CERTIFIED_SENELEC):
+        result.status = CertificationResult.Status.MONTANT_NON_COHERENT
+
+    result.observations = "\n".join(observations) or None
+    return _save_result(result, previous_status)
+
+
+def _save_result(result, previous_status) -> dict:
+    """Étape 11 : statut attribué, horodaté et historisé. Un statut certifié automatiquement est clôturé."""
+    result_id, cert_batch_id = result.id, result.cert_batch_id
+    now = timezone.now()
+    result.date_statut = now
+    if result.is_certified:
+        result.date_cloture = now
     # force_update : si la campagne a été supprimée pendant le calcul, ne jamais recréer le résultat.
     try:
         with transaction.atomic():  # point de sauvegarde : l'échec n'invalide pas la transaction englobante
             result.save(force_update=True)
+            _record_status(result, previous_status)
     except DatabaseError:
         if not CertificationResult.objects.filter(pk=result_id).exists():
             logger.info("[certify] #%d : campagne supprimée pendant le calcul — abandon", result_id)
@@ -410,12 +507,7 @@ def finalize_certification_batch(results: list, cert_batch_id: int) -> dict:
     batch.refresh_counters()
     batch.status      = CertificationBatch.Status.DONE
     batch.finished_at = timezone.now()
-    batch.save(update_fields=[
-        "status", "finished_at",
-        "certified_fms", "certified_senelec",
-        "needs_review", "unknown_contract", "fms_unavailable",
-        "mesure_alert",
-    ])
+    batch.save(update_fields=["status", "finished_at"])
     return {
         "cert_batch_id":     cert_batch_id,
         "status":            "DONE",
@@ -626,7 +718,7 @@ def launch_certification_batch(cert_batch_id: int) -> None:
                 if site is None:
                     CertificationResult.objects.create(
                         cert_batch=cert_batch, invoice=invoice,
-                        site=None, status=CertificationResult.Status.UNKNOWN_CONTRACT,
+                        site=None, status=CertificationResult.Status.UNKNOWN_CONTRACT, date_statut=timezone.now(),
                     )
                     unknown_count += 1
                     continue
@@ -661,6 +753,28 @@ def launch_certification_batch(cert_batch_id: int) -> None:
         cert_batch.save(update_fields=["status"])
         raise
 
+def _relink_unknown_contracts(cert_batch) -> int:
+    """Contrat inconnu → En attente certification quand le référentiel contrat → site a été corrigé (§2.5)."""
+    from billing.models import SonatelInvoice
+
+    unknown = list(cert_batch.results.filter(status=CertificationResult.Status.UNKNOWN_CONTRACT).select_related("invoice"))
+    if not unknown:
+        return 0
+    invoices = SonatelInvoice.objects.filter(id__in=[r.invoice_id for r in unknown])
+    by_contract = _sites_for_unlinked_invoices(invoices)
+    n = 0
+    for r in unknown:
+        site = r.invoice.site or by_contract.get(r.invoice.numero_compte_contrat)
+        if site is None:
+            continue
+        r.site, r.status, r.date_statut = site, CertificationResult.Status.PENDING_CERTIFICATION, timezone.now()
+        r.save(update_fields=["site", "status", "date_statut"])
+        _record_status(r, CertificationResult.Status.UNKNOWN_CONTRACT, CertificationStatusHistory.Source.RELANCE,
+                       comment="Site rattaché après correction du référentiel")
+        n += 1
+    return n
+
+
 @shared_task(name="certification.resume_certification_batch")
 def resume_certification_batch(cert_batch_id: int) -> dict:
     """
@@ -673,10 +787,14 @@ def resume_certification_batch(cert_batch_id: int) -> dict:
     except CertificationBatch.DoesNotExist:
         return {"error": "batch_not_found"}
 
+    relinked = _relink_unknown_contracts(cert_batch)
     pending = list(
         cert_batch.results.filter(status=CertificationResult.Status.PENDING_CERTIFICATION)
         .exclude(site__isnull=True).values_list("id", flat=True)
     )
+    if relinked:
+        logger.info("[resume] campagne #%s : %d contrat(s) inconnu(s) désormais rattaché(s), relancé(s)",
+                    cert_batch_id, relinked)
     cert_batch.refresh_counters()  # progression = résultats déjà calculés, recomptés depuis la base
     if not pending:
         cert_batch.status = CertificationBatch.Status.DONE

@@ -6,10 +6,12 @@ comme 0 : elle est dénombrée à part (« montant absent »).
 from django.db.models import Count, F, Q, Sum
 
 from certification.models import CertificationBatch, CertificationResult
+from certification.services.suivi import kpis
 
 S = CertificationResult.Status
-CERTIFIED = (S.CERTIFIED_FMS, S.CERTIFIED_SENELEC)
-TO_REVIEW = (S.NEEDS_REVIEW, S.MESURE_A_VERIFIER)
+CERTIFIED = (S.CERTIFIED_FMS, S.CERTIFIED_SENELEC, S.CERTIFIED_WITH_GAP)
+TO_REVIEW = (S.NEEDS_REVIEW, S.ANALYSES_SENELEC, S.MONTANT_NON_COHERENT, S.MESURE_A_VERIFIER)
+REJECTED = (S.PERIODE_DEJA_FACTUREE, S.PERIODE_IMPAYEE, S.REJECTED)
 TOP_N = 10
 
 
@@ -89,6 +91,7 @@ def build_summary(cert_batch: CertificationBatch) -> dict:
             "unknown_contract": group((S.UNKNOWN_CONTRACT,)),
             "fms_unavailable": group((S.FMS_UNAVAILABLE,)),
             "pending": group((S.PENDING_CERTIFICATION,)),
+            "rejected": group(REJECTED),
         },
         "by_status": by_status,
         "certified_by_rule": rules,
@@ -102,6 +105,7 @@ def build_summary(cert_batch: CertificationBatch) -> dict:
             "incoherent": agg["montant_incoherent"],
             "non_verifie": agg["montant_non_verifie"],
         },
+        "kpis": kpis(cert_batch),
         "top_to_review": [_row(r) for r in to_review],
         "unknown_contracts_sample": unknown,
         "unknown_contracts_total": qs.filter(status=S.UNKNOWN_CONTRACT)

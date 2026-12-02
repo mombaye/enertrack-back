@@ -45,6 +45,13 @@ class CertificationBatch(models.Model):
     fms_unavailable   = models.IntegerField(default=0)
     # ✅ v4 — compteur alerte mesure
     mesure_alert      = models.IntegerField(default=0)
+    # Cahier des charges v4 — statuts complémentaires (grille des 11 statuts + décisions)
+    analyses_senelec      = models.IntegerField(default=0)
+    montant_incoherent    = models.IntegerField(default=0)
+    periode_deja_facturee = models.IntegerField(default=0)
+    periode_impayee       = models.IntegerField(default=0)
+    certified_with_gap    = models.IntegerField(default=0)
+    rejected              = models.IntegerField(default=0)
 
     class Meta:
         ordering = ["-launched_at"]
@@ -70,32 +77,39 @@ class CertificationBatch(models.Model):
         from django.db.models import Count
         agg = self.results.values("status").annotate(n=Count("id"))
         mapping = {r["status"]: r["n"] for r in agg}
-        self.total             = self.results.count()
-        self.certified_fms     = mapping.get(CertificationResult.Status.CERTIFIED_FMS, 0)
-        self.certified_senelec = mapping.get(CertificationResult.Status.CERTIFIED_SENELEC, 0)
-        self.needs_review      = mapping.get(CertificationResult.Status.NEEDS_REVIEW, 0)
-        self.unknown_contract  = mapping.get(CertificationResult.Status.UNKNOWN_CONTRACT, 0)
-        self.fms_unavailable   = mapping.get(CertificationResult.Status.FMS_UNAVAILABLE, 0)
-        # ✅ v4
-        self.mesure_alert      = mapping.get(CertificationResult.Status.MESURE_A_VERIFIER, 0)
-        self.save(update_fields=[
-            "total", "certified_fms", "certified_senelec",
-            "needs_review", "unknown_contract", "fms_unavailable",
-            "mesure_alert",  # ✅ v4
-        ])
+        self.total = self.results.count()
+        for status, field in STATUS_COUNTER_FIELDS.items():
+            setattr(self, field, mapping.get(status, 0))
+        self.save(update_fields=["total", *STATUS_COUNTER_FIELDS.values()])
+
+    def reset_counters(self):
+        self.total = 0
+        for field in STATUS_COUNTER_FIELDS.values():
+            setattr(self, field, 0)
 
 
 class CertificationResult(models.Model):
 
     class Status(models.TextChoices):
-        PENDING_CERTIFICATION = "PENDING_CERTIFICATION", "En attente"
+        # Grille des statuts du cahier des charges v4 (§2.1) + décisions manuelles (§2.5)
+        PENDING_CERTIFICATION = "PENDING_CERTIFICATION", "En attente certification"
         UNKNOWN_CONTRACT      = "UNKNOWN_CONTRACT",      "Contrat inconnu"
+        PERIODE_DEJA_FACTUREE = "PERIODE_DEJA_FACTUREE", "Période déjà facturée"
+        PERIODE_IMPAYEE       = "PERIODE_IMPAYEE",       "Période facturée Impayée"
         FMS_UNAVAILABLE       = "FMS_UNAVAILABLE",       "FMS indisponible"
         CERTIFIED_FMS         = "CERTIFIED_FMS",         "Certifié FMS"
         CERTIFIED_SENELEC     = "CERTIFIED_SENELEC",     "Certifié Senelec"
-        NEEDS_REVIEW          = "NEEDS_REVIEW",          "À analyser"
+        NEEDS_REVIEW          = "NEEDS_REVIEW",          "Analyses FMS à faire"
+        ANALYSES_SENELEC      = "ANALYSES_SENELEC",      "Analyses Senelec à faire"
         # ✅ v4 — alerte mesure (prioritaire sur Analyses FMS/Senelec)
         MESURE_A_VERIFIER     = "MESURE_A_VERIFIER",     "Mesure à vérifier"
+        MONTANT_NON_COHERENT  = "MONTANT_NON_COHERENT",  "Montant non cohérent"
+        CERTIFIED_WITH_GAP    = "CERTIFIED_WITH_GAP",    "Certifié avec écart"
+        REJECTED              = "REJECTED",              "Rejeté"
+
+    class Decision(models.TextChoices):
+        APPROVED = "APPROVED", "Approuvé"
+        REJECTED = "REJECTED", "Rejeté"
 
     class CertifiedByRule(models.TextChoices):
         FMS_PERIODE  = "FMS_PERIODE",  "Ratio Grid / période"   # Grid primaire
@@ -174,6 +188,22 @@ class CertificationResult(models.Model):
         null=True, blank=True,
     )
 
+    # ── Étape 4 : doublon de période / Étape 5 : continuité des index (observations) ──
+    doublon_facture       = models.CharField(max_length=128, null=True, blank=True)
+    flag_index_incoherent = models.BooleanField(default=False)
+    flag_facture_estimee  = models.BooleanField(default=False)
+    observations          = models.TextField(null=True, blank=True)
+
+    # ── Suivi (§2.3) et workflow de validation Approuver / Rejeter (§3.2) ──
+    date_statut         = models.DateTimeField(null=True, blank=True)
+    status_avant_decision = models.CharField(max_length=32, null=True, blank=True)
+    decision_validation = models.CharField(max_length=16, choices=Decision.choices, null=True, blank=True, db_index=True)
+    decision_by         = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                            on_delete=models.SET_NULL, related_name="certification_decisions")
+    decision_comment    = models.TextField(null=True, blank=True)
+    date_decision       = models.DateTimeField(null=True, blank=True)
+    date_cloture        = models.DateTimeField(null=True, blank=True)
+
     class Meta:
         ordering = ["-computed_at"]
         constraints = [
@@ -205,7 +235,47 @@ class CertificationResult(models.Model):
         return self.status in (
             self.Status.CERTIFIED_FMS,
             self.Status.CERTIFIED_SENELEC,
+            self.Status.CERTIFIED_WITH_GAP,
         )
+
+
+# Statut → compteur de la campagne (segments exclusifs de la barre de progression).
+STATUS_COUNTER_FIELDS = {
+    CertificationResult.Status.CERTIFIED_FMS:         "certified_fms",
+    CertificationResult.Status.CERTIFIED_SENELEC:     "certified_senelec",
+    CertificationResult.Status.NEEDS_REVIEW:          "needs_review",
+    CertificationResult.Status.UNKNOWN_CONTRACT:      "unknown_contract",
+    CertificationResult.Status.FMS_UNAVAILABLE:       "fms_unavailable",
+    CertificationResult.Status.MESURE_A_VERIFIER:     "mesure_alert",
+    CertificationResult.Status.ANALYSES_SENELEC:      "analyses_senelec",
+    CertificationResult.Status.MONTANT_NON_COHERENT:  "montant_incoherent",
+    CertificationResult.Status.PERIODE_DEJA_FACTUREE: "periode_deja_facturee",
+    CertificationResult.Status.PERIODE_IMPAYEE:       "periode_impayee",
+    CertificationResult.Status.CERTIFIED_WITH_GAP:    "certified_with_gap",
+    CertificationResult.Status.REJECTED:              "rejected",
+}
+
+
+class CertificationStatusHistory(models.Model):
+    """Historique horodaté des statuts d'une facture (étape 11 et décisions Approuver / Rejeter)."""
+
+    class Source(models.TextChoices):
+        AUTO     = "AUTO",     "Automatique"
+        DECISION = "DECISION", "Décision manuelle"
+        RELANCE  = "RELANCE",  "Relance"
+
+    result      = models.ForeignKey(CertificationResult, on_delete=models.CASCADE, related_name="history")
+    from_status = models.CharField(max_length=32, null=True, blank=True)
+    to_status   = models.CharField(max_length=32)
+    source      = models.CharField(max_length=16, choices=Source.choices, default=Source.AUTO)
+    changed_at  = models.DateTimeField(auto_now_add=True, db_index=True)
+    changed_by  = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="+")
+    comment     = models.TextField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["changed_at", "id"]
+        indexes = [models.Index(fields=["result", "changed_at"])]
 
 
 class EfmsConnectionLog(models.Model):

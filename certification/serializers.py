@@ -20,6 +20,8 @@ class CertificationBatchSerializer(serializers.ModelSerializer):
             "total", "certified_fms", "certified_senelec",
             "needs_review", "unknown_contract", "fms_unavailable",
             "mesure_alert",  # ✅ v4 — compteur alerte mesure
+            "analyses_senelec", "montant_incoherent", "periode_deja_facturee", "periode_impayee",
+            "certified_with_gap", "rejected",
         ]
         read_only_fields = fields
 
@@ -60,6 +62,7 @@ class CertificationResultSerializer(serializers.ModelSerializer):
         source="invoice.montant_hors_tva", max_digits=18, decimal_places=3,
         read_only=True, default=None,
     )
+    decision_by_username  = serializers.CharField(source="decision_by.username", read_only=True, default=None)
 
     class Meta:
         model  = CertificationResult
@@ -101,6 +104,11 @@ class CertificationResultSerializer(serializers.ModelSerializer):
             "variation_montant_pct",
             "montant_coherent",
             "montant_check_error",
+
+            # Étapes 4-5 (doublon de période, continuité des index) et suivi / validation (§2.3)
+            "doublon_facture", "flag_index_incoherent", "flag_facture_estimee", "observations",
+            "date_statut", "status_avant_decision", "decision_validation", "decision_by_username",
+            "decision_comment", "date_decision", "date_cloture",
         ]
         read_only_fields = fields
 

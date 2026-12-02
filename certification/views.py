@@ -14,7 +14,7 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from billing.models import ImportBatch
-from .models import CertificationBatch, CertificationResult, EfmsConnectionLog
+from .models import STATUS_COUNTER_FIELDS, CertificationBatch, CertificationResult, EfmsConnectionLog
 from .serializers import (
     CertificationBatchSerializer,
     CertificationBatchDetailSerializer,
@@ -86,6 +86,19 @@ class CertificationBatchViewSet(
         """Résumé d'une campagne : statuts, montants, rattachement des sites, factures à traiter en priorité."""
         from .services.summary import build_summary
         return Response(build_summary(self.get_object()))
+
+    @action(detail=True, methods=["get"], url_path="kpis")
+    def kpis(self, request, pk=None):
+        """Indicateurs de pilotage (cahier des charges v4 §3.1 et partie 4)."""
+        from .services.suivi import kpis
+        return Response(kpis(self.get_object()))
+
+    @action(detail=True, methods=["get"], url_path="sites")
+    def sites(self, request, pk=None):
+        """Monitoring des sites sur l'échéance : monitorés, avec / sans facture, dernière facture (§2.4)."""
+        from .services.suivi import site_monitoring
+        only = request.query_params.get("only_missing") in ("1", "true")
+        return Response(site_monitoring(self.get_object(), only_missing=only))
 
     def get_queryset(self):
         qs = CertificationBatch.objects.select_related(
@@ -225,23 +238,14 @@ class CertificationBatchViewSet(
             cert_batch.status          = CertificationBatch.Status.PENDING
             cert_batch.finished_at     = None
             cert_batch.celery_task_id  = None
-            cert_batch.total           = 0
-            cert_batch.certified_fms   = 0
-            cert_batch.certified_senelec = 0
-            cert_batch.needs_review    = 0
-            cert_batch.unknown_contract = 0
-            cert_batch.fms_unavailable = 0
-            cert_batch.mesure_alert    = 0   # ✅ v4 — reset compteur alerte mesure
+            cert_batch.reset_counters()
             cert_batch.launched_by     = request.user if request.user.is_authenticated else None
             cert_batch.echeance_year   = echeance_year
             cert_batch.echeance_month  = echeance_month
 
             cert_batch.save(
                 update_fields=[
-                    "status", "finished_at", "celery_task_id",
-                    "total", "certified_fms", "certified_senelec",
-                    "needs_review", "unknown_contract", "fms_unavailable",
-                    "mesure_alert",   # ✅ v4
+                    "status", "finished_at", "celery_task_id", "total", *STATUS_COUNTER_FIELDS.values(),
                     "launched_by", "echeance_year", "echeance_month",
                 ]
             )
@@ -287,15 +291,8 @@ class CertificationBatchViewSet(
                 "launched_at":    batch.launched_at,
                 "finished_at":    batch.finished_at,
                 "celery_task_id": batch.celery_task_id,
-                "counters": {
-                    "total":             batch.total,
-                    "certified_fms":     batch.certified_fms,
-                    "certified_senelec": batch.certified_senelec,
-                    "needs_review":      batch.needs_review,
-                    "unknown_contract":  batch.unknown_contract,
-                    "fms_unavailable":   batch.fms_unavailable,
-                    "mesure_alert":      batch.mesure_alert or 0,  # ✅ v4
-                },
+                "counters": {"total": batch.total,
+                             **{f: getattr(batch, f) or 0 for f in STATUS_COUNTER_FIELDS.values()}},
             }
         )
 
@@ -317,36 +314,63 @@ class CertificationResultViewSet(
     pagination_class   = CertificationResultPagination
 
     def get_queryset(self):
+        from .services.suivi import apply_filters
+
         # « -id » départage les résultats calculés au même instant : ordre stable d'une page à l'autre.
         qs = CertificationResult.objects.select_related(
-            "cert_batch", "invoice", "site"
+            "cert_batch", "invoice", "site", "decision_by"
         ).order_by("-computed_at", "-id")
+        # Filtres du cahier des charges v4 §3.3 : statut (liste), catégorie, site, période, décision,
+        # variation montant, alerte mesure, incohérence index.
+        return apply_filters(qs, self.request.query_params)
 
-        cert_batch    = self.request.query_params.get("cert_batch")
-        result_status = self.request.query_params.get("status")
-        site          = self.request.query_params.get("site")
-        invoice       = self.request.query_params.get("invoice")
-        fms_available = self.request.query_params.get("fms_available")
+    @action(detail=True, methods=["post"], url_path="decision")
+    def decision(self, request, pk=None):
+        """Approuver / Rejeter une facture en anomalie ou en alerte mesure (§3.2). Irréversible."""
+        from .services.suivi import DecisionError, decide
 
-        # ✅ v4.1 — filtre alerte mesure bidirectionnel
-        flag_mesure   = self.request.query_params.get("flag_mesure_alert")
+        self.get_object()
+        try:
+            r = decide(int(pk), request.data.get("decision"), request.user, request.data.get("comment"))
+        except DecisionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        logger.info("[certification] facture %s : %s → %s par %s", r.invoice.numero_facture,
+                    r.status_avant_decision, r.status, request.user)
+        return Response(self.get_serializer(CertificationResult.objects.select_related(
+            "cert_batch", "invoice", "site", "decision_by").get(pk=r.pk)).data)
 
-        if cert_batch:
-            qs = qs.filter(cert_batch_id=cert_batch)
-        if result_status:
-            qs = qs.filter(status=result_status.upper())
-        if site:
-            qs = qs.filter(site__site_id=site)
-        if invoice:
-            qs = qs.filter(invoice__numero_facture__icontains=invoice)
-        if fms_available is not None:
-            qs = qs.filter(fms_available=(fms_available.lower() == "true"))
+    @action(detail=True, methods=["get"], url_path="history")
+    def history(self, request, pk=None):
+        """Historique horodaté des statuts de la facture."""
+        r = self.get_object()
+        return Response([
+            {"from_status": h.from_status, "to_status": h.to_status, "source": h.source,
+             "changed_at": h.changed_at, "changed_by": h.changed_by.username if h.changed_by else None,
+             "comment": h.comment}
+            for h in r.history.select_related("changed_by")
+        ])
 
-        # ✅ v4.1 — ?flag_mesure_alert=true → seulement les lignes alertées
-        if flag_mesure is not None:
-            qs = qs.filter(flag_mesure_alert=(flag_mesure.lower() == "true"))
+    @action(detail=False, methods=["get"], url_path="export")
+    def export(self, request):
+        """Export CSV ou Excel des résultats filtrés (§3.4) : CERTIFICATION_GRID_{mois}_{annee}_{statut}_{horodatage}."""
+        from django.http import HttpResponse
+        from .services.suivi import apply_filters, build_export, export_filename
 
-        return qs
+        p = request.query_params
+        if not p.get("cert_batch"):
+            return Response({"detail": "cert_batch est requis."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            cert_batch = CertificationBatch.objects.get(pk=p["cert_batch"])
+        except (CertificationBatch.DoesNotExist, ValueError):
+            return Response({"detail": "Campagne introuvable."}, status=status.HTTP_404_NOT_FOUND)
+        fmt = "csv" if (p.get("fmt") or "").lower() == "csv" else "xlsx"
+        body = build_export(apply_filters(CertificationResult.objects.all(), p), fmt)
+        resp = HttpResponse(body, content_type="text/csv; charset=utf-8" if fmt == "csv" else
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        name = export_filename(cert_batch, p, fmt)
+        resp["Content-Disposition"] = f'attachment; filename="{name}"'
+        resp["Access-Control-Expose-Headers"] = "Content-Disposition"
+        return resp
 
 
 class EfmsConnectionLogViewSet(

@@ -165,9 +165,21 @@ def refresh_unknown_certifications(invoice_ids=None) -> int:
     rows = list(qs.select_related("invoice").only("id", "cert_batch_id", "invoice__site_id"))
     if not rows:
         return 0
+    from django.utils import timezone
+
+    from certification.models import CertificationStatusHistory
+
     for r in rows:
-        CertificationResult.objects.filter(pk=r.pk).update(site_id=r.invoice.site_id,
+        CertificationResult.objects.filter(pk=r.pk).update(site_id=r.invoice.site_id, date_statut=timezone.now(),
                                                            status=CertificationResult.Status.PENDING_CERTIFICATION)
+    # Historique des statuts (cahier des charges v4 §2.5 : « Contrat inconnu → En attente », correction auto).
+    CertificationStatusHistory.objects.bulk_create([
+        CertificationStatusHistory(result_id=r.pk, from_status=CertificationResult.Status.UNKNOWN_CONTRACT,
+                                   to_status=CertificationResult.Status.PENDING_CERTIFICATION,
+                                   source=CertificationStatusHistory.Source.RELANCE,
+                                   comment="Site rattaché après correction du référentiel")
+        for r in rows
+    ])
     for batch in CertificationBatch.objects.filter(pk__in={r.cert_batch_id for r in rows}):
         batch.refresh_counters()
 
