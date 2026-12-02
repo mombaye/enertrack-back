@@ -464,6 +464,19 @@ class Command(BaseCommand):
         from fuel_tracking.services import fuel_targets_calc as TC
         from fuel_tracking.services import stock_initial_sources as S
 
+        import os
+
+        from django.core.management.base import CommandError
+
+        # Fichiers vérifiés AVANT les lectures Snowflake / ENOC (plusieurs minutes) : pas d'échec en toute fin d'audit.
+        # Le /tmp d'un conteneur est vidé à chaque ./deploy.sh : garder les classeurs dans data_imports/ (dossier de l'hôte).
+        if comparer and not os.path.isfile(comparer):
+            raise CommandError(
+                f"Classeur à comparer introuvable dans le conteneur : {comparer}. Le /tmp du conteneur est vidé à chaque "
+                "déploiement ; produisez le classeur « avant » dans data_imports/ (conservé sur le serveur), par ex. "
+                "--xlsx data_imports/audit_avant.xlsx, puis --comparer data_imports/audit_avant.xlsx.")
+        if xlsx and os.path.dirname(xlsx) and not os.path.isdir(os.path.dirname(xlsx)):
+            raise CommandError(f"Dossier de sortie introuvable : {os.path.dirname(xlsx)}")
         y, mo = map(int, mois.split("-"))
         d_from, d_to = date(y, mo, 1), date(y + (mo == 12), mo % 12 + 1, 1) - timedelta(days=1)
         w = self.stdout.write
@@ -483,8 +496,6 @@ class Command(BaseCommand):
         lines, det = report(rows, objectif, tb)
         comp = None
         if comparer:
-            import os
-
             more, comp = compare_section(read_previous(comparer), det, os.path.basename(comparer))
             lines += more
         for line in lines:
