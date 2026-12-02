@@ -1005,6 +1005,12 @@ class FuelSiteDailyFacts(models.Model):
                                             help_text="Plus grande mesure valide du jour (kW).")
     rect_power_n_min = models.IntegerField(null=True, blank=True,
                                            help_text="Mesures de 5 min du jour plus proches du min du jour que de la médiane et du max.")
+    # Même règle pour le Grid (décision du 03/12/2026) : relevés ACT_ACTIVE_POWER_AVG > 0 du jour (AC_METER, déjà en kW)
+    ac_power_min_kw = models.DecimalField(max_digits=14, decimal_places=4, null=True, blank=True, help_text="Plus petit relevé AC > 0 du jour (kW).")
+    ac_power_max_kw = models.DecimalField(max_digits=14, decimal_places=4, null=True, blank=True, help_text="Plus grand relevé AC du jour (kW).")
+    ac_power_points = models.IntegerField(null=True, blank=True, help_text="Relevés AC > 0 du jour.")
+    ac_power_n_min = models.IntegerField(null=True, blank=True, help_text="Relevés AC > 0 plus proches du min du jour que de la médiane et du max.")
+    ac_power_n_max = models.IntegerField(null=True, blank=True, help_text="Relevés AC > 0 plus proches du max du jour (égalité min / max → max).")
     rect_power_n_max = models.IntegerField(null=True, blank=True,
                                            help_text="Mesures de 5 min du jour plus proches du max du jour que de la médiane (égalité min / max → max).")
 

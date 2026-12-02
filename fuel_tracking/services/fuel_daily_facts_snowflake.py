@@ -165,6 +165,21 @@ ac AS (
     WHERE DATE >= %(d_start)s AND DATE <= %(d_end)s AND DATA_ID IN ({ids})
     GROUP BY DATA_ID, DATE
 ),
+ac_banded AS (
+    -- Grid (décision du 03/12/2026) : relevés > 0 du jour avec le min, la médiane et le max du jour à côté
+    SELECT DATA_ID AS data_id, DATE AS day, ACT_ACTIVE_POWER_AVG AS kw,
+           MIN(ACT_ACTIVE_POWER_AVG) OVER (PARTITION BY DATA_ID, DATE) AS d_min,
+           MEDIAN(ACT_ACTIVE_POWER_AVG) OVER (PARTITION BY DATA_ID, DATE) AS d_med,
+           MAX(ACT_ACTIVE_POWER_AVG) OVER (PARTITION BY DATA_ID, DATE) AS d_max
+    FROM {analytics}.AC_METER
+    WHERE DATE >= %(d_start)s AND DATE <= %(d_end)s AND DATA_ID IN ({ids}) AND ACT_ACTIVE_POWER_AVG > 0
+),
+ac_power_daily AS (
+    SELECT data_id, day, MIN(kw) AS ac_min, MAX(kw) AS ac_max, COUNT(*) AS ac_pts,
+           COUNT_IF(ABS(kw - d_min) < ABS(kw - d_med) AND ABS(kw - d_min) < ABS(kw - d_max)) AS ac_n_min,
+           COUNT_IF(ABS(kw - d_max) < ABS(kw - d_med) AND ABS(kw - d_max) <= ABS(kw - d_min)) AS ac_n_max
+    FROM ac_banded GROUP BY data_id, day
+),
 fuel AS (
     -- Conso MESURÉE (capteur de cuve). Même filtre que la conso mensuelle :
     -- QUALITY_STATUS = 'OK' AND VALID_POINT_COUNT >= 2. Baisse détectée → volume
@@ -264,7 +279,8 @@ SELECT u.data_id, u.day,
        ld.load_w, b.charge_ah, b.discharge_ah, bd.batt_points, bd.batt_pos, bd.batt_i_med, bd.batt_v_med,
        bd.batt_kw_med, bd.batt_values,
        rp.rect_power_points, rp.rect_power_median_kw, rp.rect_power_values,
-       rp.rect_power_min_kw, rp.rect_power_max_kw, rp.rect_power_n_min, rp.rect_power_n_max
+       rp.rect_power_min_kw, rp.rect_power_max_kw, rp.rect_power_n_min, rp.rect_power_n_max,
+       apd.ac_min, apd.ac_max, apd.ac_pts, apd.ac_n_min, apd.ac_n_max
 FROM universe u
 LEFT JOIN genset g ON g.data_id = u.data_id AND g.day = u.day
 LEFT JOIN tracker_daily td ON td.data_id = u.data_id AND td.day = u.day
@@ -275,6 +291,7 @@ LEFT JOIN load_dc ld ON ld.data_id = u.data_id AND ld.day = u.day
 LEFT JOIN battery b ON b.data_id = u.data_id AND b.day = u.day
 LEFT JOIN batt_daily bd ON bd.data_id = u.data_id AND bd.day = u.day
 LEFT JOIN rect_power_daily rp ON rp.data_id = u.data_id AND rp.day = u.day
+LEFT JOIN ac_power_daily apd ON apd.data_id = u.data_id AND apd.day = u.day
 """
 
 
@@ -345,7 +362,8 @@ def fetch_daily_facts(data_ids: list[int], d_start: date, d_end: date, country: 
                  slots, active_slots, p_dc_ge, eff_ge, p_dc_act, eff_act, p_dc_day, eff_day,
                  ac_w, ac_energy, ac_points, measured_l, raw_points, total_h, fms_level,
                  load_w, charge_ah, discharge_ah, b_pts, b_pos, b_i, b_v, b_kw, b_vals,
-                 rect_pts, rect_med, rect_vals, rect_min, rect_max, rect_n_min, rect_n_max) in cur.fetchall():
+                 rect_pts, rect_med, rect_vals, rect_min, rect_max, rect_n_min, rect_n_max,
+                 ac_min, ac_max, ac_pts, ac_n_min, ac_n_max) in cur.fetchall():
                 rows.append({
                     "data_id": int(data_id), "date": day,
                     "dse_runtime_h": _dec(dse_h), "dg_on_runtime_h": _dec(dg_on_h), "dg_production_kwh": _dec(prod_kwh),
@@ -374,6 +392,10 @@ def fetch_daily_facts(data_ids: list[int], d_start: date, d_end: date, country: 
                     "rect_power_min_kw": _dec(rect_min), "rect_power_max_kw": _dec(rect_max),
                     "rect_power_n_min": int(rect_n_min) if rect_n_min is not None else None,
                     "rect_power_n_max": int(rect_n_max) if rect_n_max is not None else None,
+                    "ac_power_min_kw": _dec(ac_min), "ac_power_max_kw": _dec(ac_max),
+                    "ac_power_points": int(ac_pts) if ac_pts is not None else None,
+                    "ac_power_n_min": int(ac_n_min) if ac_n_min is not None else None,
+                    "ac_power_n_max": int(ac_n_max) if ac_n_max is not None else None,
                 })
     finally:
         conn.close()

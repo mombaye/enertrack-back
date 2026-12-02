@@ -1354,6 +1354,8 @@ class FmsFromDailyFactsTests(MvpBase):
         self.assertIn("MIN(rect_kw) AS rect_power_min_kw, MAX(rect_kw) AS rect_power_max_kw", sql)
         self.assertIn("MEDIAN(rect_kw) OVER (PARTITION BY data_id, day) AS d_med", sql)
         self.assertIn("rp.rect_power_min_kw, rp.rect_power_max_kw, rp.rect_power_n_min, rp.rect_power_n_max", sql)
+        self.assertIn("MEDIAN(ACT_ACTIVE_POWER_AVG) OVER (PARTITION BY DATA_ID, DATE) AS d_med", sql)
+        self.assertIn("apd.ac_min, apd.ac_max, apd.ac_pts, apd.ac_n_min, apd.ac_n_max", sql)
 
 
 class StockInitialPairCacheTests(MvpBase):
@@ -2108,7 +2110,9 @@ class PowerMediansTests(MvpBase):
         self.assertEqual((out["p_ge_kw"], out["p_ge_jours"]), (4.25, 2))
         # min / max : mêmes valeurs que la médiane (jour écarté au-delà du plafond non compté)
         self.assertEqual((out["p_ge_min_kw"], out["p_ge_max_kw"]), (3.75, 4.75))
-        self.assertEqual((out["p_grid_min_kw"], out["p_grid_max_kw"]), (24.0, 26.0))
+        # Grid (03/12/2026) : moyenne des min / max journaliers des relevés AC ; jours synchronisés avant → n.d. + raison
+        self.assertEqual((out["p_grid_min_kw"], out["p_grid_max_kw"]), (None, None))
+        self.assertIn("compteur AC", out["p_grid_min_max_motif"])
         self.assertEqual((out["p_rect_min_kw"], out["p_rect_max_kw"]), (None, None))
         sans_kva = S._power_medians(rows, lines, {}, {})["OUT_1"]
         self.assertEqual((sans_kva["p_ge_kw"], sans_kva["p_ge_jours"]), (4.75, 3))
@@ -2164,6 +2168,17 @@ class PowerMediansTests(MvpBase):
         r = S._rect_power([j(3.6, 3.0, 4.0, 20, 30), j(3.7, None, None, None, None)], 2)
         self.assertEqual((r["p_rect_min_kw"], r["p_rect_max_kw"]), (3.0, 4.0))
         self.assertIn("1 jour(s) sur 2", r["p_rect_min_max_motif"])
+
+    def test_grid_moyenne_des_min_max_journaliers(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        j = lambda mn, mx, n_min, n_max, pts: {"ac_power_min_kw": mn, "ac_power_max_kw": mx, "ac_power_n_min": n_min, "ac_power_n_max": n_max,  # noqa: E731
+                                               "ac_power_points": pts}
+        r = S._minmax_jours("p_grid", [j(1.8, 2.8, 4, 6, 24), j(2.2, 3.0, 2, 2, 16)], "du compteur AC (Grid)", "ac_power_min_kw",
+                            "ac_power_max_kw", "ac_power_n_min", "ac_power_n_max", "ac_power_points")
+        self.assertEqual((r["p_grid_min_kw"], r["p_grid_max_kw"]), (2.0, 2.9))                   # (1,8 + 2,2) / 2 ; (2,8 + 3,0) / 2
+        self.assertEqual((r["p_grid_pct_min"], r["p_grid_pct_crete"], r["p_grid_pct_mediane"]), (15.0, 20.0, 65.0))   # 6 / 40 ; 8 / 40
+        self.assertGreater(r["p_grid_pct_min"], 0)                                                 # min mesuré → pourcentage
 
     def test_load_dc(self):
         """Load DC = médiane LOAD_W journaliers (W → kW), 0 non compté."""

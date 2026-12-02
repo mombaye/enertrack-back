@@ -4,6 +4,7 @@ et pour chaque table trouvée le nombre de lignes et de sites du pays, le nombre
 
     docker compose exec web python manage.py snowflake_chercher_colonnes                       (liste par défaut ci-dessous)
     docker compose exec web python manage.py snowflake_chercher_colonnes --colonnes GE_MAX_POWER_KW,RECTIFIER_ACTIVE_HOURS
+    docker compose exec web python manage.py snowflake_chercher_colonnes --ge      (puissance GE intrajournalière : motifs ci-dessous)
 
 Uniquement des SELECT sur INFORMATION_SCHEMA et des COUNT / MIN / MAX. Aucune écriture. Identifiants lus dans settings, jamais affichés.
 """
@@ -18,6 +19,9 @@ GE_MEDIAN_ACTIVE_POWER_KW GE_BELOW_MEDIAN_ACTIVE_HOURS GE_AT_OR_ABOVE_MEDIAN_ACT
 RECTIFIER_HIGH_POWER_THRESHOLD_KW RECTIFIER_HIGH_POWER_DURATION_HOURS RECTIFIER_MIN_POSITIVE_POWER_KW RECTIFIER_MIN_POSITIVE_POWER_DURATION_HOURS
 RECTIFIER_LOW_POWER_THRESHOLD_KW RECTIFIER_LOW_POWER_DURATION_HOURS RECTIFIER_MIDDLE_POWER_DURATION_HOURS RECTIFIER_MEDIAN_ACTIVE_POWER_KW
 RECTIFIER_BELOW_MEDIAN_ACTIVE_HOURS RECTIFIER_AT_OR_ABOVE_MEDIAN_ACTIVE_HOURS ENERGY_MEASUREMENT_SOURCE""".split()
+# Puissance débitée par le GE plus fine qu'au jour (03/12/2026) : colonnes dont le nom ressemble à ces motifs (ILIKE)
+MOTIFS_GE = ["%DG%POWER%", "%GENSET%POWER%", "%GE%ACTIVE%POWER%", "%DG%KW%", "%GENSET%KW%", "%DG%LOAD%", "%GENSET%LOAD%",
+             "%GEN%_P_%", "%DG_P%", "%DG%ENERGY%", "%GENSET%ENERGY%"]
 
 
 class Command(BaseCommand):
@@ -26,8 +30,13 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--colonnes", default="", help="Noms séparés par des virgules (défaut : liste du 03/12/2026).")
         parser.add_argument("--pays", default="Senegal")
+        parser.add_argument("--ge", action="store_true", help="Chercher une puissance GE intrajournalière (motifs MOTIFS_GE).")
+        parser.add_argument("--motifs", default="", help="Motifs ILIKE séparés par des virgules (ex. %%DG%%POWER%%).")
 
-    def handle(self, *args, colonnes, pays, **opts):
+    def handle(self, *args, colonnes, pays, ge=False, motifs="", **opts):
+        pats = [m.strip() for m in motifs.split(",") if m.strip()] or (MOTIFS_GE if ge else [])
+        if pats:
+            return self._motifs(pats, pays)
         import snowflake.connector
         from django.conf import settings
 
@@ -108,3 +117,53 @@ class Command(BaseCommand):
         for c in ok:
             w(f"    {c} → {', '.join(sorted(set(found[c])))}")
         w(f"  ABSENTES ({len(ko)}/{len(wanted)}) : " + (", ".join(ko) if ko else "aucune"))
+
+    def _motifs(self, pats, pays):
+        """Colonnes dont le nom ressemble aux motifs : table, type, et pour chaque table le pas de temps (relevés par site et par jour)."""
+        import snowflake.connector
+        from django.conf import settings
+
+        w = self.stdout.write
+        kw = dict(account=settings.SNOWFLAKE_ACCOUNT, user=settings.SNOWFLAKE_USER, warehouse=settings.SNOWFLAKE_WAREHOUSE,
+                  role=settings.SNOWFLAKE_ROLE, login_timeout=getattr(settings, "SNOWFLAKE_LOGIN_TIMEOUT", 30))
+        if getattr(settings, "SNOWFLAKE_PRIVATE_KEY_PATH", None):
+            kw.update(authenticator="SNOWFLAKE_JWT", private_key_file=settings.SNOWFLAKE_PRIVATE_KEY_PATH)
+            if getattr(settings, "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", None):
+                kw["private_key_file_pwd"] = settings.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE
+        else:
+            kw["password"] = settings.SNOWFLAKE_PASSWORD
+        w("=" * 90 + f"\nCOLONNES RESSEMBLANT À : {', '.join(pats)} (lecture seule)\n" + "=" * 90)
+        for db in BASES:
+            w(f"\n── {db} ──")
+            try:
+                conn = snowflake.connector.connect(database=db, **kw)
+                cur = conn.cursor()
+                cur.execute(f"SELECT TABLE_SCHEMA||'.'||TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM {db}.INFORMATION_SCHEMA.COLUMNS "
+                            "WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA' AND (" + " OR ".join(["COLUMN_NAME ILIKE %s"] * len(pats)) + ") ORDER BY 1, 2", pats)
+                par: dict = {}
+                for t, c, ty in cur.fetchall():
+                    par.setdefault(t, []).append(f"{c} ({ty})")
+            except Exception as e:
+                w(f"  illisible : {type(e).__name__}")
+                continue
+            if not par:
+                w("  rien.")
+            for t, cols in par.items():
+                fq = f"{db}.{t}"
+                try:
+                    cur.execute(f"SELECT * FROM {fq} LIMIT 0")
+                    noms = [d[0].upper() for d in cur.description]
+                    site = next((c for c in ("SITE_ID", "DATA_ID", "ID") if c in noms), None)
+                    ts = next((c for c in ("TIMESTAMP", "TS", "DATETIME", "DATE_TIME", "EVENT_TIME") if c in noms), None)
+                    day = next((c for c in ("DATE", "REPORT_DATE", "DAY") if c in noms), None)
+                    where = "WHERE COUNTRY = %(p)s" if "COUNTRY" in noms else ""
+                    grain = ""
+                    if site and (ts or day):
+                        d = f'CAST("{ts}" AS DATE)' if ts else f'"{day}"'
+                        cur.execute(f"SELECT COUNT(*), COUNT(DISTINCT {site}), COUNT(DISTINCT {site}, {d}), MIN({d}), MAX({d}) FROM {fq} {where}", {"p": pays})
+                        n, ns, nsd, d0, d1 = cur.fetchone()
+                        grain = f" — {n} lignes, {ns} sites, ≈ {round(n / nsd, 1) if nsd else 0} relevé(s) par site et par jour, du {d0} au {d1}"
+                except Exception as e:
+                    grain = f" — comptage impossible ({type(e).__name__})"
+                w(f"  {fq}{grain}\n    {', '.join(cols)[:600]}")
+            conn.close()
