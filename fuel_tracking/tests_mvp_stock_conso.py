@@ -1209,6 +1209,11 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
             x = rows[0]["stock_initial_sources"]
             self.assertEqual(x["fms_l"], 980.0)   # valeur FMS toujours affichée
             self.assertEqual((x["retenue_l"], x["source"], x["compteur_retenu_h"], x["source_compteur"]), expected, statuts)
+            # statut déclaré affiché dans le tableau (bloc INVENTAIRE) : OUI / NON / n.d. + raison
+            inv = rows[0]["inventaire"]
+            self.assertEqual(inv["fuel_sensor_fiable"], {True: "OUI", False: "NON"}.get((statuts.get("DKR_0001") or {}).get("fuel_sensor")))
+            if inv["fuel_sensor_fiable"] is None:
+                self.assertTrue(inv["fuel_sensor_fiable_detail"]["motif"])
             if motif is None:
                 self.assertIsNone(x["fms_ecarte_motif"])
             else:
