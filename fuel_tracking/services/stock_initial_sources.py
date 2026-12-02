@@ -1500,19 +1500,14 @@ TAUX_CHARGE_MAX = 1.05            # au-delà de 105 % de la PRP : puissance inco
 TAUX_CHARGE_EXTRAPOLATION = 0.5   # en dessous de 50 % : extrapolation de la parabole (points 50 / 75 / 100 %)
 
 
-BANDE_PUISSANCE_PCT = 20.0   # décision du 02/12/2026 : crête ≥ médiane × 1,2 ; minimale ≤ médiane × 0,8 ; médiane = le reste
-
-
-def bande_puissance_pct() -> float:
-    from django.conf import settings
-    return float(getattr(settings, "FUEL_PUISSANCE_BANDE_PCT", BANDE_PUISSANCE_PCT))
-
-
 def _bandes(prefix: str, values: list, med: float | None, poids: list | None = None) -> dict:
-    """Répartition du temps mesuré d'une puissance en trois niveaux, à partir des MÊMES valeurs que sa médiane :
-    crête = valeurs ≥ médiane × (1 + s), minimale = valeurs ≤ médiane × (1 − s), médiane = le reste (s = bande_puissance_pct).
-    % de temps = part des valeurs de chaque niveau, pondérée par `poids` (heures de marche GE du jour pour le générateur,
-    1 par valeur sinon). Puissance crête / minimale = moyenne (pondérée) des valeurs du niveau. Aucune valeur → n.d."""
+    """Répartition du temps mesuré d'une puissance entre ses trois niveaux, à partir des MÊMES valeurs que sa médiane
+    (décision du 02/12/2026, revue le 03/12 : « si on a une mesure, on doit avoir un pourcentage de temps ») :
+    chaque valeur est rattachée au niveau le PLUS PROCHE parmi la plus petite valeur (minimale), la médiane et la plus grande
+    valeur (crête) ; égalité → médiane. La plus petite et la plus grande valeur appartiennent donc toujours à leur niveau
+    (pourcentage > 0 dès qu'elles diffèrent de la médiane). % de temps = part des valeurs de chaque niveau, pondérée par
+    `poids` (heures de marche GE du jour pour le générateur, 1 par valeur sinon). Puissance crête / minimale = moyenne
+    (pondérée) des valeurs du niveau. Aucune valeur → n.d."""
     keys = ("pct_crete", "pct_mediane", "pct_min", "crete_moy_kw", "min_moy_kw")
     out = {f"{prefix}_{k}": None for k in keys}
     if not values or med is None:
@@ -1521,10 +1516,14 @@ def _bandes(prefix: str, values: list, med: float | None, poids: list | None = N
     tot = sum(w)
     if tot <= 0:
         return out
-    s = bande_puissance_pct() / 100
-    hi, lo = med * (1 + s), med * (1 - s)
-    crete = [(v, p) for v, p in zip(values, w) if v >= hi]
-    mini = [(v, p) for v, p in zip(values, w) if v <= lo]
+    lo, hi = min(values), max(values)
+    crete, mini = [], []
+    for v, p in zip(values, w):
+        d_lo, d_med, d_hi = abs(v - lo), abs(v - med), abs(v - hi)
+        if d_hi < d_med and d_hi <= d_lo:
+            crete.append((v, p))
+        elif d_lo < d_med and d_lo < d_hi:
+            mini.append((v, p))
     moy = lambda xs: round(sum(v * p for v, p in xs) / sum(p for _, p in xs), 2) if xs and sum(p for _, p in xs) > 0 else None  # noqa: E731
     pc, pm = sum(p for _, p in crete) / tot * 100, sum(p for _, p in mini) / tot * 100
     out.update({f"{prefix}_pct_crete": round(pc, 1), f"{prefix}_pct_min": round(pm, 1), f"{prefix}_pct_mediane": round(100 - pc - pm, 1),
@@ -1536,7 +1535,7 @@ SRC_PREFIX = {SEL_SRC_GE: "p_ge", SEL_SRC_RECT: "p_rect", SEL_SRC_LOAD_BATT: "p_
 
 
 def _conso_ponderee(e: dict, out: dict) -> dict:
-    """Conso théorique pondérée par le temps passé à chaque niveau de la puissance retenue (décision du 02/12/2026) :
+    """Conso théorique pondérée par le temps passé à chaque niveau de la puissance retenue (décision du 02/12/2026 ; niveaux : voir _bandes) :
     Σ CPH(P niveau) × Temps de marche GE retenu × % du temps du niveau, niveaux crête (moyenne des crêtes), médiane
     (puissance retenue) et minimale (moyenne des minimales). Même courbe a, b, c et même PRP que la conso théorique.
     Une étape impossible → null avec la raison, jamais 0 (sauf GE à l'arrêt : 0 L)."""

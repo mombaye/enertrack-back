@@ -2676,6 +2676,25 @@ class TableKpisTests(SimpleTestCase):
         self.assertIsNone(val["commande_mois_suivant_l"])                                   # aucune source : n.d., jamais 0
         self.assertIn("Tableau Suivi Conso", k["stock_initial_l"]["detail"]["source"])
 
+    def test_tableau_finance_depuis_le_tableau(self):
+        from fuel_tracking.services.closing_kpis import table_kpis
+
+        rows = [{"ravitaillement": {"source": "ENOC", "eydon_l": 600.0, "carte_total_l": 100.0, "ajout_l": 50.0, "retrait_l": 20.0, "vole_retenu_l": 30.0},
+                 "analyse_variation": {"delta_l": 120.0}, "analyse_mensuelle": {"estimation_mois_l": 1000.0, "equivalent_n1_l": 900.0},
+                 "estimation_stock": {"stock_debut_mois_l": 800.0, "stock_fin_mois_l": 500.0}},
+                {"ravitaillement": {"source": "ENOC"}, "analyse_variation": {"delta_l": -20.0}, "analyse_mensuelle": {"estimation_mois_l": 200.0, "equivalent_n1_l": None},
+                 "estimation_stock": {"stock_debut_mois_l": None, "stock_fin_mois_l": 100.0}}]
+        k = table_kpis(rows, date(2026, 10, 1), date(2026, 10, 31))
+        val = {x: k[x]["valeur"] for x in k}
+        self.assertEqual(val["nb_jours"], 31)
+        self.assertEqual((val["ecart_theorique_l"], val["vol_probable_l"]), (100.0, 30.0))
+        self.assertEqual((val["estimation_conso_mois_l"], val["estimation_conso_prec_l"], val["savings_l"]), (1200.0, 900.0, -300.0))
+        self.assertEqual((val["estimation_stock_fin_l"], val["estimation_stock_fin_prec_l"]), (600.0, 800.0))
+        self.assertEqual(val["estimation_livraison_l"], 730.0)                                 # 600 + 100 + 50 − 20
+        self.assertEqual(k["estimation_conso_mois_l"]["libelle"], "Estimation Conso Fuel OCTOBRE 2026 Sites ESCO (Litres)")
+        self.assertEqual(k["estimation_conso_prec_l"]["libelle"], "Estimation Conso Fuel SEPTEMBRE 2026 Sites ESCO (Litres)")
+        self.assertEqual(k["savings_l"]["libelle"], "Savings (Projeté sur 31 jours)")
+
 
 class GeFiltersTests(SimpleTestCase):
     """Filtres de l'écran Suivi Conso : Fabriquant GE, Type de GE, Source de donnée GE (n.d. = « AUCUN »)."""
@@ -2731,19 +2750,25 @@ class ColumnFiltersTests(SimpleTestCase):
 
 
 class ConsoPondereeTests(SimpleTestCase):
-    """% du temps par niveau de puissance (crête / médiane / minimale, ± 20 % de la médiane) et conso théorique pondérée."""
+    """% du temps par niveau de puissance (crête / médiane / minimale, niveau le plus proche) et conso théorique pondérée."""
 
-    def test_bandes_par_rapport_a_la_mediane(self):
+    def test_bandes_niveau_le_plus_proche(self):
         from fuel_tracking.services.stock_initial_sources import _bandes
 
-        # médiane 10 kW : crête ≥ 12, minimale ≤ 8 ; une valeur par jour, poids 1
-        r = _bandes("p_ge", [14, 13, 10, 10, 10, 11, 9, 10, 5, 7], 10.0)
+        # min 5, médiane 10, max 14 : chaque valeur va au niveau le plus proche (égalité → médiane)
+        r = _bandes("p_ge", [14, 13, 10, 10, 10, 11, 9, 10, 5, 7], 10.0)   # 14, 13 → crête ; 5, 7 → minimale ; le reste → médiane
         self.assertEqual((r["p_ge_pct_crete"], r["p_ge_pct_mediane"], r["p_ge_pct_min"]), (20.0, 60.0, 20.0))
         self.assertEqual((r["p_ge_crete_moy_kw"], r["p_ge_min_moy_kw"]), (13.5, 6.0))
+        # BKL_0659 (redresseur 3,18 / 3,65 / 3,85) : min et max mesurés → pourcentage non nul (et plus 0 % / 100 % / 0 %)
+        r = _bandes("p_rect", [3.18, 3.3, 3.6, 3.65, 3.7, 3.85], 3.65)
+        self.assertGreater(r["p_rect_pct_min"], 0)
+        self.assertGreater(r["p_rect_pct_crete"], 0)
+        self.assertAlmostEqual(r["p_rect_pct_min"] + r["p_rect_pct_mediane"] + r["p_rect_pct_crete"], 100.0, places=1)
         # pondération par les heures de marche du jour (générateur)
         r = _bandes("p_ge", [14, 10, 5], 10.0, [1, 8, 1])
         self.assertEqual((r["p_ge_pct_crete"], r["p_ge_pct_mediane"], r["p_ge_pct_min"]), (10.0, 80.0, 10.0))
-        # aucune valeur : n.d., jamais 0
+        # une seule valeur : 100 % médiane ; aucune valeur : n.d., jamais 0
+        self.assertEqual(_bandes("p_grid", [2.0], 2.0)["p_grid_pct_mediane"], 100.0)
         self.assertIsNone(_bandes("p_grid", [], None)["p_grid_pct_crete"])
 
     def test_exemple_du_fuel_manager(self):

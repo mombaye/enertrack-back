@@ -421,6 +421,7 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date) -> dict:
         "check_l": v("CHECK", check),
         "nb_sites": v("Nbre de site", len(rows)),
     }
+    out.update(_finance(rows, d_from, d_to, livree, autre, vole))
     tab = "Tableau Suivi Conso (valeurs calculées par EnerTrack, telles qu'affichées)"
     nd = "Donnée non disponible : aucune source du programme ne la donne. Jamais remplacée par 0."
     n_c = len(conso)
@@ -452,6 +453,78 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date) -> dict:
                     [("Stock initial (L)", s_ini), ("+ Livré (L)", livree), ("+ Autre quantité (L)", autre), ("− Stock final (L)", s_fin),
                      ("− Consommé (L)", s_conso), ("− Perdu (L)", perdue), ("= CHECK (L)", check)]),
         "nb_sites": (f"{tab}.", "Nombre de sites du tableau (filtres de l'écran appliqués).", [("Sites", len(rows))]),
+    }
+    perim = "Sites du tableau Suivi Conso (filtres de l'écran appliqués)."
+    for key, (src, op, comps) in D.items():
+        out[key]["detail"] = {"source": src, "operation": op, "perimetre": perim, "periode": [d_from.isoformat(), d_to.isoformat()],
+                              "composantes": [{"libelle": l_, "valeur": v_} for l_, v_ in comps]}
+    return out
+
+
+FINANCE_KEYS = ("nb_jours", "ecart_theorique_l", "vol_probable_l", "estimation_conso_mois_l", "estimation_conso_prec_l", "savings_l",
+                "estimation_stock_fin_l", "estimation_stock_fin_prec_l", "estimation_livraison_l")
+
+
+def _finance(rows: list[dict], d_from: date, d_to: date, livree, autre, vole) -> dict:
+    """Tableau envoyé à la Finance (bloc de droite de l'en-tête du fichier Closing), recalculé à partir des colonnes du tableau
+    Suivi Conso (aucune valeur lue dans un fichier) :
+      Nbre de jour du mois actuel                       = jours du mois de la date de fin ;
+      Ecart Conso Théorique Vs Conso Variation de Stock = Σ « DELTA théorique − variation » (bloc ANALYSE VARIATION) ;
+      Probable Quantité volée                           = Σ « Total QTE volée déclarée » (même colonne que la Quantité perdue) ;
+      Estimation Conso Fuel du mois N                   = Σ « Estimation Consommation Mois N » (bloc ANALYSE MENSUELLE) ;
+      Estimation Conso Fuel du mois N-1                 = Σ « Équivalent N-1 » (conso du Closing N-1 ramenée aux jours du mois N) ;
+      Savings (projeté sur le nombre de jours du mois)  = Estimation N-1 − Estimation N (négatif = surconsommation) ;
+      Estimation Stock fin du mois N / N-1              = Σ « Estimation Qté laissée au dernier / au premier jour du mois » ;
+      Estimation Livraison Fuel du mois                 = Quantité livrée + Autre quantité (Σ EYDON + CARTE TOTAL + Ajout − Retrait).
+    Une somme sans aucun site renseigné → n.d. (jamais 0)."""
+    def col(blk, key):
+        vals = [float(x) for x in ((r.get(blk) or {}).get(key) for r in rows) if x is not None]
+        return (round(sum(vals), 1) if vals else None), len(vals)
+
+    first, last = _month_bounds(d_to.strftime("%Y-%m"))
+    nb_j = (last - first).days + 1
+    M = f"{MOIS[d_to.month - 1]} {d_to.year}"
+    pf, _ = _month_bounds(_prev_month(first))
+    P = f"{MOIS[pf.month - 1]} {pf.year}"
+    (ecart, n_e), (est, n_m), (est_p, n_p) = col("analyse_variation", "delta_l"), col("analyse_mensuelle", "estimation_mois_l"), col("analyse_mensuelle", "equivalent_n1_l")
+    (st_fin, n_sf), (st_deb, n_sd) = col("estimation_stock", "stock_fin_mois_l"), col("estimation_stock", "stock_debut_mois_l")
+    savings = None if est is None or est_p is None else round(est_p - est, 1)
+    livraison = None if livree is None and autre is None else round((livree or 0) + (autre or 0), 1)
+    v = lambda label, val: {"libelle": label, "valeur": None if val is None else round(val, 3)}  # noqa: E731
+    out = {
+        "nb_jours": v("Nbre de jour Mois actuel -->", nb_j),
+        "ecart_theorique_l": v("Ecart Conso Théorique Vs Conso Variation de Stock", ecart),
+        "vol_probable_l": v("Probable Quantité volée (Investigations à mener)", vole),
+        "estimation_conso_mois_l": v(f"Estimation Conso Fuel {M} Sites ESCO (Litres)", est),
+        "estimation_conso_prec_l": v(f"Estimation Conso Fuel {P} Sites ESCO (Litres)", est_p),
+        "savings_l": v(f"Savings (Projeté sur {nb_j} jours)", savings),
+        "estimation_stock_fin_l": v(f"Estimation Stock fin {M}", st_fin),
+        "estimation_stock_fin_prec_l": v(f"Estimation Stock fin {P}", st_deb),
+        "estimation_livraison_l": v(f"Estimation Livraison Fuel {M}", livraison),
+    }
+    tab = "Tableau Suivi Conso (valeurs calculées par EnerTrack, telles qu'affichées)"
+    n = len(rows)
+    D = {
+        "nb_jours": ("Calendrier.", f"Nombre de jours du mois {M}.", [("Jours", nb_j)]),
+        "ecart_theorique_l": (f"{tab} — colonne « DELTA théorique − variation » (bloc ANALYSE VARIATION DE STOCK Vs ESTIMATION THÉORIQUE).",
+                              "Somme de la colonne sur les sites où la conso théorique et la variation de stock sont calculées.",
+                              [("Sites renseignés", n_e), ("Sites du tableau", n), ("Total (L)", ecart)]),
+        "vol_probable_l": (f"{tab} — colonne « Total QTE volée déclarée ».", "Somme de la colonne (même valeur que la part « volé » de la Quantité perdue).",
+                           [("Total (L)", vole)]),
+        "estimation_conso_mois_l": (f"{tab} — colonne « Estimation Consommation Mois N » (bloc ANALYSE MENSUELLE).",
+                                    "Somme de la colonne : conso moyenne / jour de chaque site × jours du mois.",
+                                    [("Sites renseignés", n_m), ("Total (L)", est)]),
+        "estimation_conso_prec_l": (f"{tab} — colonne « Équivalent N-1 » (bloc ANALYSE MENSUELLE).",
+                                    f"Somme de la colonne : conso du fichier de clôture de {P} de chaque site ramenée aux {nb_j} jours du mois.",
+                                    [("Sites renseignés", n_p), ("Total (L)", est_p)]),
+        "savings_l": ("Calcul à partir des deux estimations ci-dessus.", f"Estimation {P} − Estimation {M}. Négatif (entre parenthèses) = consommation en hausse.",
+                      [(f"Estimation {P} (L)", est_p), (f"− Estimation {M} (L)", est), ("= Savings (L)", savings)]),
+        "estimation_stock_fin_l": (f"{tab} — colonne « Estimation Qté laissée au dernier jour du mois » (bloc ESTIMATION STOCK FUEL).",
+                                   "Somme de la colonne.", [("Sites renseignés", n_sf), ("Total (L)", st_fin)]),
+        "estimation_stock_fin_prec_l": (f"{tab} — colonne « Estimation Qté laissée au premier jour du mois » (bloc ESTIMATION STOCK FUEL) = stock de fin du mois précédent.",
+                                        "Somme de la colonne.", [("Sites renseignés", n_sd), ("Total (L)", st_deb)]),
+        "estimation_livraison_l": (f"{tab} — colonnes EYDON, CARTE TOTAL, Ajout et Retrait (ENOC).", "Quantité livrée + Autre quantité (Σ EYDON + Σ CARTE TOTAL + Σ Ajout − Σ Retrait).",
+                                   [("Livré (L)", livree), ("Autre quantité (L)", autre), ("Total (L)", livraison)]),
     }
     perim = "Sites du tableau Suivi Conso (filtres de l'écran appliqués)."
     for key, (src, op, comps) in D.items():
