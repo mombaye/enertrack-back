@@ -1101,7 +1101,8 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         for fms, guard, expected in cases:
             rows = self._rows()
             self._set_terrain_counter(rows, 777.5)
-            with mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", d): fms}, None)),                     mock.patch.object(S, "_guard_readings", return_value=({("DKR_0001", d): guard}, None)),                     mock.patch.object(S, "_fms_reliabilities", return_value=fiable):
+            with mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", d): fms}, None)),                     mock.patch.object(S, "_guard_readings", return_value=({("DKR_0001", d): guard}, None)),                     mock.patch.object(S, "_fms_reliabilities", return_value=fiable), \
+                    mock.patch("fuel_tracking.services.fiabilite_capteurs.statuts", return_value={"DKR_0001": {"fuel_sensor": True}}):
                 S.enrich(rows)
             x = rows[0]["stock_initial_sources"]
             self.assertEqual(x["compteur_terrain_h"], 777.5)
@@ -1162,7 +1163,8 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         fiable = ({("DKR_0001", df): {"fiabilite_pct": 90.0}}, None)
         for fms, guard, expected in cases:
             rows, _ = rows_with_terrain_values()
-            with mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", df): fms}, None)),                     mock.patch.object(S, "_guard_readings", return_value=({("DKR_0001", df): guard}, None)),                     mock.patch.object(S, "_fms_reliabilities", return_value=fiable):
+            with mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", df): fms}, None)),                     mock.patch.object(S, "_guard_readings", return_value=({("DKR_0001", df): guard}, None)),                     mock.patch.object(S, "_fms_reliabilities", return_value=fiable), \
+                    mock.patch("fuel_tracking.services.fiabilite_capteurs.statuts", return_value={"DKR_0001": {"fuel_sensor": True}}):
                 S.enrich(rows)
             x = rows[0]["stock_final_sources"]
             self.assertEqual((x["date"], x["terrain_l"], x["compteur_terrain_h"]), (df.isoformat(), 410.0, 1300.0))
@@ -1176,15 +1178,16 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
 
         rows = self._rows()
         d = date(2026, 9, 30)
-        with mock.patch.object(S, "_guard_readings", return_value=({}, None)),                 mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", d): {"niveau_l": 980.0, "index_h": 5000.0}}, None)),                 mock.patch.object(S, "_fms_reliabilities", return_value=({("DKR_0001", d): {"fiabilite_pct": 80.0}}, None)):
+        with mock.patch.object(S, "_guard_readings", return_value=({}, None)),                 mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", d): {"niveau_l": 980.0, "index_h": 5000.0}}, None)),                 mock.patch.object(S, "_fms_reliabilities", return_value=({("DKR_0001", d): {"fiabilite_pct": 80.0}}, None)), \
+                mock.patch("fuel_tracking.services.fiabilite_capteurs.statuts", return_value={"DKR_0001": {"fuel_sensor": True}}):
             S.enrich(rows)
         x = rows[0]["stock_initial_sources"]
         self.assertEqual((x["retenue_l"], x["source"], x["compteur_retenu_h"], x["source_compteur"]), (980.0, S.SRC_FMS, 5000.0, S.SRC_INDEX_FMS))
         self.assertIsNone(x["fms_ecarte_motif"])
 
-    def test_fms_set_aside_when_reliability_missing_or_below_threshold(self):
-        """Règle du Fuel Manager du 02/12/2026 : Fuel Sensor (niveau ET Index Compteur) retenu seulement si sa fiabilité est
-        renseignée et ≥ 80 % ; sinon relevé ENOC, sinon relevé de terrain."""
+    def test_fms_set_aside_when_declared_status_not_oui(self):
+        """Règle du Fuel Manager du 02/12/2026 : Fuel Sensor (niveau ET Index Compteur) retenu UNIQUEMENT si son statut de fiabilité
+        déclaré est « Oui » (fichier « Fiabilité capteurs ») ; sinon relevé ENOC, sinon relevé de terrain. Le taux calculé ne décide pas."""
         from datetime import date
         from unittest import mock
 
@@ -1192,17 +1195,40 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
 
         d = date(2026, 9, 30)
         enoc = {"site_id": "DKR_0001", "date_releve": "2026-09-30T17:00:00", "tanks": [{"level_liters": 950, "level_cm": 82}], "hour_meter": 1234}
-        cases = [({"fiabilite_pct": 79.9}, [enoc], (950.0, S.SRC_GUARD, 1234.0, S.SRC_GUARD), "fiabilité 79.9 % < 80 %"),
-                 (None, [enoc], (950.0, S.SRC_GUARD, 1234.0, S.SRC_GUARD), "fiabilité non renseignée"),
-                 ({"fiabilite_pct": None}, [], (1000.0, S.SRC_TERRAIN, None, None), "fiabilité non renseignée")]
-        for fiab, docs, expected, motif in cases:
+        fms = (980.0, S.SRC_FMS, 5000.0, S.SRC_INDEX_FMS)
+        cases = [({"DKR_0001": {"fuel_sensor": True}}, {"fiabilite_pct": 40.0}, [enoc], fms, None),            # Oui : retenu même à 40 %
+                 ({"DKR_0001": {"fuel_sensor": False}}, {"fiabilite_pct": 99.0}, [enoc], (950.0, S.SRC_GUARD, 1234.0, S.SRC_GUARD), "« Non »"),
+                 ({"AUTRE_0001": {"fuel_sensor": True}}, {"fiabilite_pct": 99.0}, [enoc], (950.0, S.SRC_GUARD, 1234.0, S.SRC_GUARD), "non renseigné pour ce site"),
+                 ({}, {"fiabilite_pct": 99.0}, [], (1000.0, S.SRC_TERRAIN, None, None), "aucun fichier"),
+                 ({"DKR_0001": {"fuel_sensor": None}}, None, [], (1000.0, S.SRC_TERRAIN, None, None), "non renseigné")]
+        for statuts, fiab, docs, expected, motif in cases:
             rows = self._rows()
-            with mock.patch.object(S, "_fms_reliabilities", return_value=({("DKR_0001", d): fiab} if fiab else {}, None)):
+            with mock.patch.object(S, "_fms_reliabilities", return_value=({("DKR_0001", d): fiab} if fiab else {}, None)), \
+                    mock.patch("fuel_tracking.services.fiabilite_capteurs.statuts", return_value=statuts):
                 self._enrich(rows, docs, sf={("DKR_0001", d): {"niveau_l": 980.0, "index_h": 5000.0}})
             x = rows[0]["stock_initial_sources"]
             self.assertEqual(x["fms_l"], 980.0)   # valeur FMS toujours affichée
-            self.assertEqual((x["retenue_l"], x["source"], x["compteur_retenu_h"], x["source_compteur"]), expected)
-            self.assertIn(motif, x["fms_ecarte_motif"])
+            self.assertEqual((x["retenue_l"], x["source"], x["compteur_retenu_h"], x["source_compteur"]), expected, statuts)
+            if motif is None:
+                self.assertIsNone(x["fms_ecarte_motif"])
+            else:
+                self.assertIn(motif, x["fms_ecarte_motif"])
+
+    def test_declared_status_plus_rate_when_required(self):
+        from datetime import date
+
+        from django.test import override_settings
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        d = date(2026, 9, 30)
+        st = {"S": {"fuel_sensor": True}}
+        self.assertEqual(S.fms_retenable({("S", d): {"fiabilite_pct": 50.0}}, "S", d, True, st), (True, None))
+        with override_settings(FUEL_FMS_EXIGER_TAUX=True):
+            ok, motif = S.fms_retenable({("S", d): {"fiabilite_pct": 50.0}}, "S", d, True, st)
+            self.assertFalse(ok)
+            self.assertIn("50 % < 80 %", motif)
+            self.assertEqual(S.fms_retenable({("S", d): {"fiabilite_pct": 85.0}}, "S", d, True, st), (True, None))
 
     def test_reliability_threshold_from_settings(self):
         from django.test import override_settings
@@ -3914,3 +3940,51 @@ class AuditVariationStockTests(SimpleTestCase):
             self.assertEqual(wb.sheetnames, ["Synthèse", "Par site", "Variation négative", "Relevé terrain vs FMS"])
             ws = wb["Variation négative"]
             self.assertEqual((ws.max_row, ws["A2"].value, ws["Q2"].value), (2, "NEG_1", -300.0))
+
+
+class FiabiliteCapteursImportTests(TestCase):
+    """Fichier « Fiabilité capteurs » du Fuel Manager : Site Id, Site name, fuel sensor fiable (Oui/Non), débitmètre fiable (Oui/Non)."""
+
+    def _xlsx(self, rows):
+        import io
+
+        from openpyxl import Workbook
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Fiabilité"
+        ws.append(["Site Id", "Site name",
+                   "Statut de fiabilité [capteur remontant les données exactes du niveau de carburant] du fuel sensor (Oui/Non)",
+                   "Statut de fiabilité [capteur remontant les données exactes du débit de carburant] du débitmètre (Oui/Non)"])
+        for r in rows:
+            ws.append(r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    def test_import_and_latest_file_wins(self):
+        from core.models import Site
+        from fuel_tracking.services import fiabilite_capteurs as FC
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        for sid in ("DKR_0001", "DKR_0002", "DKR_0003"):
+            Site.objects.create(site_id=sid, name=sid)
+        b = P.process_bytes(self._xlsx([["DKR_0001", "Dakar 1", "Oui", "Non"], ["DKR_0002", "Dakar 2", "non", ""],
+                                         ["DKR_0003", "Dakar 3", "peut-être", "Oui"], ["DKR_0001", "doublon", "Non", "Non"],
+                                         ["THS_9999", "inconnu", "Oui", "Oui"]]), "fiabilite.xlsx", "FIABILITE_CAPTEURS", origin="UPLOAD", move_files=False)
+        st = FC.statuts()
+        self.assertEqual(st["DKR_0001"]["fuel_sensor"], True)            # première occurrence conservée
+        self.assertEqual(st["DKR_0001"]["debitmetre"], False)
+        self.assertEqual((st["DKR_0002"]["fuel_sensor"], st["DKR_0002"]["debitmetre"]), (False, None))   # vide = non renseigné
+        self.assertNotIn("DKR_0003", st)                                  # « peut-être » : ligne rejetée, jamais devinée
+        self.assertEqual(st["THS_9999"]["fuel_sensor"], True)            # site inconnu : conservé sous l'identifiant brut
+        self.assertEqual((b.summary["rejetees"], b.summary["doublons"], b.summary["sites_inconnus"]), (1, 1, 1))
+        P.process_bytes(self._xlsx([["DKR_0001", "Dakar 1", "Non", "Non"]]), "fiabilite_v2.xlsx", "FIABILITE_CAPTEURS", origin="UPLOAD", move_files=False)
+        st = FC.statuts()
+        self.assertEqual(st["DKR_0001"]["fuel_sensor"], False)           # le dernier fichier remplace le précédent
+        self.assertNotIn("DKR_0002", st)
+
+    def test_no_file_means_no_status(self):
+        from fuel_tracking.services import fiabilite_capteurs as FC
+
+        self.assertEqual(FC.statuts(), {})

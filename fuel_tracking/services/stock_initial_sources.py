@@ -26,7 +26,7 @@ Sources (lecture seule ; ENOC et Snowflake ne sont jamais modifiés) :
 
 Bloc « DONNÉES DE STOCK FINAL » : mêmes sources à la « Date de Relevé Finale » de la ligne du fichier. Quantité de terrain et
 compteur de terrain : fichier de clôture (sept., oct.) ; gardiennage : ENOC du jour exact ; FMS : faits journaliers Snowflake.
-Quantité retenue ET compteur retenu : FMS si fiabilité ≥ seuil, sinon Société de gardiennage / refueling ENOC, sinon relevé
+Quantité retenue ET compteur retenu : FMS si statut de fiabilité déclaré « Oui » (fichier « Fiabilité capteurs »), sinon Société de gardiennage / refueling ENOC, sinon relevé
 de terrain (source affichée).
 Snowflake indisponible : les colonnes FMS restent vides (« n.d. »), jamais 0 ; l'écran ne casse pas.
 
@@ -48,7 +48,7 @@ Mouvement rejeté, non intégré, ponction déséquilibrée : non compté. Aucun
 
 Période personnalisée (période choisie sans aucun bilan enregistré, ex. 01/10 → 13/10 ; règles validées par le Fuel Manager le
 27/11/2026) : voir mark_custom_period. Relevé initial = veille de la date de début, relevé final = date de fin ; stock retenu =
-Fuel Sensor FMS si fiabilité ≥ seuil, sinon relevé ENOC du jour, sinon n.d. (aucun relevé de terrain : le fichier de clôture n'en a qu'aux
+Fuel Sensor FMS si statut de fiabilité déclaré « Oui », sinon relevé ENOC du jour, sinon n.d. (aucun relevé de terrain : le fichier de clôture n'en a qu'aux
 dates de clôture) ; mouvements ENOC entre ces dates (même règle que le mois) ; volé / vidangé = déclarations ENOC de la période
 (le fichier de clôture n'a que des totaux mensuels) ; temps de marche, puissances, CPH, conso théorique, alerte : mêmes règles.
 Une période qui a des bilans (mois de clôture) est calculée exactement comme avant.
@@ -65,8 +65,10 @@ from django.core.cache import cache
 logger = logging.getLogger(__name__)
 SRC_TERRAIN, SRC_FMS, SRC_GUARD = "Relevé de terrain (fichier de clôture)", "Fuel Sensor FMS (Snowflake)", "Relevé de gardien (ENOC)"
 SRC_INDEX_FMS = "Index Compteur FMS (Snowflake)"
-# Règle du Fuel Manager (02/12/2026) : le Fuel Sensor (niveau ET Index Compteur) n'est retenu que si son taux de fiabilité au jour
-# du relevé est renseigné et ≥ ce seuil ; sinon relevé ENOC, sinon relevé de terrain. Surchargeable par settings.
+# Règle du Fuel Manager (02/12/2026, réponse écrite) : le Fuel Sensor (niveau ET Index Compteur) n'est retenu que si son STATUT DE
+# FIABILITÉ DÉCLARÉ est « Oui » (fichier « Fiabilité capteurs », Configuration) ; sinon relevé ENOC, sinon relevé de terrain.
+# Le taux de fiabilité calculé (VW_FUEL_REPORT) reste affiché ; il n'est exigé EN PLUS que si settings.FUEL_FMS_EXIGER_TAUX = True
+# (seuil FMS_FIABILITE_SEUIL_PCT, surchargeable par settings.FUEL_FMS_FIABILITE_SEUIL_PCT).
 FMS_FIABILITE_SEUIL_PCT = 80.0
 SRC_REFUEL = "Refueling ENOC"   # niveau / compteur avant ou après un refueling (Carte Total, Truck)
 
@@ -1936,7 +1938,10 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     guards, gerr = _guard_readings(pairs, fetch)
     refuels = _refuel_readings(pairs)   # niveaux avant / après refueling (copie ENOC en base)
     sf, err = _snowflake_points(pairs, fetch)
-    fiab, ferr = _fms_reliabilities(pairs, fetch)   # conditionne le Fuel Sensor retenu (règle du 02/12/2026)
+    fiab, ferr = _fms_reliabilities(pairs, fetch)   # taux de fiabilité calculé : affiché (exigé seulement si FUEL_FMS_EXIGER_TAUX)
+    from fuel_tracking.services import fiabilite_capteurs as FC
+
+    statuts = FC.statuts()   # statut déclaré par le Fuel Manager : conditionne le Fuel Sensor retenu (règle du 02/12/2026)
     tsf: dict = {}   # mois AAAA-MM → (targets Snowflake, erreur) : une requête par mois, en cache 6 h
     err = " ".join(m for m in (err, gerr, ferr, rerr) if m) or None
     for r in rows:
@@ -1958,7 +1963,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         g = enoc_reading(guards.get((r["site_id"], d)), refuels.get((r["site_id"], d))) if d else {}
         p = sf.get((r["site_id"], d), {}) if d else {}
         fms, idx = p.get("niveau_l"), p.get("index_h")
-        ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None or idx is not None)
+        ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None or idx is not None, statuts)
         # ordre : Fuel Sensor FMS (si fiable) → relevé ENOC (gardien / refueling) → relevé de terrain (absent en période personnalisée)
         retenue, src = _first_of((fms if ok_i else None, SRC_FMS), (g.get("litres"), g.get("source")), (terrain, SRC_TERRAIN))
         line = (lines.get(r["site_id"]) or {}).get("ini") or {}
@@ -2041,7 +2046,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
                        else (line.get("stock_final_l") if "stock_initial_l" in line else None))   # ancien contexte Closing
         cpt_terrain_f = _f(line.get("compteur_terrain_final_h"))
         # ordre (quantité ET compteur) : Fuel Sensor / Index FMS (si fiable) → relevé ENOC → relevé de terrain du fichier
-        ok_f, ecart_f = fms_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None or pf.get("index_h") is not None)
+        ok_f, ecart_f = fms_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None or pf.get("index_h") is not None, statuts)
         ret_f, src_f = _first_of((pf.get("niveau_l") if ok_f else None, SRC_FMS), (gf.get("litres"), gf.get("source")),
                                  (terrain_f, SRC_TERRAIN))
         cpt_f, csrc_f = _first_of((pf.get("index_h") if ok_f else None, SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),
@@ -2103,13 +2108,34 @@ def fiabilite_seuil_pct() -> float:
     return float(getattr(settings, "FUEL_FMS_FIABILITE_SEUIL_PCT", FMS_FIABILITE_SEUIL_PCT))
 
 
-def fms_retenable(fiab: dict, site: str, d: date | None, has_fms: bool) -> tuple[bool, str | None]:
-    """Le Fuel Sensor (niveau et Index Compteur) du site au jour `d` peut-il être retenu ? Oui seulement si son taux de
-    fiabilité est renseigné et ≥ seuil (règle du Fuel Manager du 02/12/2026). Retourne (retenable, motif d'écartement) ; le
-    motif n'est donné que si une valeur FMS existait et a été écartée."""
+def fms_exiger_taux() -> bool:
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_FMS_EXIGER_TAUX", False))
+
+
+def fms_retenable(fiab: dict, site: str, d: date | None, has_fms: bool, statuts: dict | None = None) -> tuple[bool, str | None]:
+    """Le Fuel Sensor (niveau et Index Compteur) du site au jour `d` peut-il être retenu ? Retourne (retenable, motif
+    d'écartement) ; le motif n'est donné que si une valeur FMS existait et a été écartée.
+    - `statuts` fourni (cas normal, règle du Fuel Manager du 02/12/2026) : oui seulement si le statut de fiabilité DÉCLARÉ du
+      Fuel Sensor est « Oui » (fichier « Fiabilité capteurs ») ; + taux calculé ≥ seuil si FUEL_FMS_EXIGER_TAUX ;
+    - `statuts` absent (None) : ancienne règle, taux de fiabilité calculé renseigné et ≥ seuil."""
     pct = ((fiab.get((site, d)) or {}).get("fiabilite_pct")) if d else None
     seuil = fiabilite_seuil_pct()
-    if pct is not None and pct >= seuil:
+    taux_ok = pct is not None and pct >= seuil
+    if statuts is not None:
+        decl = (statuts.get((site or "").upper()) or {}).get("fuel_sensor")
+        ok = decl is True and (taux_ok or not fms_exiger_taux())
+        if ok or not has_fms:
+            return ok, None
+        if decl is None:
+            raison = ("statut de fiabilité non renseigné (aucun fichier « Fiabilité capteurs » importé)" if not statuts
+                      else "statut de fiabilité non renseigné pour ce site (fichier « Fiabilité capteurs »)")
+        elif decl is False:
+            raison = "statut de fiabilité « Non » (fichier « Fiabilité capteurs »)"
+        else:
+            raison = "fiabilité non renseignée" if pct is None else f"fiabilité {pct:g} % < {seuil:g} %"
+        return False, f"Fuel Sensor écarté : {raison} (règle du 02/12/2026)"
+    if taux_ok:
         return True, None
     if not has_fms:
         return False, None
