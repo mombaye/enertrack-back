@@ -15,7 +15,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 TOP = ("site_id", "site_name")
-FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor", "on_grid", "typologie_cible", "typologie_facturee")) \
+FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor", "on_grid", "typologie_cible", "typologie_facturee", "fuel_sensor_fiable")) \
     + tuple(f"{b}.{k}" for b in ("stock_initial_sources", "stock_final_sources") for k in (
         "date", "terrain_l", "gardiennage_l", "fms_l", "fms_fiabilite_pct", "retenue_l", "source", "compteur_terrain_h", "compteur_gardiennage_h",
         "compteur_fms_h", "compteur_retenu_h", "source_compteur")) \

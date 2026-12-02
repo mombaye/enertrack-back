@@ -1951,6 +1951,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             "region": (zones.get(s.get("zone")) or "").upper() or None, "latitude": None, "longitude": None, "sla": None,
             "indoor_outdoor": {"INDOOR": "Indoor", "OUTDOOR": "Outdoor"}.get(kind, kind),
             "on_grid": grid.get(r["site_id"].upper()), "typologie_cible": s.get("ordered_typology"), "typologie_facturee": s.get("billing_typology"),
+            **FC.champs_site(statuts, r["site_id"]),   # statut de fiabilité du Fuel Sensor déclaré par le Fuel Manager
         }
         # Date de Relevé Initiale de la ligne du fichier du site (jamais une autre date) ; quantité de terrain = relevé de cette ligne
         d = file_dates(r, lines)[0]

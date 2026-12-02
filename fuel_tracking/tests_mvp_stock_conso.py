@@ -3984,6 +3984,35 @@ class FiabiliteCapteursImportTests(TestCase):
         self.assertEqual(st["DKR_0001"]["fuel_sensor"], False)           # le dernier fichier remplace le précédent
         self.assertNotIn("DKR_0002", st)
 
+    def test_format_fuel_manager_oui_non_non_installe(self):
+        """Fichier « ESCO_SN_Fuel_Sensor_Level_Status » du 02/12/2026 : 5 colonnes, OUI / NON / NON INSTALLE, pas de colonne débitmètre."""
+        import io
+
+        from openpyxl import Workbook
+
+        from fuel_tracking.services import fiabilite_capteurs as FC
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Database"
+        ws.append(["Site ID", "Site Name", "Fuel Level [Liters]", "Last data receiving time and date - from FS [dd-mm-yyyy hh:mm]",
+                   "Données Fuel Sensor Fiables\n[OUI/NON/NON INSTALLE]"])
+        for r in (["DKR_0028", "ALMADIES08", "0DG", None, "NON INSTALLE"], ["DKR_0047", "CICAD01", 20, "02-12-2026 13:35", "NON"],
+                  ["DKR_0099", "X", 310, "02-12-2026 10:00", "OUI"], ["DKR_0100", "Y", "NM", 0, "PAS INSTALLE"]):
+            ws.append(r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        b = P.process_bytes(buf.getvalue(), "ESCO_SN_Fuel_Sensor_Level_Status_v02122026.xlsx", "FIABILITE_CAPTEURS", origin="UPLOAD", move_files=False)
+        self.assertEqual((b.summary["fuel_sensor_oui"], b.summary["fuel_sensor_non"], b.summary["fuel_sensor_non_installe"], b.summary["rejetees"]), (1, 3, 2, 0))
+        st = FC.statuts()
+        self.assertEqual([st[k]["statut"] for k in ("DKR_0028", "DKR_0047", "DKR_0099", "DKR_0100")], ["NON INSTALLÉ", "NON", "OUI", "NON INSTALLÉ"])
+        self.assertEqual((st["DKR_0099"]["fuel_sensor"], st["DKR_0028"]["fuel_sensor"]), (True, False))
+        c = FC.champs_site(st, "DKR_0047")
+        self.assertEqual((c["fuel_sensor_fiable"], c["fuel_sensor_fiable_detail"]["derniere_donnee_fs"], c["fuel_sensor_fiable_detail"]["niveau_l_fichier"]),
+                         ("NON", "02-12-2026 13:35", 20))
+        self.assertIn("absent du fichier", FC.champs_site(st, "THS_0001")["fuel_sensor_fiable_detail"]["motif"])
+
     def test_no_file_means_no_status(self):
         from fuel_tracking.services import fiabilite_capteurs as FC
 
