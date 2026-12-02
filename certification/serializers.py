@@ -10,6 +10,14 @@ class CertificationBatchSerializer(serializers.ModelSerializer):
     launched_by_username = serializers.CharField(
         source="launched_by.username", read_only=True, default=None
     )
+    # Phase en cours de la campagne (cache) : lot i/n en préchargement ou en calcul, ou échec avec factures en attente.
+    progress = serializers.SerializerMethodField()
+
+    def get_progress(self, obj):
+        if obj.status not in (CertificationBatch.Status.RUNNING, CertificationBatch.Status.FAILED):
+            return None
+        from .tasks import get_progress
+        return get_progress(obj.id)
 
     class Meta:
         model  = CertificationBatch
@@ -21,7 +29,7 @@ class CertificationBatchSerializer(serializers.ModelSerializer):
             "needs_review", "unknown_contract", "fms_unavailable",
             "mesure_alert",  # ✅ v4 — compteur alerte mesure
             "analyses_senelec", "montant_incoherent", "periode_deja_facturee", "periode_impayee",
-            "certified_with_gap", "rejected",
+            "certified_with_gap", "rejected", "progress",
         ]
         read_only_fields = fields
 

@@ -540,6 +540,47 @@ def missing_pairs(pairs) -> set:
     return _cached(PREFIX_GUARD, pairs)[1] | _cached(PREFIX_FIAB, pairs)[1]
 
 
+# Paires dont la lecture en tâche de fond est déjà lancée. Avant (02/12/2026) : verrou de 120 s calculé sur la liste des
+# paires manquantes — une lecture de ~1 600 sites dure ~5 min, et la liste change au fil des valeurs reçues, donc chaque
+# rafraîchissement de la page relançait une lecture Snowflake complète en double sur la file « interactive ».
+INFLIGHT_KEY = "fuel-si:warm-inflight:v1"
+INFLIGHT_TTL = 960   # = time_limit de la tâche warm_stock_initial_sources : jamais de relance tant qu'elle peut tourner
+
+
+def _pair_id(site: str, day: date) -> str:
+    return f"{site}@{day.isoformat()}"
+
+
+def claim_pairs(pairs) -> list:
+    """Retourne les paires dont aucune lecture n'est en cours et les marque « en cours » (TTL INFLIGHT_TTL)."""
+    import time
+
+    now = time.time()
+    try:
+        cur = {k: v for k, v in (cache.get(INFLIGHT_KEY) or {}).items() if v > now}
+    except Exception:  # noqa: BLE001 — cache indisponible : on lance la lecture (comportement d'avant)
+        return sorted(pairs)
+    new = sorted(p for p in pairs if _pair_id(*p) not in cur)
+    if new:
+        cur.update({_pair_id(*p): now + INFLIGHT_TTL for p in new})
+        try:
+            cache.set(INFLIGHT_KEY, cur, INFLIGHT_TTL)
+        except Exception:  # noqa: BLE001
+            pass
+    return new
+
+
+def release_pairs(pairs) -> None:
+    """Fin de lecture (réussie ou non) : les paires redeviennent relançables (une erreur reste en cache 10 min)."""
+    try:
+        cur = cache.get(INFLIGHT_KEY) or {}
+        for p in pairs:
+            cur.pop(_pair_id(*p), None)
+        cache.set(INFLIGHT_KEY, cur, INFLIGHT_TTL)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def warm_pairs(pairs) -> int:
     """Lit (et met en cache) les relevés de gardien ENOC des paires manquantes. Retourne le nombre de paires lues."""
     miss = missing_pairs(pairs)

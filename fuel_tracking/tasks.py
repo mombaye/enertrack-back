@@ -291,9 +291,13 @@ def auto_compute_stock_balances(self):
 @shared_task(bind=True, name="fuel_tracking.warm_stock_initial_sources", soft_time_limit=900, time_limit=960)
 def warm_stock_initial_sources(self, pairs: list):
     """Lit en tâche de fond (lecture seule) les valeurs Snowflake FMS / ENOC gardien de paires [site, "AAAA-MM-JJ"] et les met en cache."""
-    from fuel_tracking.services.stock_initial_sources import warm_pairs
+    from fuel_tracking.services.stock_initial_sources import release_pairs, warm_pairs
 
-    return warm_pairs({(s, date.fromisoformat(d)) for s, d in pairs})
+    todo = {(s, date.fromisoformat(d)) for s, d in pairs}
+    try:
+        return warm_pairs(todo)
+    finally:
+        release_pairs(todo)
 
 
 @shared_task(bind=True, name="fuel_tracking.warm_conso_cache", soft_time_limit=25 * 60, time_limit=30 * 60)

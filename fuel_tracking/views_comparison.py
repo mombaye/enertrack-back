@@ -133,7 +133,6 @@ def _seuils(p) -> dict:
 def _enrich_page(rows, seuil: str | None = None, seuil_target: str | None = None,
                  seuil_mensuel: str | None = None) -> tuple[str | None, int]:
     """(message sources, nombre de sites dont les valeurs Snowflake / ENOC sont en cours de lecture)."""
-    from django.core.cache import cache
 
     from fuel_tracking.services import stock_initial_sources as S
 
@@ -149,9 +148,9 @@ def _enrich_page(rows, seuil: str | None = None, seuil_target: str | None = None
     try:
         from fuel_tracking.tasks import warm_stock_initial_sources
 
-        lock = "fuel-si:warm-lock:" + ",".join(sorted(f"{s}@{d}" for s, d in miss))[:200]
-        if cache.add(lock, 1, 120):   # une seule lecture en cours pour les mêmes sites
-            warm_stock_initial_sources.delay([[s, d.isoformat()] for s, d in sorted(miss)])
+        new = S.claim_pairs(miss)   # seulement les paires dont aucune lecture n'est déjà en cours
+        if new:
+            warm_stock_initial_sources.delay([[s, d.isoformat()] for s, d in new])
     except Exception:  # noqa: BLE001 — pas de file Celery : lecture directe (comportement d'avant)
         return S.enrich(rows, seuil=seuil, seuil_target=seuil_target, seuil_mensuel=seuil_mensuel), 0
     # valeurs déjà en cache affichées tout de suite ; le reste arrive au prochain rafraîchissement (l'interface relance seule)

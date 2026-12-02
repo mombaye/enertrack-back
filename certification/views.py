@@ -21,7 +21,7 @@ from .serializers import (
     CertificationResultSerializer,
     EfmsConnectionLogSerializer,
 )
-from .tasks import launch_certification_batch
+from .tasks import get_progress, launch_certification_batch
 from .services.snowflake_efms import SnowflakeEfmsService as EfmsService
 
 logger = logging.getLogger(__name__)
@@ -291,6 +291,8 @@ class CertificationBatchViewSet(
                 "launched_at":    batch.launched_at,
                 "finished_at":    batch.finished_at,
                 "celery_task_id": batch.celery_task_id,
+                # Phase en cours (préchargement / calcul du lot i sur n, ou échec avec factures en attente).
+                "progress":       get_progress(batch.id),
                 "counters": {"total": batch.total,
                              **{f: getattr(batch, f) or 0 for f in STATUS_COUNTER_FIELDS.values()}},
             }

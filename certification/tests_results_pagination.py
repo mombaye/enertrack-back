@@ -70,7 +70,7 @@ class LaunchScopeTests(TestCase):
         cert = CertificationBatch.objects.create(import_batch=batch)
 
         with mock.patch("certification.tasks.EfmsService"), \
-             mock.patch("certification.tasks._process_results") as chord, \
+             mock.patch("certification.tasks._prefetch_and_dispatch") as chord, \
              mock.patch("enertrack_backend.task_dispatch.consumed_queues", return_value={"celery"}):
             launch_certification_batch(cert.id)
 
@@ -112,7 +112,7 @@ class LaunchScopePilotageGridTests(TestCase):
             SonatelInvoice.objects.create(batch=batch, numero_compte_contrat=c, numero_facture=n, **period)
         cert = CertificationBatch.objects.create(import_batch=batch)
 
-        with mock.patch("certification.tasks.EfmsService"), mock.patch("certification.tasks._process_results"), \
+        with mock.patch("certification.tasks.EfmsService"), mock.patch("certification.tasks._prefetch_and_dispatch"), \
              mock.patch("enertrack_backend.task_dispatch.consumed_queues", return_value={"celery"}):
             launch_certification_batch(cert.id)
 

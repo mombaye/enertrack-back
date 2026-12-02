@@ -100,7 +100,21 @@ class SnowflakeEfmsService(EfmsService):
             len(grid_cache), nb_acm, nb_grid,
         )
 
-    def _prefetch_bulk(self, groups) -> tuple[dict, dict]:
+    # Durée maximale d'une requête de préchargement (paramètre de SESSION Snowflake, aucune écriture) :
+    # une requête bloquée (entrepôt saturé, file d'attente) échoue au lieu de figer la campagne des heures.
+    PREFETCH_STATEMENT_TIMEOUT_S = 300
+
+    def prefetch_pairs(self, groups) -> tuple[dict, dict]:
+        """Précharge un LOT de factures et renvoie (acm, grid) en mémoire — sans repli période par période.
+
+        Utilisé par la campagne de certification, lot par lot : un lot en échec lève (ses factures restent
+        « En attente », reprise possible) au lieu de déclencher des centaines de requêtes de repli."""
+        from django.conf import settings as _st
+
+        timeout = int(getattr(_st, "CERT_SNOWFLAKE_STATEMENT_TIMEOUT", self.PREFETCH_STATEMENT_TIMEOUT_S))
+        return self._prefetch_bulk(groups, statement_timeout=timeout)
+
+    def _prefetch_bulk(self, groups, statement_timeout: Optional[int] = None) -> tuple[dict, dict]:
         """Voie groupée : une ligne VALUES par paire (site, période), jointe aux tables Snowflake."""
         pairs = sorted({(sid, d1, d2) for site_ids, d1, d2 in groups for sid in site_ids if sid})
         acm_cache: dict[str, dict] = {}
@@ -119,6 +133,9 @@ class SnowflakeEfmsService(EfmsService):
                     len(pairs), len({(d1, d2) for _, d1, d2 in pairs}), n)
         try:
             cursor = conn.cursor()
+            if statement_timeout:
+                # Paramètre de session (lecture seule sur les données) : borne chaque requête de ce préchargement.
+                cursor.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(statement_timeout)}")
             for i in range(0, len(pairs), n):
                 chunk = pairs[i:i + n]
                 # Bornes calculées en Python (aucune arithmétique de dates côté SQL) :

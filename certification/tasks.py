@@ -591,55 +591,113 @@ def _sites_for_unlinked_invoices(invoices) -> dict:
     return {wanted[k]: site for k, site in found.items()}
 
 
-def _prefetch_and_dispatch(cert_batch, result_ids: list[int]) -> None:
-    """Précharge Grid/ACM des factures à calculer puis les calcule une par une (voir _process_results).
+# Factures par lot : préchargement Snowflake d'un lot (≈ 1 requête groupée par source) puis calcul de ce lot.
+# La progression avance dès le premier lot ; un lot en échec n'empêche pas les suivants.
+CERT_CHUNK_SIZE = 250
+# Lots en échec consécutifs avant d'arrêter (Snowflake vraisemblablement indisponible) : la suite reste en attente.
+CERT_MAX_CONSECUTIVE_FAILURES = 2
+PROGRESS_TTL = 6 * 3600
+
+
+def _progress_key(cert_batch_id: int) -> str:
+    return f"cert-progress:{cert_batch_id}"
+
+
+def _set_progress(cert_batch_id: int, **info) -> None:
+    """Phase en cours affichée à l'écran (cache seulement : aucune migration, aucune écriture métier)."""
+    try:
+        cache.set(_progress_key(cert_batch_id), {**info, "since": timezone.now().isoformat()}, timeout=PROGRESS_TTL)
+    except Exception:   # le cache ne doit jamais bloquer le calcul
+        logger.debug("[certify] progression non enregistrée", exc_info=True)
+
+
+def get_progress(cert_batch_id: int):
+    try:
+        return cache.get(_progress_key(cert_batch_id))
+    except Exception:
+        return None
+
+
+def _prefetch_and_dispatch(cert_batch, result_ids: list[int]) -> dict:
+    """Calcule les factures d'une campagne PAR LOTS : préchargement Snowflake du lot (durée bornée) puis calcul du lot.
+
+    Constaté en prod le 02/12/2026 (fichier d'octobre, 1 808 factures) : 26 / 1 808 pendant des heures — tout le
+    préchargement devait finir avant la première facture, et un échec de la voie groupée déclenchait le repli
+    période par période (des centaines de requêtes). Maintenant :
+      • la progression avance après chaque lot de CERT_CHUNK_SIZE factures ;
+      • chaque requête Snowflake est bornée (STATEMENT_TIMEOUT_IN_SECONDS, paramètre de session) ;
+      • un lot dont le préchargement échoue est laissé « En attente » (aucun repli en rafale, aucune valeur
+        inventée) et les lots suivants continuent ; après CERT_MAX_CONSECUTIVE_FAILURES échecs consécutifs
+        (Snowflake indisponible), le reste est laissé en attente ;
+      • la campagne se termine toujours : « Terminée », ou « Échec » si des factures restent en attente
+        (« Reprendre le calcul » ne recalcule que celles-là).
     Commun au lancement et à la reprise d'une campagne."""
     cert_batch_id = cert_batch.id
-    site_ids_with_dates = (
-        CertificationResult.objects.filter(id__in=result_ids)
-        .select_related("invoice", "site")
-        .values_list("site__site_id", "invoice__date_debut_periode", "invoice__date_fin_periode")
+    rows = list(
+        CertificationResult.objects.filter(id__in=result_ids).order_by("id")
+        .values_list("id", "site__site_id", "invoice__date_debut_periode", "invoice__date_fin_periode")
     )
+    chunks = [rows[i:i + CERT_CHUNK_SIZE] for i in range(0, len(rows), CERT_CHUNK_SIZE)]
+    efms = EfmsService(cert_batch=cert_batch)
+    done = errors = left_pending = 0
+    consecutive_failures = 0
+    last_error = None
 
-    # Groupe par période EXACTE (pas une seule enveloppe min/max pour tout
-    # le batch) : un batch mélange en pratique des factures de périodes très
-    # différentes (constaté : jusqu'à ~9 mois d'écart entre factures d'un
-    # même batch), donc une enveloppe globale ferait calculer la "conso
-    # période" ACM/Grid de chaque site sur une fenêtre bien plus large que
-    # sa propre facture — écarts constatés jusqu'à ×6 sur la conso ACM.
-    # Les sites qui partagent la même période exacte restent regroupés en
-    # une seule requête bulk Snowflake (pas de perte de l'optimisation).
-    period_groups: dict[tuple, set] = {}
-    for site_id, d_debut, d_fin in site_ids_with_dates:
-        if not site_id or not d_debut or not d_fin:
-            continue
-        period_groups.setdefault((d_debut, d_fin), set()).add(site_id)
+    for i, chunk in enumerate(chunks, 1):
+        if not CertificationBatch.objects.filter(pk=cert_batch_id).exists():
+            logger.info("[certify] campagne #%s supprimée pendant le calcul — arrêt", cert_batch_id)
+            return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done}
+        if consecutive_failures >= CERT_MAX_CONSECUTIVE_FAILURES:
+            left_pending += sum(len(c) for c in chunks[i - 1:])
+            logger.warning("[certify] campagne #%s : %d lots en échec consécutifs — %d lot(s) restant(s) laissé(s) "
+                           "en attente", cert_batch_id, consecutive_failures, len(chunks) - i + 1)
+            break
 
-    if period_groups:
+        groups = [([sid], d1, d2) for _, sid, d1, d2 in chunk if sid and d1 and d2]
+        _set_progress(cert_batch_id, phase="prefetch", chunk=i, chunks=len(chunks), size=len(chunk))
+        t0 = timezone.now()
         try:
-            efms = EfmsService(cert_batch=cert_batch)
-            efms.prefetch_batch(
-                cert_batch_id=cert_batch_id,
-                groups=[
-                    (list(site_ids), d_debut, d_fin)
-                    for (d_debut, d_fin), site_ids in period_groups.items()
-                ],
-            )
-        except EfmsConnectionError:
-            raise   # Snowflake injoignable : pas 1 800 requêtes de repli, la campagne passe en Échec (reprise possible)
-        except Exception as e:
-            logger.warning("[launch] Prefetch échoué (%s)", e)
+            acm, grid = efms.prefetch_pairs(groups) if groups else ({}, {})
+        except Exception as exc:   # connexion, délai dépassé, erreur SQL : le lot reste en attente
+            consecutive_failures += 1
+            left_pending += len(chunk)
+            last_error = str(exc)[:300]
+            logger.warning("[Snowflake-eFMS prefetch] campagne #%s lot %d/%d (%d factures) en échec : %s — "
+                           "factures laissées en attente", cert_batch_id, i, len(chunks), len(chunk), exc)
+            continue
+        consecutive_failures = 0
+        logger.info("[Snowflake-eFMS prefetch] campagne #%s lot %d/%d : %d paires en %.1f s", cert_batch_id, i,
+                    len(chunks), len(groups), (timezone.now() - t0).total_seconds())
 
-    _process_results(cert_batch, result_ids)
+        _set_progress(cert_batch_id, phase="compute", chunk=i, chunks=len(chunks), size=len(chunk))
+        out = _compute_results(cert_batch_id, [r[0] for r in chunk], _InMemoryPrefetch(efms, grid=grid, acm=acm))
+        if out["cancelled"]:
+            return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done + out["done"]}
+        done += out["done"]
+        errors += out["errors"]
+
+    if not CertificationBatch.objects.filter(pk=cert_batch_id).exists():
+        return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done}
+    result = finalize_certification_batch([], cert_batch_id)
+    if left_pending:
+        # Des factures n'ont pas pu être préchargées : « Échec » rend la reprise visible, rien n'est inventé.
+        CertificationBatch.objects.filter(pk=cert_batch_id).update(status=CertificationBatch.Status.FAILED)
+        result["status"] = "FAILED"
+        _set_progress(cert_batch_id, phase="failed", pending=left_pending, error=last_error)
+    else:
+        cache.delete(_progress_key(cert_batch_id))
+    logger.info("[certify] campagne #%s terminée : %d calculée(s), %d erreur(s), %d laissée(s) en attente "
+                "(préchargement en échec)", cert_batch_id, done, errors, left_pending)
+    return {**result, "done": done, "errors": errors, "left_pending": left_pending}
 
 
 class _InMemoryPrefetch:
-    """Valeurs préchargées lues UNE fois (et non une lecture de cache Redis par facture) ; requêtes de repli déléguées."""
+    """Valeurs préchargées d'un lot, en mémoire ; requêtes de repli déléguées au service réel."""
 
-    def __init__(self, efms, cert_batch_id: int):
+    def __init__(self, efms, grid: dict, acm: dict):
         self._efms = efms
-        self._grid = cache.get(efms._cache_key_grid(cert_batch_id)) or {}
-        self._acm = cache.get(efms._cache_key_acm(cert_batch_id)) or {}
+        self._grid = grid or {}
+        self._acm = acm or {}
 
     def get_prefetched_entries(self, cert_batch_id, site_id, date_debut, date_fin):
         k = self._efms._cache_entry_key(site_id, date_debut, date_fin)
@@ -649,22 +707,14 @@ class _InMemoryPrefetch:
         return getattr(self._efms, name)
 
 
-def _process_results(cert_batch, result_ids: list[int]) -> dict:
-    """Calcule les factures UNE PAR UNE dans la tâche de lancement (ou de reprise), juste après le préchargement.
-
-    Avant (constaté en prod le 02/12/2026, fichier d'octobre, 1 808 factures) : une sous-tâche Celery par facture sur la
-    file « celery », partagée avec les synchros Snowflake longues → 26 / 1 808 (les seuls contrats inconnus) pendant des
-    heures, et préchargement expiré (2 h) avant que les sous-tâches ne démarrent → une requête Snowflake de repli par
-    facture. Maintenant : le calcul suit le préchargement dans la même tâche (file « interactive », jamais derrière les
-    synchros), la progression est enregistrée facture par facture, une facture en erreur reste « En attente » (reprise
-    possible) sans bloquer les autres, et la campagne se termine toujours (Terminée ou Échec)."""
-    cert_batch_id = cert_batch.id
-    efms = _InMemoryPrefetch(EfmsService(cert_batch=cert_batch), cert_batch_id)
+def _compute_results(cert_batch_id: int, result_ids: list[int], efms) -> dict:
+    """Calcule les factures UNE PAR UNE (progression enregistrée facture par facture). Une facture en erreur reste
+    « En attente » (reprise possible) sans bloquer les autres."""
     done, errors = 0, 0
     for n, rid in enumerate(result_ids, 1):
         if n % 50 == 1 and not CertificationBatch.objects.filter(pk=cert_batch_id).exists():
             logger.info("[certify] campagne #%s supprimée pendant le calcul — arrêt", cert_batch_id)
-            return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done}
+            return {"done": done, "errors": errors, "cancelled": True}
         try:
             result = CertificationResult.objects.select_related("invoice", "site", "cert_batch").get(id=rid)
         except CertificationResult.DoesNotExist:
@@ -674,17 +724,12 @@ def _process_results(cert_batch, result_ids: list[int]) -> dict:
         try:
             out = _certify_result(result, efms)
             if out.get("status") == "CANCELLED":
-                return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done}
+                return {"done": done, "errors": errors, "cancelled": True}
             done += 1
         except Exception as exc:   # une facture en erreur reste « En attente » : « Reprendre le calcul » la recalculera
             errors += 1
             logger.exception("[certify] #%s : erreur, facture laissée en attente (%s)", rid, exc)
-    if not CertificationBatch.objects.filter(pk=cert_batch_id).exists():
-        return {"cert_batch_id": cert_batch_id, "status": "CANCELLED", "done": done}
-    out = finalize_certification_batch([], cert_batch_id)
-    logger.info("[certify] campagne #%s terminée : %d calculée(s), %d erreur(s) laissée(s) en attente",
-                cert_batch_id, done, errors)
-    return {**out, "done": done, "errors": errors}
+    return {"done": done, "errors": errors, "cancelled": False}
 
 
 @shared_task(name="certification.launch_certification_batch")
@@ -696,6 +741,7 @@ def launch_certification_batch(cert_batch_id: int) -> None:
 
     cert_batch.status = CertificationBatch.Status.RUNNING
     cert_batch.save(update_fields=["status"])
+    _set_progress(cert_batch_id, phase="prepare")
 
     try:
         invoices = cert_batch.import_batch.rows.select_related("site").all()
@@ -807,6 +853,7 @@ def resume_certification_batch(cert_batch_id: int) -> dict:
     CertificationBatch.objects.filter(pk=cert_batch_id).update(
         status=CertificationBatch.Status.RUNNING, finished_at=None, launched_at=timezone.now())
     cert_batch.refresh_from_db()
+    _set_progress(cert_batch_id, phase="prepare")
     logger.info("[resume] campagne #%s : %d facture(s) en attente relancée(s)", cert_batch_id, len(pending))
     try:
         _prefetch_and_dispatch(cert_batch, pending)

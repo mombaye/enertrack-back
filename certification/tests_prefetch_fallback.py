@@ -160,8 +160,6 @@ class LaunchSequentialTests(TestCase):
         self.cert = CertificationBatch.objects.create(import_batch=self.batch)
 
     def _service(self, fail_prefetch=False):
-        from django.core.cache import cache
-
         from certification.services.efms import EfmsConnectionError
         from certification.services.snowflake_efms import SnowflakeEfmsService as Real
 
@@ -171,14 +169,13 @@ class LaunchSequentialTests(TestCase):
             def __init__(self, cert_batch=None):
                 self.cert_batch = cert_batch
 
-            def prefetch_batch(self, cert_batch_id, groups):
+            def prefetch_pairs(self, groups):
                 if fail_prefetch:
                     raise EfmsConnectionError("Snowflake injoignable")
                 entry = {self._cache_entry_key(s, d1, d2): {"periode": Decimal("900"), "30j": Decimal("900"),
                                                             "last_month_date": None}
                          for sites, d1, d2 in groups for s in sites}
-                cache.set(self._cache_key_grid(cert_batch_id), entry)
-                cache.set(self._cache_key_acm(cert_batch_id), {})
+                return {}, entry
 
             def get_conso_periode(self, *a):
                 Svc.calls.append("repli")
@@ -226,3 +223,96 @@ class LaunchSequentialTests(TestCase):
         st = self._launch(self._service(fail_prefetch=True))
         self.assertEqual(self.cert.status, CertificationBatch.Status.FAILED)
         self.assertEqual(sorted(s for f, s in st.items() if f != "FX"), [CertificationResult.Status.PENDING_CERTIFICATION] * 3)
+
+
+class ChunkedCampaignTests(LaunchSequentialTests):
+    """Calcul par lots (02/12/2026) : un lot en échec reste en attente sans bloquer les autres ; la phase est exposée."""
+
+    def _svc(self, fail_on: set):
+        from certification.services.efms import EfmsQueryError
+        from certification.services.snowflake_efms import SnowflakeEfmsService as Real
+
+        class Svc(Real):
+            calls = []
+
+            def __init__(self, cert_batch=None):
+                self.cert_batch = cert_batch
+
+            def prefetch_pairs(self, groups):
+                Svc.calls.append(len(groups))
+                if len(Svc.calls) in fail_on:
+                    raise EfmsQueryError("Statement reached its statement or warehouse timeout")
+                return {}, {self._cache_entry_key(s, d1, d2): {"periode": Decimal("900"), "30j": Decimal("900"),
+                                                               "last_month_date": None}
+                            for sites, d1, d2 in groups for s in sites}
+
+        return Svc
+
+    def test_lot_en_echec_laisse_en_attente_les_autres_calcules(self):
+        from certification.tasks import get_progress
+
+        svc = self._svc({2})
+        with mock.patch("certification.tasks.CERT_CHUNK_SIZE", 1):
+            st = self._launch(svc)
+        P = CertificationResult.Status.PENDING_CERTIFICATION
+        self.assertEqual(svc.calls, [1, 1, 1])                  # un lot par facture, le 3e lot a bien été traité
+        self.assertEqual(st["F1"], P)
+        self.assertNotEqual(st["F0"], P)
+        self.assertNotEqual(st["F2"], P)
+        self.assertEqual(self.cert.status, CertificationBatch.Status.FAILED)   # reprise proposée pour F1
+        prog = get_progress(self.cert.id)
+        self.assertEqual(prog["phase"], "failed")
+        self.assertEqual(prog["pending"], 1)
+
+    def test_echecs_consecutifs_arretent_sans_rafale_de_requetes(self):
+        svc = self._svc({1, 2, 3})
+        with mock.patch("certification.tasks.CERT_CHUNK_SIZE", 1):
+            st = self._launch(svc)
+        self.assertEqual(len(svc.calls), 2)                     # arrêt après 2 lots en échec consécutifs
+        self.assertEqual(sorted(s for f, s in st.items() if f != "FX"),
+                         [CertificationResult.Status.PENDING_CERTIFICATION] * 3)
+        self.assertEqual(self.cert.status, CertificationBatch.Status.FAILED)
+
+    def test_progression_terminee_effacee_et_statut_expose(self):
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+
+        from certification.tasks import _set_progress, get_progress
+
+        self._launch(self._svc(set()))
+        self.assertEqual(self.cert.status, CertificationBatch.Status.DONE)
+        self.assertIsNone(get_progress(self.cert.id))
+        _set_progress(self.cert.id, phase="prefetch", chunk=2, chunks=8, size=250)
+        c = APIClient()
+        c.force_authenticate(get_user_model().objects.create_user(username="p", password="x"))
+        body = c.get(f"/api/certification/batches/{self.cert.id}/status/").json()
+        self.assertEqual(body["progress"]["phase"], "prefetch")
+        self.assertEqual(body["progress"]["chunk"], 2)
+
+
+class StatementTimeoutTests(TestCase):
+    def test_delai_maximal_par_requete_pose_en_session(self):
+        from certification.services.snowflake_efms import SnowflakeEfmsService
+
+        executed = []
+
+        class Cur:
+            def execute(self, sql, params=None):
+                executed.append(sql.strip())
+
+            def fetchall(self):
+                return []
+
+        class Conn:
+            def cursor(self):
+                return Cur()
+
+            def close(self):
+                pass
+
+        svc = SnowflakeEfmsService.__new__(SnowflakeEfmsService)
+        svc.sf = mock.Mock(database="DB", schema="GOLD", _connect=lambda: Conn())
+        acm, grid = svc.prefetch_pairs([(["DKR_0001"], date(2026, 9, 1), date(2026, 9, 30))])
+        self.assertTrue(executed[0].startswith("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 300"))
+        self.assertFalse(any(x.split()[0].upper() in {"INSERT", "UPDATE", "DELETE", "DROP", "CREATE"} for x in executed))
+        self.assertIn(svc._cache_entry_key("DKR_0001", date(2026, 9, 1), date(2026, 9, 30)), grid)
