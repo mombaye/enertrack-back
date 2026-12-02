@@ -332,8 +332,70 @@ def read_previous(path: str) -> dict[str, dict]:
             continue
         out[str(r[ix["Site ID"]]).strip().upper()] = {
             "target": num(r[ix["Target du mois (L)"]]), "source": r[ix["Source du target"]],
-            "conso": num(r[ix["Conso théorique (L)"]]), "categorie": r[ix["Catégorie"]]}
+            "conso": num(r[ix["Conso théorique (L)"]]), "categorie": r[ix["Catégorie"]],
+            # toutes les colonnes de l'onglet « Par site » : onglet « Différences » (champ par champ)
+            "_cols": {h: (r[i] if i < len(r) else None) for h, i in ix.items()}}
     return out
+
+
+def _num_or_none(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(str(v).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def _blank(v) -> bool:
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+DIFF_SKIP = {"Site ID", "Nom du site", "Région"}
+
+
+def field_differences(prev: dict[str, dict], det: list[dict]) -> list[dict]:
+    """Onglet « Différences » : une ligne par site et par colonne de « Par site » dont la valeur a changé entre l'audit
+    précédent et celui-ci (nombres : écart > 0,01 ; textes : valeur différente). Vide d'un côté = n.d., jamais 0."""
+    now = {d["site_id"].upper(): d for d in det}
+    out = []
+    for sid in sorted(set(prev) | set(now)):
+        a = (prev.get(sid) or {}).get("_cols") or {}
+        d = now.get(sid)
+        if not a or d is None:
+            out.append({"site_id": sid, "site_name": (d or {}).get("site_name") or a.get("Nom du site"),
+                        "region": (d or {}).get("region") or a.get("Région"), "champ": "(site)",
+                        "avant": "présent" if a else "absent", "apres": "présent" if d is not None else "absent",
+                        "ecart": None, "changement": "Nouveau site" if d is not None else "Absent maintenant"})
+            continue
+        for h, k in XLSX_COLS:
+            if h in DIFF_SKIP or h not in a:
+                continue
+            va, vb = a.get(h), _cell(d.get(k))
+            if _blank(va) and _blank(vb):
+                continue
+            na, nb = _num_or_none(va), _num_or_none(vb)
+            if na is not None and nb is not None:
+                if abs(nb - na) <= 0.01:
+                    continue
+                ch, ec = ("Hausse" if nb > na else "Baisse"), round(nb - na, 3)
+            elif _blank(va):
+                ch, ec = "Gagne une valeur", None
+            elif _blank(vb):
+                ch, ec = "Perd sa valeur", None
+            elif str(va).strip() == str(vb).strip():
+                continue
+            else:
+                ch, ec = "Modifié", None
+            out.append({"site_id": sid, "site_name": d.get("site_name"), "region": d.get("region"), "champ": h,
+                        "avant": va, "apres": vb, "ecart": ec, "changement": ch})
+    return out
+
+
+XLSX_DIFF = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "region"), ("Champ", "champ"),
+             ("Avant", "avant"), ("Après", "apres"), ("Écart (après − avant)", "ecart"), ("Changement", "changement"))
 
 
 def _change(a, b) -> str:
@@ -364,6 +426,11 @@ def compare_section(prev: dict[str, dict], det: list[dict], name: str) -> tuple[
                      "changement_target": _change(ta, tb), "conso_avant_l": ca, "conso_l": cb,
                      "ecart_conso_l": None if ca is None and cb is None else round((cb or 0) - (ca or 0), 3),
                      "changement_conso": _change(ca, cb), "categorie_avant": a.get("categorie"), "categorie": d.get("categorie")})
+    diffs = field_differences(prev, det)
+    per_site = Counter(x["site_id"] for x in diffs if x["champ"] != "(site)")
+    for c in comp:
+        c["nb_champs_modifies"] = per_site.get(c["site_id"], 0)
+        c["champs_modifies"] = ", ".join(x["champ"] for x in diffs if x["site_id"] == c["site_id"] and x["champ"] != "(site)") or None
     tot = lambda k: sum(c[k] or 0 for c in comp)  # noqa: E731
     cnt = lambda k: sum(1 for c in comp if c[k] is not None)  # noqa: E731
     out = [f"\n-- 6. Comparaison avec l'audit précédent ({name}) --",
@@ -373,7 +440,12 @@ def compare_section(prev: dict[str, dict], det: list[dict], name: str) -> tuple[
            "  " + " ; ".join(f"{k} {v}" for k, v in Counter(c["changement_target"] for c in comp).most_common()),
            f"Conso théorique : {cnt('conso_avant_l')} site(s), {_l(tot('conso_avant_l'))} → {cnt('conso_l')} site(s), "
            f"{_l(tot('conso_l'))} (écart {_l(tot('conso_l') - tot('conso_avant_l'))})",
-           "  " + " ; ".join(f"{k} {v}" for k, v in Counter(c["changement_conso"] for c in comp).most_common())]
+           "  " + " ; ".join(f"{k} {v}" for k, v in Counter(c["changement_conso"] for c in comp).most_common()),
+           f"Différences champ par champ : {sum(per_site.values())} valeur(s) modifiée(s) sur {len(per_site)} site(s) "
+           "(onglet « Différences »)"]
+    by_field = Counter(x["champ"] for x in diffs if x["champ"] != "(site)")
+    if by_field:
+        out.append("  Par champ : " + " ; ".join(f"{k} {v}" for k, v in by_field.most_common()))
     return out, comp
 
 
@@ -382,10 +454,12 @@ XLSX_COMP = (("Site ID", "site_id"), ("Nom du site", "site_name"), ("Région", "
              ("Source du target maintenant", "source"), ("Écart target (L)", "ecart_target_l"), ("Changement target", "changement_target"),
              ("Conso théorique avant (L)", "conso_avant_l"), ("Conso théorique maintenant (L)", "conso_l"),
              ("Écart conso théorique (L)", "ecart_conso_l"), ("Changement conso théorique", "changement_conso"),
-             ("Catégorie avant", "categorie_avant"), ("Catégorie maintenant", "categorie"))
+             ("Catégorie avant", "categorie_avant"), ("Catégorie maintenant", "categorie"),
+             ("Nb de champs modifiés", "nb_champs_modifies"), ("Champs modifiés", "champs_modifies"))
 
 
-def write_xlsx(path: str, lines: list[str], det: list[dict], comp: list[dict] | None = None) -> None:
+def write_xlsx(path: str, lines: list[str], det: list[dict], comp: list[dict] | None = None,
+               diffs: list[dict] | None = None) -> None:
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -438,9 +512,20 @@ def write_xlsx(path: str, lines: list[str], det: list[dict], comp: list[dict] | 
         for i, c in enumerate(ws5[1], start=1):
             c.fill, c.font = fill, font
             c.alignment = Alignment(wrap_text=True, vertical="center")
-            ws5.column_dimensions[get_column_letter(i)].width = 34 if i in (6, 8) else 16
+            ws5.column_dimensions[get_column_letter(i)].width = 34 if i in (6, 8) else (60 if i == len(XLSX_COMP) else 16)
         ws5.freeze_panes = "B2"
         ws5.auto_filter.ref = ws5.dimensions
+    if diffs is not None:
+        ws6 = wb.create_sheet("Différences", 2)
+        ws6.append([h for h, _ in XLSX_DIFF])
+        for d in sorted(diffs, key=lambda d: (d["site_id"], d["champ"])):
+            ws6.append([_cell(d.get(k)) for _, k in XLSX_DIFF])
+        for i, c in enumerate(ws6[1], start=1):
+            c.fill, c.font = fill, font
+            c.alignment = Alignment(wrap_text=True, vertical="center")
+            ws6.column_dimensions[get_column_letter(i)].width = {2: 26, 4: 30, 5: 30, 6: 30}.get(i, 16)
+        ws6.freeze_panes = "B2"
+        ws6.auto_filter.ref = ws6.dimensions
     for row in ws.iter_rows():   # sauts de ligne du rapport texte : retirés dans la cellule
         for c in row:
             if isinstance(c.value, str):
@@ -458,7 +543,8 @@ class Command(BaseCommand):
         parser.add_argument("--xlsx", default=None, help="Classeur Excel : Synthèse, Par site, Variation négative, Relevé terrain vs FMS.")
         parser.add_argument("--cache-seul", action="store_true", help="Aucune lecture Snowflake / ENOC : cache et base seulement.")
         parser.add_argument("--comparer", default=None,
-                            help="Classeur d'un audit précédent (--xlsx) : section 6 et onglet « Comparaison » (target et conso théorique avant / maintenant).")
+                            help="Classeur d'un audit précédent (--xlsx) : section 6, onglet « Comparaison » (target et conso théorique avant / "
+                                 "maintenant) et onglet « Différences » (chaque valeur modifiée, site par site et champ par champ).")
 
     def handle(self, *args, mois: str, objectif: float, xlsx: str | None, cache_seul: bool, comparer: str | None = None, **opts):
         from fuel_tracking.services import fuel_targets_calc as TC
@@ -494,12 +580,14 @@ class Command(BaseCommand):
                                      **{k: s.get(k) for k in ("targets_new", "targets_new_sans_redevance", "targets_kpis",
                                                               "targets_kpis_sans_redevance", "targets_abaque")}}
         lines, det = report(rows, objectif, tb)
-        comp = None
+        comp = diffs = None
         if comparer:
-            more, comp = compare_section(read_previous(comparer), det, os.path.basename(comparer))
+            prev = read_previous(comparer)
+            more, comp = compare_section(prev, det, os.path.basename(comparer))
+            diffs = field_differences(prev, det)
             lines += more
         for line in lines:
             w(line)
         if xlsx:
-            write_xlsx(xlsx, lines, det, comp)
+            write_xlsx(xlsx, lines, det, comp, diffs)
             w(f"\nClasseur Excel : {xlsx} ({len(det)} sites)")

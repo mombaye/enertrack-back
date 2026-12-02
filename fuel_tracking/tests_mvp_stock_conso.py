@@ -3791,6 +3791,29 @@ class AuditVariationStockTests(SimpleTestCase):
             self.assertEqual(wb.sheetnames[1], "Comparaison")
             self.assertEqual(wb["Comparaison"].max_row, 5)
 
+            # Onglet « Différences » : chaque valeur modifiée, site par site et champ par champ (n.d. jamais lu comme 0)
+            from fuel_tracking.management.commands.audit_correctifs_conso import field_differences
+
+            diffs = field_differences(prev, det)
+            got = {(x["site_id"], x["champ"]): x for x in diffs}
+            self.assertEqual((got[("A", "Conso théorique (L)")]["changement"], got[("A", "Conso théorique (L)")]["ecart"]), ("Hausse", 20.0))
+            self.assertEqual(got[("A", "TM retenu (h)")]["ecart"], 10.0)
+            self.assertEqual(got[("B", "Target du mois (L)")]["changement"], "Gagne une valeur")
+            self.assertFalse(any(x["site_id"] == "B" and x["champ"] == "Conso théorique (L)" for x in diffs))   # inchangé
+            self.assertEqual((got[("NEW", "(site)")]["changement"], got[("GONE", "(site)")]["changement"]),
+                             ("Nouveau site", "Absent maintenant"))
+            self.assertIn("Différences champ par champ", txt)
+            write_xlsx(p1, lines + more, det, comp, diffs)
+            wb = openpyxl.load_workbook(p1)
+            self.assertEqual(wb.sheetnames[:3], ["Synthèse", "Comparaison", "Différences"])
+            ws = wb["Différences"]
+            self.assertEqual([c.value for c in ws[1]][:8], ["Site ID", "Nom du site", "Région", "Champ", "Avant", "Après",
+                                                            "Écart (après − avant)", "Changement"])
+            self.assertEqual(ws.max_row, len(diffs) + 1)
+            by_site = {c.value: r for r, c in enumerate(wb["Comparaison"]["A"], start=1)}
+            hdr = [c.value for c in wb["Comparaison"][1]]
+            self.assertGreaterEqual(wb["Comparaison"].cell(by_site["A"], hdr.index("Nb de champs modifiés") + 1).value, 2)
+
     def test_excel_onglet_variation_negative(self):
         import os
         import tempfile
