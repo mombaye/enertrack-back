@@ -86,9 +86,9 @@ def site_detail(r: dict) -> dict:
 
 def _src(s: str | None) -> str:
     """Libellé court de la source d'un stock retenu."""
-    from fuel_tracking.services.stock_initial_sources import SRC_FMS, SRC_GUARD, SRC_TERRAIN
+    from fuel_tracking.services.stock_initial_sources import SRC_FMS, SRC_GUARD, SRC_REFUEL, SRC_TERRAIN
 
-    return {SRC_FMS: "Fuel Sensor FMS", SRC_TERRAIN: "relevé de terrain", SRC_GUARD: "gardien ENOC"}.get(s or "", s or "n.d.")
+    return {SRC_FMS: "Fuel Sensor FMS", SRC_TERRAIN: "relevé de terrain", SRC_GUARD: "gardien ENOC", SRC_REFUEL: "refueling ENOC"}.get(s or "", s or "n.d.")
 
 
 def stock_detail(r: dict) -> dict:

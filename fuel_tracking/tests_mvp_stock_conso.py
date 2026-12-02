@@ -910,7 +910,7 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         client.__getitem__.return_value = db
         return client
 
-    def _enrich(self, rows, docs=None, down=False):
+    def _enrich(self, rows, docs=None, down=False, sf=None):
         from unittest import mock
 
         from django.core.cache import cache
@@ -920,7 +920,7 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
 
         cache.clear()
         conn = mock.patch.object(M, "_connect", side_effect=M.EnocMongoConnectionError("down")) if down else mock.patch.object(M, "_connect", return_value=self._enoc(docs or []))
-        with conn, mock.patch.object(S, "_snowflake_points", return_value=({}, None)):
+        with conn, mock.patch.object(S, "_snowflake_points", return_value=(sf or {}, None)):
             return S.enrich(rows)
 
     def test_guard_value_is_enoc_reading_of_same_site_same_day_only(self):
@@ -939,7 +939,8 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         ]
         self.assertIsNone(self._enrich(rows, docs))
         x = rows[0]["stock_initial_sources"]
-        self.assertEqual((x["date"], x["terrain_l"], x["gardiennage_l"], x["retenue_l"], x["source"]), ("2026-09-30", 1000.0, 950.0, 1000.0, S.SRC_TERRAIN))
+        # règle du 02/12/2026 : relevé ENOC avant le relevé de terrain
+        self.assertEqual((x["date"], x["terrain_l"], x["gardiennage_l"], x["retenue_l"], x["source"]), ("2026-09-30", 1000.0, 950.0, 950.0, S.SRC_GUARD))
         self.assertEqual((x["compteur_gardiennage_h"], x["compteur_retenu_h"], x["source_compteur"]), (1234.0, 1234.0, S.SRC_GUARD))
 
     def test_no_enoc_reading_that_day_gives_empty_not_invented(self):
@@ -1096,10 +1097,11 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         cases = [({"index_h": 5000.0}, {"compteur": 1234.0}, (5000.0, S.SRC_INDEX_FMS)),
                  ({}, {"compteur": 1234.0}, (1234.0, S.SRC_GUARD)),
                  ({}, {}, (777.5, S.SRC_TERRAIN))]
+        fiable = ({("DKR_0001", d): {"fiabilite_pct": 90.0}}, None)
         for fms, guard, expected in cases:
             rows = self._rows()
             self._set_terrain_counter(rows, 777.5)
-            with mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", d): fms}, None)),                     mock.patch.object(S, "_guard_readings", return_value=({("DKR_0001", d): guard}, None)):
+            with mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", d): fms}, None)),                     mock.patch.object(S, "_guard_readings", return_value=({("DKR_0001", d): guard}, None)),                     mock.patch.object(S, "_fms_reliabilities", return_value=fiable):
                 S.enrich(rows)
             x = rows[0]["stock_initial_sources"]
             self.assertEqual(x["compteur_terrain_h"], 777.5)
@@ -1157,9 +1159,10 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         cases = [({"niveau_l": 395.0, "index_h": 1310.0}, {"litres": 400.0, "compteur": 1305.0}, (395.0, S.SRC_FMS, 1310.0, S.SRC_INDEX_FMS)),
                  ({}, {"litres": 400.0, "compteur": 1305.0}, (400.0, S.SRC_GUARD, 1305.0, S.SRC_GUARD)),
                  ({}, {}, (410.0, S.SRC_TERRAIN, 1300.0, S.SRC_TERRAIN))]
+        fiable = ({("DKR_0001", df): {"fiabilite_pct": 90.0}}, None)
         for fms, guard, expected in cases:
             rows, _ = rows_with_terrain_values()
-            with mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", df): fms}, None)),                     mock.patch.object(S, "_guard_readings", return_value=({("DKR_0001", df): guard}, None)):
+            with mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", df): fms}, None)),                     mock.patch.object(S, "_guard_readings", return_value=({("DKR_0001", df): guard}, None)),                     mock.patch.object(S, "_fms_reliabilities", return_value=fiable):
                 S.enrich(rows)
             x = rows[0]["stock_final_sources"]
             self.assertEqual((x["date"], x["terrain_l"], x["compteur_terrain_h"]), (df.isoformat(), 410.0, 1300.0))
@@ -1172,10 +1175,47 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         from fuel_tracking.services import stock_initial_sources as S
 
         rows = self._rows()
-        with mock.patch.object(S, "_guard_readings", return_value=({}, None)),                 mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", date(2026, 9, 30)): {"niveau_l": 980.0, "index_h": 5000.0}}, None)):
+        d = date(2026, 9, 30)
+        with mock.patch.object(S, "_guard_readings", return_value=({}, None)),                 mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", d): {"niveau_l": 980.0, "index_h": 5000.0}}, None)),                 mock.patch.object(S, "_fms_reliabilities", return_value=({("DKR_0001", d): {"fiabilite_pct": 80.0}}, None)):
             S.enrich(rows)
         x = rows[0]["stock_initial_sources"]
         self.assertEqual((x["retenue_l"], x["source"], x["compteur_retenu_h"], x["source_compteur"]), (980.0, S.SRC_FMS, 5000.0, S.SRC_INDEX_FMS))
+        self.assertIsNone(x["fms_ecarte_motif"])
+
+    def test_fms_set_aside_when_reliability_missing_or_below_threshold(self):
+        """Règle du Fuel Manager du 02/12/2026 : Fuel Sensor (niveau ET Index Compteur) retenu seulement si sa fiabilité est
+        renseignée et ≥ 80 % ; sinon relevé ENOC, sinon relevé de terrain."""
+        from datetime import date
+        from unittest import mock
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        d = date(2026, 9, 30)
+        enoc = {"site_id": "DKR_0001", "date_releve": "2026-09-30T17:00:00", "tanks": [{"level_liters": 950, "level_cm": 82}], "hour_meter": 1234}
+        cases = [({"fiabilite_pct": 79.9}, [enoc], (950.0, S.SRC_GUARD, 1234.0, S.SRC_GUARD), "fiabilité 79.9 % < 80 %"),
+                 (None, [enoc], (950.0, S.SRC_GUARD, 1234.0, S.SRC_GUARD), "fiabilité non renseignée"),
+                 ({"fiabilite_pct": None}, [], (1000.0, S.SRC_TERRAIN, None, None), "fiabilité non renseignée")]
+        for fiab, docs, expected, motif in cases:
+            rows = self._rows()
+            with mock.patch.object(S, "_fms_reliabilities", return_value=({("DKR_0001", d): fiab} if fiab else {}, None)):
+                self._enrich(rows, docs, sf={("DKR_0001", d): {"niveau_l": 980.0, "index_h": 5000.0}})
+            x = rows[0]["stock_initial_sources"]
+            self.assertEqual(x["fms_l"], 980.0)   # valeur FMS toujours affichée
+            self.assertEqual((x["retenue_l"], x["source"], x["compteur_retenu_h"], x["source_compteur"]), expected)
+            self.assertIn(motif, x["fms_ecarte_motif"])
+
+    def test_reliability_threshold_from_settings(self):
+        from django.test import override_settings
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        from datetime import date
+        d = date(2026, 9, 30)
+        fiab = {("S", d): {"fiabilite_pct": 70.0}}
+        self.assertEqual(S.fms_retenable(fiab, "S", d, True)[0], False)
+        with override_settings(FUEL_FMS_FIABILITE_SEUIL_PCT=60):
+            self.assertEqual(S.fms_retenable(fiab, "S", d, True), (True, None))
+        self.assertEqual(S.fms_retenable({}, "S", d, False), (False, None))   # pas de FMS : rien d'écarté
 
     def test_import_and_october_balance(self):
         pass

@@ -427,10 +427,11 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date) -> dict:
     D = {
         "nb_sites_ge": (f"{tab} — colonne « Type de GE ».", "Nombre de sites du tableau qui ont un type de GE.",
                         [("Sites du tableau", len(rows)), ("dont avec un type de GE", n_ge)]),
-        "stock_initial_l": (f"{tab} — colonne « Qtité laissée retenue » du stock initial (Fuel Sensor FMS, sinon relevé de terrain).",
+        "stock_initial_l": (f"{tab} — colonne « Qtité laissée retenue » du stock initial (Fuel Sensor FMS si fiabilité ≥ seuil, sinon relevé ENOC, "
+                            "sinon relevé de terrain).",
                             "Somme de la colonne sur les sites renseignés (= total en tête de colonne).",
                             [("Sites renseignés", n_ini), ("Σ stock initial (L)", s_ini)]),
-        "stock_final_l": (f"{tab} — colonne « Qtité laissée retenue » du stock final (Fuel Sensor FMS, sinon société de gardiennage, "
+        "stock_final_l": (f"{tab} — colonne « Qtité laissée retenue » du stock final (Fuel Sensor FMS si fiabilité ≥ seuil, sinon relevé ENOC, "
                           "sinon relevé de terrain).", "Somme de la colonne sur les sites renseignés (= total en tête de colonne).",
                           [("Sites renseignés", n_fin), ("Σ stock final (L)", s_fin)]),
         "appoint_initial_l": ("Aucune", nd, []), "appoint_final_l": ("Aucune", nd, []),
