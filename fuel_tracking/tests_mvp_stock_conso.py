@@ -2717,7 +2717,8 @@ class TableKpisTests(SimpleTestCase):
     def test_tableau_finance_depuis_le_tableau(self):
         from fuel_tracking.services.closing_kpis import table_kpis
 
-        rows = [{"ravitaillement": {"source": "ENOC", "eydon_l": 600.0, "carte_total_l": 100.0, "ajout_l": 50.0, "retrait_l": 20.0, "vole_retenu_l": 30.0},
+        rows = [{"ravitaillement": {"source": "ENOC", "eydon_l": 600.0, "carte_total_l": 100.0, "ajout_l": 50.0, "retrait_l": 20.0, "vole_retenu_l": 30.0,
+                                    "vidange_retenu_l": 70.0},
                  "analyse_variation": {"delta_l": 120.0}, "analyse_mensuelle": {"estimation_mois_l": 1000.0, "equivalent_n1_l": 900.0},
                  "estimation_stock": {"stock_debut_mois_l": 800.0, "stock_fin_mois_l": 500.0}},
                 {"ravitaillement": {"source": "ENOC"}, "analyse_variation": {"delta_l": -20.0}, "analyse_mensuelle": {"estimation_mois_l": 200.0, "equivalent_n1_l": None},
@@ -2725,7 +2726,7 @@ class TableKpisTests(SimpleTestCase):
         k = table_kpis(rows, date(2026, 10, 1), date(2026, 10, 31))
         val = {x: k[x]["valeur"] for x in k}
         self.assertEqual(val["nb_jours"], 31)
-        self.assertEqual((val["ecart_theorique_l"], val["vol_probable_l"]), (100.0, 30.0))
+        self.assertEqual((val["ecart_theorique_l"], val["vol_probable_l"]), (70.0, 30.0))   # écart = Σ vidange / fuite / écart de stock
         self.assertEqual((val["estimation_conso_mois_l"], val["estimation_conso_prec_l"], val["savings_l"]), (1200.0, 900.0, -300.0))
         self.assertEqual((val["estimation_stock_fin_l"], val["estimation_stock_fin_prec_l"]), (600.0, 800.0))
         self.assertEqual(val["estimation_livraison_l"], 730.0)                                 # 600 + 100 + 50 − 20

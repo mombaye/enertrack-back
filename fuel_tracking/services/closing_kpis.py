@@ -421,7 +421,7 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date) -> dict:
         "check_l": v("CHECK", check),
         "nb_sites": v("Nbre de site", len(rows)),
     }
-    out.update(_finance(rows, d_from, d_to, livree, autre, vole))
+    out.update(_finance(rows, d_from, d_to, livree, autre, vole, fuite))
     tab = "Tableau Suivi Conso (valeurs calculées par EnerTrack, telles qu'affichées)"
     nd = "Donnée non disponible : aucune source du programme ne la donne. Jamais remplacée par 0."
     n_c = len(conso)
@@ -465,11 +465,12 @@ FINANCE_KEYS = ("nb_jours", "ecart_theorique_l", "vol_probable_l", "estimation_c
                 "estimation_stock_fin_l", "estimation_stock_fin_prec_l", "estimation_livraison_l")
 
 
-def _finance(rows: list[dict], d_from: date, d_to: date, livree, autre, vole) -> dict:
+def _finance(rows: list[dict], d_from: date, d_to: date, livree, autre, vole, fuite=None) -> dict:
     """Tableau envoyé à la Finance (bloc de droite de l'en-tête du fichier Closing), recalculé à partir des colonnes du tableau
     Suivi Conso (aucune valeur lue dans un fichier) :
       Nbre de jour du mois actuel                       = jours du mois de la date de fin ;
-      Ecart Conso Théorique Vs Conso Variation de Stock = Σ « DELTA théorique − variation » (bloc ANALYSE VARIATION) ;
+      Ecart Conso Théorique Vs Conso Variation de Stock = Σ « QTE vidangée / Fuite / écart de stock » (décision du 03/12/2026, comme
+                                                          le fichier Closing : même colonne que la part « vidange » de la Quantité perdue) ;
       Probable Quantité volée                           = Σ « Total QTE volée déclarée » (même colonne que la Quantité perdue) ;
       Estimation Conso Fuel du mois N                   = Σ « Estimation Consommation Mois N » (bloc ANALYSE MENSUELLE) ;
       Estimation Conso Fuel du mois N-1                 = Σ « Équivalent N-1 » (conso du Closing N-1 ramenée aux jours du mois N) ;
@@ -486,7 +487,8 @@ def _finance(rows: list[dict], d_from: date, d_to: date, livree, autre, vole) ->
     M = f"{MOIS[d_to.month - 1]} {d_to.year}"
     pf, _ = _month_bounds(_prev_month(first))
     P = f"{MOIS[pf.month - 1]} {pf.year}"
-    (ecart, n_e), (est, n_m), (est_p, n_p) = col("analyse_variation", "delta_l"), col("analyse_mensuelle", "estimation_mois_l"), col("analyse_mensuelle", "equivalent_n1_l")
+    (delta, n_e), (est, n_m), (est_p, n_p) = col("analyse_variation", "delta_l"), col("analyse_mensuelle", "estimation_mois_l"), col("analyse_mensuelle", "equivalent_n1_l")
+    ecart = fuite
     (st_fin, n_sf), (st_deb, n_sd) = col("estimation_stock", "stock_fin_mois_l"), col("estimation_stock", "stock_debut_mois_l")
     savings = None if est is None or est_p is None else round(est_p - est, 1)
     livraison = None if livree is None and autre is None else round((livree or 0) + (autre or 0), 1)
@@ -506,9 +508,9 @@ def _finance(rows: list[dict], d_from: date, d_to: date, livree, autre, vole) ->
     n = len(rows)
     D = {
         "nb_jours": ("Calendrier.", f"Nombre de jours du mois {M}.", [("Jours", nb_j)]),
-        "ecart_theorique_l": (f"{tab} — colonne « DELTA théorique − variation » (bloc ANALYSE VARIATION DE STOCK Vs ESTIMATION THÉORIQUE).",
-                              "Somme de la colonne sur les sites où la conso théorique et la variation de stock sont calculées.",
-                              [("Sites renseignés", n_e), ("Sites du tableau", n), ("Total (L)", ecart)]),
+        "ecart_theorique_l": (f"{tab} — colonne « QTE vidangée / Fuite » (écart de stock du fichier de closing ; ENOC sur une période personnalisée).",
+                              "Somme de la colonne (= part « vidange / fuite / écart » de la Quantité perdue), comme la case du fichier Closing.",
+                              [("Total (L)", ecart), ("Pour information : Σ DELTA théorique − variation (L)", delta), ("sites renseignés pour le DELTA", n_e)]),
         "vol_probable_l": (f"{tab} — colonne « Total QTE volée déclarée ».", "Somme de la colonne (même valeur que la part « volé » de la Quantité perdue).",
                            [("Total (L)", vole)]),
         "estimation_conso_mois_l": (f"{tab} — colonne « Estimation Consommation Mois N » (bloc ANALYSE MENSUELLE).",
