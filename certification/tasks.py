@@ -18,6 +18,7 @@
 # ce qui garde la barre de progression cohérente (segments mutuellement exclusifs).
 
 import logging
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from celery import shared_task
@@ -721,6 +722,8 @@ def _compute_results(cert_batch_id: int, result_ids: list[int], efms) -> dict:
             continue
         if result.is_terminal:
             continue
+        if n % 25 == 0:
+            _set_progress(cert_batch_id, phase="compute", done_in_chunk=n, size=len(result_ids))   # battement de cœur (watchdog)
         try:
             out = _certify_result(result, efms)
             if out.get("status") == "CANCELLED":
@@ -862,3 +865,45 @@ def resume_certification_batch(cert_batch_id: int) -> dict:
         CertificationBatch.objects.filter(pk=cert_batch_id).update(status=CertificationBatch.Status.FAILED)
         raise
     return {"cert_batch_id": cert_batch_id, "resumed": len(pending)}
+
+
+# ── Watchdog : campagne « RUNNING » orpheline ────────────────────────────────────────────────────────────────────────
+# Constaté en prod (campagne lancée le 02/12/2026 à 11:17, restée à 26 / 1 808) : si le worker Celery redémarre pendant
+# le calcul (déploiement, mémoire), la tâche est perdue et la campagne reste « RUNNING » sans fin. Le calcul écrit un
+# battement de cœur (cache) à chaque lot et toutes les 25 factures ; sans battement depuis CERT_STALL_AFTER, la campagne
+# est reprise automatiquement (seules les factures encore « En attente » sont calculées, rien n'est supprimé).
+CERT_STALL_AFTER = timedelta(minutes=45)
+CERT_WATCHDOG_LOCK = "cert-watchdog-resume:{}"
+
+
+def stalled_batches(now=None) -> list:
+    """Campagnes RUNNING / PENDING sans battement de cœur depuis CERT_STALL_AFTER (ni lancement / reprise récents)."""
+    now = now or timezone.now()
+    out = []
+    for b in CertificationBatch.objects.filter(status__in=(CertificationBatch.Status.RUNNING, CertificationBatch.Status.PENDING)):
+        if b.launched_at and now - b.launched_at < CERT_STALL_AFTER:
+            continue
+        prog = get_progress(b.id) or {}
+        since = prog.get("since")
+        try:
+            last = datetime.fromisoformat(since) if since else None
+        except ValueError:
+            last = None
+        if last is not None and now - last < CERT_STALL_AFTER:
+            continue
+        out.append(b)
+    return out
+
+
+@shared_task(name="certification.watchdog_stalled_batches", soft_time_limit=120, time_limit=180)
+def watchdog_stalled_batches() -> dict:
+    """Relance les campagnes orphelines (voir CERT_STALL_AFTER). Une seule relance par campagne et par fenêtre."""
+    relances = []
+    for b in stalled_batches():
+        if not cache.add(CERT_WATCHDOG_LOCK.format(b.id), 1, timeout=int(CERT_STALL_AFTER.total_seconds())):
+            continue
+        logger.warning("[certify] campagne #%s (%s) sans activité depuis plus de %s : reprise automatique",
+                       b.id, b.echeance_label, CERT_STALL_AFTER)
+        resume_certification_batch.delay(b.id)
+        relances.append(b.id)
+    return {"relancees": relances}

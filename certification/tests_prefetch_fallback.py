@@ -316,3 +316,52 @@ class StatementTimeoutTests(TestCase):
         self.assertTrue(executed[0].startswith("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 300"))
         self.assertFalse(any(x.split()[0].upper() in {"INSERT", "UPDATE", "DELETE", "DROP", "CREATE"} for x in executed))
         self.assertIn(svc._cache_entry_key("DKR_0001", date(2026, 9, 1), date(2026, 9, 30)), grid)
+
+
+class WatchdogStalledTests(TestCase):
+    """Campagne « RUNNING » orpheline (tâche perdue au redémarrage d'un worker, cas du 02/12/2026 : 26 / 1 808) :
+    détectée sans battement de cœur depuis 45 min et reprise automatiquement, une seule fois par fenêtre."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.batch = CertificationBatch.objects.create(import_batch=ImportBatch.objects.create(source_filename="oct.xlsx"),
+                                                       status=CertificationBatch.Status.RUNNING)
+
+    def _age(self, minutes):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        CertificationBatch.objects.filter(pk=self.batch.pk).update(launched_at=timezone.now() - timedelta(minutes=minutes))
+
+    def test_detection_et_reprise(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from certification import tasks as T
+
+        self._age(10)
+        self.assertEqual(T.stalled_batches(), [])                                      # lancée il y a 10 min : on attend
+        self._age(180)
+        T._set_progress(self.batch.id, phase="compute")
+        self.assertEqual(T.stalled_batches(), [])                                      # battement de cœur récent : vivante
+        from django.core.cache import cache
+
+        cache.set(T._progress_key(self.batch.id), {"phase": "prefetch", "since": (timezone.now() - timedelta(hours=2)).isoformat()})
+        self.assertEqual([b.id for b in T.stalled_batches()], [self.batch.id])        # 2 h sans activité : orpheline
+        cache.delete(T._progress_key(self.batch.id))
+        self.assertEqual([b.id for b in T.stalled_batches()], [self.batch.id])        # cache vide (tâche perdue) : orpheline
+        with mock.patch.object(T.resume_certification_batch, "delay") as d:
+            self.assertEqual(T.watchdog_stalled_batches(), {"relancees": [self.batch.id]})
+            self.assertEqual(T.watchdog_stalled_batches(), {"relancees": []})          # une seule relance par fenêtre
+        d.assert_called_once_with(self.batch.id)
+
+    def test_campagne_terminee_ignoree(self):
+        from certification import tasks as T
+
+        self._age(500)
+        CertificationBatch.objects.filter(pk=self.batch.pk).update(status=CertificationBatch.Status.DONE)
+        self.assertEqual(T.stalled_batches(), [])

@@ -263,6 +263,11 @@ CELERY_BEAT_SCHEDULE = {
         'schedule': crontab(hour=6, minute=53),
     },
     # Bilans de stock des 2 derniers mois complets : recalculés chaque nuit (nouvelles données Closing / gardiens / ENOC prises en compte seules).
+    # Certification : campagne « RUNNING » sans activité depuis 45 min (tâche perdue au redémarrage d'un worker) → reprise auto.
+    'certification-watchdog-10min': {
+        'task': 'certification.watchdog_stalled_batches',
+        'schedule': crontab(minute='*/10'),
+    },
     'fuel-balances-nightly': {
         'task': 'fuel_tracking.auto_compute_stock_balances',
         'schedule': crontab(hour=3, minute=11),
@@ -310,6 +315,7 @@ _BEAT_EXPIRES_S = {
     'fuel-daily-facts-resync-nightly': 6 * 3600,
     'fuel-balances-nightly': 6 * 3600,
     'fuel-cph-health-daily': 6 * 3600,
+    'certification-watchdog-10min': 9 * 60,
 }
 for _name, _entry in CELERY_BEAT_SCHEDULE.items():
     _entry.setdefault('options', {}).setdefault('expires', _BEAT_EXPIRES_S.get(_name, 3600))
