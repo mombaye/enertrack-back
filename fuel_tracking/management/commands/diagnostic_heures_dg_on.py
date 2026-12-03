@@ -8,6 +8,7 @@ porte le même nom. Pour chaque site demandé, sur le mois civil ET sur la péri
   - Snowflake VW_DG_RT_SENEGAL (« DG Runtime (h) ») et VW_DG_DAY_ON_SENEGAL (« DG Runtime (%) » × 24 h), vues Power BI.
 
     docker compose exec web python manage.py diagnostic_heures_dg_on --mois 2026-10 --sites ZIG_1749,ZIG_0215,KLK_0071,KDG_2700
+    (sans --debut / --fin : période de chaque site lue dans le Suivi Conso)
 
 Uniquement des SELECT. Aucune écriture, ni en base ni dans Snowflake.
 """
@@ -39,6 +40,7 @@ class Command(BaseCommand):
         p1 = date.fromisoformat(fin) if fin else None
         ids = [s.strip().upper() for s in sites.split(",") if s.strip()]
         data_ids = {s.upper(): d for s, d in INV.objects.filter(site_id__in=ids).values_list("site_id", "data_id")}
+        affiche = self._periodes_suivi_conso(m0, m1, ids) if not (p0 and p1) else {}
 
         def base(site, a, b, strict_start):
             qs = F.objects.filter(site_id__iexact=site, date__lte=b)
@@ -113,8 +115,13 @@ class Command(BaseCommand):
         for site in ids:
             w(f"\n== {site} (DATA_ID {data_ids.get(site, 'absent de l inventaire')}) ==")
             periodes = [("mois civil", m0, m1, False)]
-            if p0 and p1:
-                periodes.append(("période du site (lendemain Date initiale → Date finale)", p0, p1, True))
+            q0, q1, h_aff = (p0, p1, None) if p0 and p1 else affiche.get(site, (None, None, None))
+            if q0 and q1:
+                periodes.append(("période du site (lendemain Date initiale → Date finale)", q0, q1, True))
+                if h_aff is not None or not (p0 and p1):
+                    w(f"  Suivi Conso : période {q0} → {q1}, Alarme day_dg_on affichée {f(h_aff)} h")
+            elif not (p0 and p1):
+                w("  Suivi Conso : date initiale ou finale absente, période du site non comparée")
             for lib, a, b, strict in periodes:
                 tot, n, n0, nl = base(site, a, b, strict)
                 w(f"  [{lib} : {a} → {b}]")
@@ -131,3 +138,19 @@ class Command(BaseCommand):
                     v = s.get(view)
                     w(f"    {view:25}: " + (v if isinstance(v, str) else f"{f(v[0])} h  ({v[1]} ligne(s))") if v is not None else f"    {view:25}: n.d.")
         conn.close()
+
+    @staticmethod
+    def _periodes_suivi_conso(m0, m1, ids):
+        """site → (Date initiale, Date finale, heures day_dg_on affichées) lus comme l'écran Suivi Conso (cache et base seulement)."""
+        from unittest import mock
+
+        from fuel_tracking.management.commands.diagnose_conso_theorique import screen_rows
+        from fuel_tracking.services import stock_initial_sources as S
+
+        with mock.patch.object(S, "request_fact_days", lambda days: None), \
+                mock.patch("fuel_tracking.tasks.refresh_ge_info.delay", lambda *a, **k: None, create=True):
+            rows = [r for r in screen_rows(m0, m1) if (r.get("site_id") or "").upper() in set(ids)]
+            S.enrich(rows, fetch=False)
+        d = lambda v: date.fromisoformat(str(v)[:10]) if v else None  # noqa: E731
+        return {r["site_id"].upper(): (d((r.get("stock_initial_sources") or {}).get("date")), d((r.get("stock_final_sources") or {}).get("date")),
+                                       (r.get("estimation_theorique") or {}).get("tm_dg_on_h")) for r in rows}
