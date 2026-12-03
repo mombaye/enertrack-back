@@ -401,9 +401,14 @@ REFUEL_APPROVED = {"validated", "approved", "approuve", "approuvé", "valide", "
 
 
 def _level_ok(litres, cm) -> float | None:
-    """Niveau en litres utilisable : 0 L sans hauteur en cm = valeur par défaut d'ENOC (pas une mesure) ; cm seuls : non convertis."""
+    """Niveau en litres utilisable : 0 L sans hauteur en cm = valeur par défaut d'ENOC (pas une mesure) ; cm seuls : non convertis ;
+    même nombre en litres et en cm (ex. 3 L / 3 cm) = hauteur recopiée dans le champ litres (règle du 03/12/2026) : écarté."""
     v = _f(litres)
-    return None if v is None or (v == 0 and cm is None) else v
+    if v is None or (v == 0 and cm is None):
+        return None
+    if cm is not None and _f(cm) == v:
+        return None
+    return v
 
 
 def refuel_readings(movs) -> dict:
@@ -432,7 +437,10 @@ def refuel_readings(movs) -> dict:
         avant = _level_ok(m.get("tank_level_before_l"), m.get("tank_level_before_cm"))
         cpt_avant = hm(m.get("generator_hourmeter_before_h"))
         if m.get("tank_level_before_l") is not None and avant is None:
-            put(site, loc(m.get("requested_at")), type="ecarte", motif=f"niveau avant 0 L sans hauteur ({ref})", **base)
+            same = m.get("tank_level_before_cm") is not None and _f(m.get("tank_level_before_cm")) == _f(m.get("tank_level_before_l"))
+            put(site, loc(m.get("requested_at")), type="ecarte", **base,
+                motif=(f"niveau avant {_f(m.get('tank_level_before_l')):g} L = {_f(m.get('tank_level_before_cm')):g} cm : hauteur recopiée en litres, "
+                       f"écarté ({ref})") if same else f"niveau avant 0 L sans hauteur ({ref})")
         # compteur = mesure indépendante du niveau : gardé même si le niveau est absent ou écarté
         if avant is not None or cpt_avant is not None:
             put(site, loc(m.get("requested_at")), type="avant", litres=avant, compteur=cpt_avant, **base)
@@ -2031,7 +2039,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         fms, idx = p.get("niveau_l"), p.get("index_h")
         ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None or idx is not None, statuts)
         # ordre : Fuel Sensor FMS (si fiable) → relevé ENOC (gardien / refueling) → relevé de terrain (absent en période personnalisée)
-        retenue, src = _first_of((fms if ok_i else None, SRC_FMS), (g.get("litres"), g.get("source")), (terrain, SRC_TERRAIN))
+        enoc_i, enoc_motif_i = enoc_litres_retenables(g, terrain)
+        retenue, src = _first_of((fms if ok_i else None, SRC_FMS), (enoc_i, g.get("source")), (terrain, SRC_TERRAIN))
         line = (lines.get(r["site_id"]) or {}).get("ini") or {}
         cpt_terrain = _f(line.get("compteur_terrain_initial_h"))
         # ordre : Index Compteur FMS (si fiable) → Société de gardiennage → relevé de terrain du fichier de clôture
@@ -2041,6 +2050,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             "date": d.isoformat() if d else None, "terrain_l": terrain, "gardiennage_l": g.get("litres"), "fms_l": fms,
             "retenue_l": retenue, "source": src, "compteur_terrain_h": cpt_terrain, "compteur_gardiennage_h": g.get("compteur"), "compteur_fms_h": idx,
             "compteur_retenu_h": cpt, "source_compteur": csrc, "releve_enoc": _releve_detail(g), "fms_ecarte_motif": ecart_i,
+            "enoc_ecarte_motif": enoc_motif_i if src == SRC_TERRAIN else None,
             **_fiab_fields(fiab, r["site_id"], d),
         }
         # Bloc « ESTIMATION CONSOMMATION FUEL THÉORIQUE » : fabricant / type de GE (Snowflake, sinon ENOC)
@@ -2114,7 +2124,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         cpt_terrain_f = _f(line.get("compteur_terrain_final_h"))
         # ordre (quantité ET compteur) : Fuel Sensor / Index FMS (si fiable) → relevé ENOC → relevé de terrain du fichier
         ok_f, ecart_f = fms_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None or pf.get("index_h") is not None, statuts)
-        ret_f, src_f = _first_of((pf.get("niveau_l") if ok_f else None, SRC_FMS), (gf.get("litres"), gf.get("source")),
+        enoc_f, enoc_motif_f = enoc_litres_retenables(gf, terrain_f)
+        ret_f, src_f = _first_of((pf.get("niveau_l") if ok_f else None, SRC_FMS), (enoc_f, gf.get("source")),
                                  (terrain_f, SRC_TERRAIN))
         cpt_f, csrc_f = _first_of((pf.get("index_h") if ok_f else None, SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),
                                   (cpt_terrain_f, SRC_TERRAIN))
@@ -2123,6 +2134,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             "retenue_l": ret_f, "source": src_f, "compteur_terrain_h": cpt_terrain_f, "compteur_gardiennage_h": gf.get("compteur"),
             "compteur_fms_h": pf.get("index_h"), "compteur_retenu_h": cpt_f, "source_compteur": csrc_f,
             "releve_enoc": _releve_detail(gf), "fms_ecarte_motif": ecart_f,
+            "enoc_ecarte_motif": enoc_motif_f if src_f == SRC_TERRAIN else None,
             **_fiab_fields(fiab, r["site_id"], df),
         }
         # Temps de marche GE (Index Compteur FMS) = compteur FMS à la date finale − compteur FMS à la date initiale
@@ -2351,6 +2363,18 @@ def terrain_check(e: dict, vis: dict | None = None) -> dict:
         f"relevé de terrain {t:g} h vs {x['source']} {x['h']:g} h : écart {x['ecart_h']:+g} h (toléré ± {x['tolerance_h']:g} h)" for x in ko)
     return {"tm_terrain_controle": TERRAIN_ECART if ko else TERRAIN_COHERENT, "tm_terrain_controle_detail": det,
             "tm_terrain_controle_motif": motif}
+
+
+def enoc_litres_retenables(g: dict, terrain) -> tuple[float | None, str | None]:
+    """Quantité ENOC utilisable pour le stock retenu (règle du 03/12/2026) : un ticket de refueling validé mais sans niveau APRÈS
+    livraison donne seulement une estimation (niveau avant en LITRES + quantité approuvée ; un niveau avant en cm seul n'est
+    jamais pris pour des litres). Dans ce cas le relevé de terrain passe devant s'il existe ; sinon l'estimation est gardée.
+    Retourne (litres ENOC à retenir, raison quand l'estimation ENOC est écartée)."""
+    x = (g or {}).get("releve") or {}
+    if x.get("type") == "apres_estime" and terrain is not None:
+        return None, (f"ticket ENOC {x.get('ref') or ''} sans niveau après livraison : estimation {g.get('litres'):g} L "
+                      "(niveau avant + quantité approuvée) écartée, relevé de terrain retenu").replace("  ", " ")
+    return (g or {}).get("litres"), None
 
 
 def _first_of(*candidates):
