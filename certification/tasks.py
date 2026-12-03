@@ -735,8 +735,46 @@ def _compute_results(cert_batch_id: int, result_ids: list[int], efms) -> dict:
     return {"done": done, "errors": errors, "cancelled": False}
 
 
+# ── Calcul dans un processus Python NEUF ─────────────────────────────────────────────────────────────────────────────
+# Constaté en prod le 03/12/2026 (campagne #72) : dans le processus « fork » du worker Celery, le processus meurt pendant la
+# connexion Snowflake (« Making Snowflake login request », puis plus rien) alors que la même connexion réussit en 2 s hors
+# Celery (commande certification_diagnostic). La tâche Celery lance donc le calcul dans un sous-processus
+# (manage.py certification_calculer) et attend sa fin : un arrêt brutal devient « Échec » avec la sortie d'erreur, jamais
+# une campagne « RUNNING » muette. Désactivable par CERT_SUBPROCESS=0 ; jamais pendant les tests.
+def _use_subprocess() -> bool:
+    import os
+    import sys
+
+    return os.environ.get("CERT_SUBPROCESS", "1") == "1" and "test" not in sys.argv[1:2]
+
+
+def _run_in_subprocess(action: str, cert_batch_id: int) -> dict:
+    import subprocess
+    import sys
+
+    from django.conf import settings
+
+    cmd = [sys.executable, str(settings.BASE_DIR / "manage.py"), "certification_calculer", str(cert_batch_id), "--action", action]
+    logger.info("[certify] campagne #%s : calcul (%s) dans un processus séparé", cert_batch_id, action)
+    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(settings.BASE_DIR))
+    if proc.returncode != 0:
+        tail = ((proc.stderr or "") + (proc.stdout or ""))[-1500:]
+        logger.error("[certify] campagne #%s : processus de calcul arrêté (code %s) : %s", cert_batch_id, proc.returncode, tail)
+        if CertificationBatch.objects.filter(pk=cert_batch_id, status=CertificationBatch.Status.RUNNING).update(
+                status=CertificationBatch.Status.FAILED, finished_at=timezone.now()):
+            _set_progress(cert_batch_id, phase="failed", error=f"processus de calcul arrêté (code {proc.returncode}) : {tail[-300:]}")
+        return {"cert_batch_id": cert_batch_id, "status": "FAILED", "returncode": proc.returncode}
+    return {"cert_batch_id": cert_batch_id, "status": "OK"}
+
+
 @shared_task(name="certification.launch_certification_batch")
 def launch_certification_batch(cert_batch_id: int) -> None:
+    if _use_subprocess():
+        return _run_in_subprocess("lancer", cert_batch_id)
+    return launch_certification_batch_direct(cert_batch_id)
+
+
+def launch_certification_batch_direct(cert_batch_id: int) -> None:
     try:
         cert_batch = CertificationBatch.objects.select_related("import_batch").get(id=cert_batch_id)
     except CertificationBatch.DoesNotExist:
@@ -826,6 +864,12 @@ def _relink_unknown_contracts(cert_batch) -> int:
 
 @shared_task(name="certification.resume_certification_batch")
 def resume_certification_batch(cert_batch_id: int) -> dict:
+    if _use_subprocess():
+        return _run_in_subprocess("reprendre", cert_batch_id)
+    return resume_certification_batch_direct(cert_batch_id)
+
+
+def resume_certification_batch_direct(cert_batch_id: int) -> dict:
     """
     Reprend une campagne arrêtée ou bloquée SANS rien supprimer : seuls les résultats encore
     « En attente » sont (re)calculés ; ceux déjà calculés et les contrats inconnus sont conservés.

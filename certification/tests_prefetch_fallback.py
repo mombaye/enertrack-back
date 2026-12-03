@@ -369,3 +369,38 @@ class WatchdogStalledTests(TestCase):
         self._age(500)
         CertificationBatch.objects.filter(pk=self.batch.pk).update(status=CertificationBatch.Status.DONE)
         self.assertEqual(T.stalled_batches(), [])
+
+
+class SubprocessRunTests(TestCase):
+    """Calcul dans un processus Python neuf (campagne #72 du 03/12/2026 : processus fork du worker mort pendant la connexion
+    Snowflake) : un arrêt brutal du sous-processus passe la campagne en « Échec » avec l'erreur, jamais « RUNNING » muette."""
+
+    def setUp(self):
+        self.batch = CertificationBatch.objects.create(import_batch=ImportBatch.objects.create(source_filename="nov.xlsx"),
+                                                       status=CertificationBatch.Status.RUNNING)
+
+    def test_arret_brutal_devient_echec_avec_erreur(self):
+        from certification import tasks as T
+
+        fake = mock.Mock(returncode=-11, stderr="Segmentation fault (core dumped)", stdout="")
+        with mock.patch.object(T, "_use_subprocess", return_value=True), mock.patch("subprocess.run", return_value=fake) as run:
+            out = T.resume_certification_batch(self.batch.id)
+        cmd = run.call_args[0][0]
+        self.assertEqual(cmd[-4:], ["certification_calculer", str(self.batch.id), "--action", "reprendre"])
+        self.assertEqual((out["status"], out["returncode"]), ("FAILED", -11))
+        self.batch.refresh_from_db()
+        self.assertEqual(self.batch.status, CertificationBatch.Status.FAILED)
+        self.assertIn("Segmentation fault", (T.get_progress(self.batch.id) or {}).get("error", ""))
+
+    def test_sous_processus_ok(self):
+        from certification import tasks as T
+
+        with mock.patch.object(T, "_use_subprocess", return_value=True), \
+                mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stderr="", stdout="")) as run:
+            self.assertEqual(T.launch_certification_batch(self.batch.id)["status"], "OK")
+        self.assertEqual(run.call_args[0][0][-2:], ["--action", "lancer"])
+
+    def test_jamais_pendant_les_tests(self):
+        from certification import tasks as T
+
+        self.assertFalse(T._use_subprocess())
