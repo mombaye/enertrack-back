@@ -3305,6 +3305,65 @@ class TerrainCheckTests(SimpleTestCase):
         self.assertIn("absent", o["tm_terrain_controle_motif"])
 
 
+class RuntimeInvestigationsOct2026Tests(SimpleTestCase):
+    """Investigations Energy Desk vs EnerTrack (octobre 2026) : compteur contrôleur sous-estimé, 0 h confirmé par le terrain,
+    plus de 24 h par jour. Cas réels du classeur « Root causes »."""
+
+    e = staticmethod(lambda **kw: {**RuntimeCorrectifsTests.e(), **kw})
+
+    def test_controleur_sous_estime_par_terrain(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        # DBL_2323 : contrôleur 83 h, terrain 107 h (écart 24 h > 21,4 h toléré) → terrain retenu
+        o = R(self.e(tm_controleur_h=83.0, tm_controleur_jours=28, tm_terrain_h=107.0, tm_dg_on_h=85.0, tm_dg_on_jours=28))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"], o["tm_compteur_a_verifier"]), (107.0, "relevé de terrain", True))
+        self.assertIn("< relevé de terrain 107 h", o["tm_controleur_ecart_motif"])
+        self.assertEqual(o["tm_sources_ecartees"], ["compteur contrôleur GE (sous-estimé)"])
+        # TMB_0115 : 17 h vs 25 h, écart 8 h ≤ 10 h → contrôleur gardé
+        o = R(self.e(tm_controleur_h=17.0, tm_controleur_jours=28, tm_terrain_h=25.0))
+        self.assertEqual(o["tm_source"], "Compteur contrôleur GE (DG_RUNTIME_CONTROLLER)")
+
+    def test_controleur_sous_estime_par_alarmes_concordantes(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        # DKR_0262 : contrôleur 146 h, day_dg_on 350 h = day_rectifier_on 350 h (hors réseau) → day_dg_on retenu
+        o = R(self.e(tm_controleur_h=146.0, tm_controleur_jours=27, tm_dg_on_h=350.0, tm_dg_on_jours=27,
+                     tm_rectifier_h=350.0, tm_rectifier_dispo_pct=95.0, tm_jours_periode=27))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"]), (350.0, "Alarme day_dg_on FMS"))
+        # KLK_2116 : contrôleur 28 h, day_dg_on 277 h, redresseur 583 h : alarmes NON concordantes → contrôleur gardé
+        # (la variation de stock mesurée, 76 L, confirme le contrôleur)
+        o = R(self.e(tm_controleur_h=28.0, tm_controleur_jours=40, tm_dg_on_h=277.0, tm_dg_on_jours=40,
+                     tm_rectifier_h=583.0, tm_rectifier_dispo_pct=95.0, tm_jours_periode=42))
+        self.assertEqual((o["tm_retenu_h"], o["tm_compteur_a_verifier"]), (28.0, False))
+        # site réseau : le redresseur ne compte pas → une seule alarme ne suffit pas à écarter le contrôleur
+        o = R(self.e(tm_controleur_h=146.0, tm_controleur_jours=27, tm_dg_on_h=350.0, tm_dg_on_jours=27,
+                     tm_rectifier_h=350.0, tm_rectifier_dispo_pct=95.0, tm_rectifier_off_grid=False, tm_jours_periode=27))
+        self.assertEqual(o["tm_retenu_h"], 146.0)
+
+    def test_zero_heure_confirme_par_terrain(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        # KLK_0668 : index FMS 0 h, contrôleur 0 h, terrain 0 h, day_dg_on 321 h → 0 h (FMS) retenu, plus 321 h
+        o = R(self.e(tm_index_fms_h=0.0, tm_controleur_h=0.0, tm_controleur_jours=40, tm_terrain_h=0.0,
+                     tm_dg_on_h=321.0, tm_dg_on_jours=40, tm_jours_periode=42))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"], o["tm_compteur_a_verifier"]), (0.0, "FMS", False))
+        # sans relevé de terrain, la règle « 0 h alors qu'une autre source tourne » s'applique toujours
+        o = R(self.e(tm_index_fms_h=0.0, tm_dg_on_h=321.0, tm_dg_on_jours=40, tm_jours_periode=42))
+        self.assertEqual(o["tm_retenu_h"], 321.0)
+
+    def test_plus_de_24h_par_jour(self):
+        from fuel_tracking.services.stock_initial_sources import retained_runtime as R
+
+        # KLK_0497 : 1 250 h de relevé de terrain sur 25 jours (600 h max) → écarté, day_dg_on retenu
+        o = R(self.e(tm_terrain_h=1250.0, tm_dg_on_h=8.0, tm_dg_on_jours=25, tm_jours_periode=25))
+        self.assertEqual((o["tm_retenu_h"], o["tm_source"]), (8.0, "Alarme day_dg_on FMS"))
+        self.assertIn("600 h", o["tm_terrain_ecart_motif"])
+        self.assertEqual(o["tm_sources_ecartees"], ["relevé de terrain (plus de 24 h par jour)"])
+        # un relevé impossible ne sert pas de référence pour écarter le contrôleur
+        o = R(self.e(tm_controleur_h=4.0, tm_controleur_jours=28, tm_terrain_h=740.0, tm_jours_periode=28))
+        self.assertEqual(o["tm_retenu_h"], 4.0)
+
+
 class StockEstimateTests(SimpleTestCase):
     """ESTIMATION STOCK FUEL (fichier Output App Fuel, colonnes CJ / CK) : valeurs de lignes réelles du fichier d'octobre 2026."""
 

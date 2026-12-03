@@ -2236,6 +2236,12 @@ def _fiab_fields(fiab: dict, site: str, d: date | None) -> dict:
 TM_PRP_MARGE = 0.10
 TM_KWH_MIN = 1.0
 TM_MARCHE_MIN_H = 1.0
+TM_JOUR_H = 24.0   # une source qui compte plus de 24 h par jour de la période est physiquement impossible : écartée
+
+
+def _tol_h(a: float, b: float) -> float:
+    """Écart toléré entre deux temps de marche : max(10 h, 20 % de la plus grande valeur) (même règle que terrain_check)."""
+    return max(TM_TERRAIN_ECART_MIN_H, TM_TERRAIN_ECART_PCT * max(a, b))
 TM_SOURCES = (("tm_index_fms", "Index Compteur FMS", "FMS"),
               ("tm_controleur", "compteur contrôleur GE", "Compteur contrôleur GE (DG_RUNTIME_CONTROLLER)"),
               ("tm_terrain", "relevé de terrain", "relevé de terrain"),
@@ -2261,8 +2267,10 @@ def retained_runtime(e: dict) -> dict:
       - Index Compteur FMS et relevé de terrain : compteur cumulatif lu aux deux dates du fichier → 100 % quand les deux
         relevés existent et sont cohérents (l'écart couvre toute la période), sinon n.d.
     Ordre : Index Compteur FMS → compteur contrôleur GE (correctif 1) → relevé de terrain → day_dg_on → day_rectifier_on (ce
-    dernier seulement hors réseau). Une source à 50 % de visibilité ou moins est écartée ; une source incohérente avec l'énergie
-    produite par le GE (correctif 2, compteur figé) aussi : la suivante est retenue et la ligne porte « compteur à vérifier ».
+    dernier seulement hors réseau). Une source à 50 % de visibilité ou moins est écartée ; une source incohérente est écartée
+    aussi (la suivante est retenue, la ligne porte « compteur à vérifier ») : énergie produite par le GE (correctif 2, compteur
+    figé), plus de 24 h par jour de la période, compteur contrôleur dépassé au-delà de la tolérance par le relevé de terrain
+    ou par les deux alarmes concordantes. Un 0 h confirmé par le relevé de terrain reste cohérent.
     Si toutes les sources visibles sont incohérentes : n.d. (jamais un chiffre faux), raison au survol."""
     jours = e.get("tm_jours_periode") or 0
     pct = lambda n: round(100 * n / jours, 1) if jours > 0 and n is not None else None  # noqa: E731
@@ -2283,10 +2291,20 @@ def retained_runtime(e: dict) -> dict:
     cands = [(k, label, src, float(e[f"{k}_h"])) for k, label, src in TM_SOURCES
              if ok(k) and e.get(f"{k}_h") is not None and (k != "tm_rectifier" or e.get("tm_rectifier_off_grid") is True)]
 
+    h_of = {k: h for k, _, _, h in cands}
+    terrain = h_of.get("tm_terrain")
+    if terrain is not None and jours > 0 and terrain > TM_JOUR_H * jours + 1e-6:
+        terrain = None   # relevé impossible : ne sert pas de référence aux autres sources
+
     def incoherence(k: str, h: float) -> str | None:
+        if jours > 0 and h > TM_JOUR_H * jours + 1e-6:
+            return (f"{h:g} h > {TM_JOUR_H * jours:g} h (24 h × {jours:g} jours de la période) : temps de marche impossible, "
+                    "relevé ou compteur à vérifier")
         if h == 0:
             if kwh is not None and kwh >= TM_KWH_MIN:
                 return f"0 h alors que le GE a produit {kwh:g} kWh sur la période : compteur figé, à vérifier"
+            if k != "tm_terrain" and terrain is not None and terrain <= _tol_h(terrain, 0.0):
+                return None   # le relevé de terrain (compteur lu sur site) confirme l'arrêt du GE : 0 h cohérent (14/12 KLK_0668)
             run = [(lab, v) for k2, lab, _, v in cands if k2 != k and v >= TM_MARCHE_MIN_H]
             if run:
                 return f"0 h alors que {run[0][0]} indique {run[0][1]:g} h de marche : compteur figé, à vérifier"
@@ -2294,6 +2312,19 @@ def retained_runtime(e: dict) -> dict:
         if kwh is not None and prp and kwh / h > prp * (1 + TM_PRP_MARGE):
             return (f"{kwh:g} kWh ÷ {h:g} h = {kwh / h:.1f} kW > PRP + {TM_PRP_MARGE * 100:g} % ({prp * (1 + TM_PRP_MARGE):.1f} kW) : "
                     "heures sous-estimées (compteur figé), à vérifier")
+        if k == "tm_controleur":
+            # compteur contrôleur qui sous-compte (investigations Energy Desk vs EnerTrack, octobre 2026) : le relevé de terrain,
+            # ou à défaut les alarmes day_dg_on ET day_rectifier_on (hors réseau) concordantes entre elles, le dépassent de
+            # plus que la tolérance max(10 h, 20 %) → compteur figé, la source suivante est retenue.
+            if terrain is not None:
+                if terrain - h > _tol_h(terrain, h):
+                    return (f"compteur contrôleur {h:g} h < relevé de terrain {terrain:g} h (écart {terrain - h:+.2f} h > toléré "
+                            f"{_tol_h(terrain, h):.2f} h) : compteur contrôleur sous-estimé (figé), à vérifier")
+                return None
+            dg, rc = h_of.get("tm_dg_on"), h_of.get("tm_rectifier")
+            if dg is not None and rc is not None and abs(dg - rc) <= _tol_h(dg, rc) and min(dg, rc) - h > _tol_h(min(dg, rc), h):
+                return (f"compteur contrôleur {h:g} h < Alarmes day_dg_on {dg:g} h et day_rectifier_on {rc:g} h concordantes "
+                        f"(écart > toléré {_tol_h(min(dg, rc), h):.2f} h) : compteur contrôleur sous-estimé (figé), à vérifier")
         return None
 
     bad = {}
@@ -2307,7 +2338,9 @@ def retained_runtime(e: dict) -> dict:
             ecartees.append(f"{label} ({vis[k]:g} %)" if vis[k] is not None else label)
             out[f"{k}_ecart_motif"] = f"visibilité {vis[k]:g} % ≤ {TM_VISIBILITE_MIN_PCT:g} % : non retenue" if vis[k] is not None else "visibilité n.d. : non retenue"
         elif bad.get(k):
-            ecartees.append(f"{label} (incohérent avec les kWh produits)" if "kWh" in bad[k] else f"{label} (0 h)")
+            court = ("incohérent avec les kWh produits" if "kWh" in bad[k] else "plus de 24 h par jour" if "impossible" in bad[k]
+                     else "sous-estimé" if "sous-estimé" in bad[k] else "0 h")
+            ecartees.append(f"{label} ({court})")
             out[f"{k}_ecart_motif"] = bad[k]
         else:
             out[f"{k}_ecart_motif"] = None
