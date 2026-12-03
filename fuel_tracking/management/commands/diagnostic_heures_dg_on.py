@@ -1,0 +1,111 @@
+"""
+Diagnostic LECTURE SEULE des heures « Alarme day_dg_on FMS » : pourquoi EnerTrack et Energy Desk diffèrent alors que la source
+porte le même nom. Pour chaque site demandé, sur le mois civil ET sur la période du site (Date initiale → Date finale) :
+  - EnerTrack (base) : Σ dg_on_runtime_h des faits journaliers (= GENSET_REPORT.DG_RUNTIME_CALCULATED synchronisé), jours renseignés,
+    jours à 0 h ;
+  - Snowflake GENSET_REPORT : Σ DG_RUNTIME_CALCULATED et Σ DG_RUNTIME_CONTROLLER (relu à l'instant) ;
+  - Snowflake VW_DG_RT_SENEGAL (« DG Runtime (h) ») et VW_DG_DAY_ON_SENEGAL (« DG Runtime (%) » × 24 h), vues Power BI.
+
+    docker compose exec web python manage.py diagnostic_heures_dg_on --mois 2026-10 --sites ZIG_1749,ZIG_0215,KLK_0071,KDG_2700
+
+Uniquement des SELECT. Aucune écriture, ni en base ni dans Snowflake.
+"""
+import calendar
+from datetime import date
+
+from django.core.management.base import BaseCommand
+
+
+class Command(BaseCommand):
+    help = "Diagnostic lecture seule des heures Alarme day_dg_on FMS (EnerTrack, GENSET_REPORT, vues Power BI)."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--mois", required=True, help="AAAA-MM")
+        parser.add_argument("--sites", required=True, help="site_id séparés par des virgules")
+        parser.add_argument("--debut", default=None, help="Date initiale du site (AAAA-MM-JJ), sinon veille du 1er du mois")
+        parser.add_argument("--fin", default=None, help="Date finale du site (AAAA-MM-JJ), sinon dernier jour du mois")
+
+    def handle(self, *args, mois, sites, debut, fin, **opts):
+        import snowflake.connector
+        from django.conf import settings
+
+        from fuel_tracking.models import FuelSiteDailyFacts as F, FuelSiteInventory as INV
+
+        w = self.stdout.write
+        y, m = int(mois[:4]), int(mois[5:7])
+        m0, m1 = date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
+        p0 = date.fromisoformat(debut) if debut else None
+        p1 = date.fromisoformat(fin) if fin else None
+        ids = [s.strip().upper() for s in sites.split(",") if s.strip()]
+        data_ids = {s.upper(): d for s, d in INV.objects.filter(site_id__in=ids).values_list("site_id", "data_id")}
+
+        def base(site, a, b, strict_start):
+            qs = F.objects.filter(site_id__iexact=site, date__lte=b)
+            qs = qs.filter(date__gt=a) if strict_start else qs.filter(date__gte=a)
+            vals = list(qs.values_list("date", "dg_on_runtime_h"))
+            ren = [float(v) for _, v in vals if v is not None]
+            return (round(sum(ren), 2) if ren else None), len(ren), sum(1 for v in ren if v == 0), len(vals)
+
+        kw = dict(account=settings.SNOWFLAKE_ACCOUNT, user=settings.SNOWFLAKE_USER, warehouse=settings.SNOWFLAKE_WAREHOUSE,
+                  role=settings.SNOWFLAKE_ROLE, database="DB_GFMS_ANALYTICS_PROD", schema="GOLD",
+                  login_timeout=getattr(settings, "SNOWFLAKE_LOGIN_TIMEOUT", 30))
+        if getattr(settings, "SNOWFLAKE_PRIVATE_KEY_PATH", None):
+            kw.update(authenticator="SNOWFLAKE_JWT", private_key_file=settings.SNOWFLAKE_PRIVATE_KEY_PATH)
+            if getattr(settings, "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", None):
+                kw["private_key_file_pwd"] = settings.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE
+        else:
+            kw["password"] = settings.SNOWFLAKE_PASSWORD
+        conn = snowflake.connector.connect(**kw)
+        cur = conn.cursor()
+
+        def cols(view):
+            cur.execute(f"SELECT * FROM {view} LIMIT 0")
+            return [d[0] for d in cur.description]
+
+        vues = {}
+        for view, valeur, facteur in (("VW_DG_RT_SENEGAL", "DG Runtime (h)", 1.0), ("VW_DG_DAY_ON_SENEGAL", "DG Runtime (%)", 0.24)):
+            try:
+                cs = cols(view)
+                site_c = next((c for c in cs if c.upper() in ("SITE_ID", "SITE ID", "SITEID", "SITE")), None) or next((c for c in cs if "SITE" in c.upper()), None)
+                date_c = next((c for c in cs if c.upper() in ("DATE", "DAY", "REPORT_DATE")), None) or next((c for c in cs if "DATE" in c.upper()), None)
+                vues[view] = (site_c, date_c, valeur, facteur)
+                w(f"{view} : colonnes {', '.join(cs)}")
+            except Exception as e:
+                w(f"{view} : illisible ({type(e).__name__}: {str(e)[:120]})")
+
+        def sf(site, a, b):
+            out = {}
+            did = data_ids.get(site)
+            if did is not None:
+                cur.execute("SELECT SUM(DG_RUNTIME_CALCULATED), SUM(DG_RUNTIME_CONTROLLER), COUNT(*), COUNT_IF(DG_RUNTIME_CALCULATED = 0) "
+                            "FROM GENSET_REPORT WHERE DATA_ID = %(d)s AND DATE >= %(a)s AND DATE <= %(b)s", {"d": did, "a": a, "b": b})
+                out["genset"] = cur.fetchone()
+            for view, (site_c, date_c, valeur, facteur) in vues.items():
+                if not site_c or not date_c:
+                    continue
+                try:
+                    cur.execute(f'SELECT SUM("{valeur}") * {facteur}, COUNT(*) FROM {view} WHERE "{site_c}" = %(s)s AND "{date_c}" >= %(a)s AND "{date_c}" <= %(b)s',
+                                {"s": site, "a": a, "b": b})
+                    out[view] = cur.fetchone()
+                except Exception as e:
+                    out[view] = f"illisible ({type(e).__name__})"
+            return out
+
+        f = lambda v: "n.d." if v is None else f"{float(v):,.2f}".replace(",", " ")  # noqa: E731
+        for site in ids:
+            w(f"\n== {site} (DATA_ID {data_ids.get(site, 'absent de l inventaire')}) ==")
+            periodes = [("mois civil", m0, m1, False)]
+            if p0 and p1:
+                periodes.append(("période du site (lendemain Date initiale → Date finale)", p0, p1, True))
+            for lib, a, b, strict in periodes:
+                tot, n, n0, nl = base(site, a, b, strict)
+                w(f"  [{lib} : {a} → {b}]")
+                w(f"    EnerTrack (base)          : {f(tot)} h  ({n} jour(s) renseigné(s) sur {nl} ligne(s), dont {n0} à 0 h)")
+                s = sf(site, a if not strict else date.fromordinal(a.toordinal() + 1), b)
+                g = s.get("genset")
+                if g:
+                    w(f"    GENSET_REPORT calculé     : {f(g[0])} h ; contrôleur {f(g[1])} h  ({g[2]} jour(s), dont {g[3]} à 0 h)")
+                for view in vues:
+                    v = s.get(view)
+                    w(f"    {view:25}: " + (v if isinstance(v, str) else f"{f(v[0])} h  ({v[1]} ligne(s))") if v is not None else f"    {view:25}: n.d.")
+        conn.close()
