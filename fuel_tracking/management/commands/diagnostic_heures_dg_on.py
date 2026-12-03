@@ -3,7 +3,8 @@ Diagnostic LECTURE SEULE des heures « Alarme day_dg_on FMS » : pourquoi EnerTr
 porte le même nom. Pour chaque site demandé, sur le mois civil ET sur la période du site (Date initiale → Date finale) :
   - EnerTrack (base) : Σ dg_on_runtime_h des faits journaliers (= GENSET_REPORT.DG_RUNTIME_CALCULATED synchronisé), jours renseignés,
     jours à 0 h ;
-  - Snowflake GENSET_REPORT : Σ DG_RUNTIME_CALCULATED et Σ DG_RUNTIME_CONTROLLER (relu à l'instant) ;
+  - Snowflake GENSET_REPORT : Σ DG_RUNTIME_CALCULATED et Σ DG_RUNTIME_CONTROLLER (relu à l'instant) ; pour CHAQUE DATA_ID du site
+    (SITE_ESCO_CURRENT) : jours à plusieurs lignes, jours à valeurs différentes (ignorés par la synchro EnerTrack), Σ max par jour ;
   - Snowflake VW_DG_RT_SENEGAL (« DG Runtime (h) ») et VW_DG_DAY_ON_SENEGAL (« DG Runtime (%) » × 24 h), vues Power BI.
 
     docker compose exec web python manage.py diagnostic_heures_dg_on --mois 2026-10 --sites ZIG_1749,ZIG_0215,KLK_0071,KDG_2700
@@ -73,6 +74,22 @@ class Command(BaseCommand):
             except Exception as e:
                 w(f"{view} : illisible ({type(e).__name__}: {str(e)[:120]})")
 
+        # Tous les DATA_ID rattachés au site dans SITE_ESCO_CURRENT (un contrôleur remplacé peut en créer un second)
+        tous_ids: dict[str, list] = {}
+        cur.execute("SELECT SITE_ID, DATA_ID FROM SITE_ESCO_CURRENT WHERE UPPER(SITE_ID) IN (" + ",".join(["%s"] * len(ids)) + ") "
+                    "GROUP BY SITE_ID, DATA_ID", ids)
+        for s_id, d_id in cur.fetchall():
+            tous_ids.setdefault(str(s_id).upper(), []).append(d_id)
+
+        def genset_detail(did, a, b):
+            """Par jour : nombre de lignes, valeurs distinctes. EnerTrack ne garde un jour que si toutes ses lignes ont la même valeur."""
+            cur.execute("SELECT COUNT(DISTINCT DATE), COUNT(*), "
+                        "COUNT_IF(n > 1), COUNT_IF(mn <> mx), SUM(IFF(mn = mx, mx, NULL)), SUM(mx), SUM(sm) FROM ("
+                        "  SELECT DATE, COUNT(*) n, MIN(DG_RUNTIME_CALCULATED) mn, MAX(DG_RUNTIME_CALCULATED) mx, SUM(DG_RUNTIME_CALCULATED) sm"
+                        "  FROM GENSET_REPORT WHERE DATA_ID = %(d)s AND DATE >= %(a)s AND DATE <= %(b)s GROUP BY DATE)",
+                        {"d": did, "a": a, "b": b})
+            return cur.fetchone()
+
         def sf(site, a, b):
             out = {}
             did = data_ids.get(site)
@@ -80,6 +97,7 @@ class Command(BaseCommand):
                 cur.execute("SELECT SUM(DG_RUNTIME_CALCULATED), SUM(DG_RUNTIME_CONTROLLER), COUNT(*), COUNT_IF(DG_RUNTIME_CALCULATED = 0) "
                             "FROM GENSET_REPORT WHERE DATA_ID = %(d)s AND DATE >= %(a)s AND DATE <= %(b)s", {"d": did, "a": a, "b": b})
                 out["genset"] = cur.fetchone()
+            out["ids"] = {d: genset_detail(d, a, b) for d in sorted(set(tous_ids.get(site, [])) | ({did} if did is not None else set()), key=str)}
             for view, (site_c, date_c, valeur, facteur) in vues.items():
                 if not site_c or not date_c:
                     continue
@@ -105,6 +123,10 @@ class Command(BaseCommand):
                 g = s.get("genset")
                 if g:
                     w(f"    GENSET_REPORT calculé     : {f(g[0])} h ; contrôleur {f(g[1])} h  ({g[2]} jour(s), dont {g[3]} à 0 h)")
+                for d, x in (s.get("ids") or {}).items():
+                    mark = " (utilisé par EnerTrack)" if d == data_ids.get(site) else " (NON utilisé par EnerTrack)"
+                    w(f"    DATA_ID {d}{mark} : {x[0]} jour(s), {x[1]} ligne(s) ; {x[2]} jour(s) à plusieurs lignes dont {x[3]} à valeurs "
+                      f"différentes (jour ignoré par EnerTrack) ; Σ jours retenus {f(x[4])} h, Σ max par jour {f(x[5])} h, Σ toutes lignes {f(x[6])} h")
                 for view in vues:
                     v = s.get(view)
                     w(f"    {view:25}: " + (v if isinstance(v, str) else f"{f(v[0])} h  ({v[1]} ligne(s))") if v is not None else f"    {view:25}: n.d.")
