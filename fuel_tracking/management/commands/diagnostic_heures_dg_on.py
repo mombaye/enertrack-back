@@ -26,8 +26,9 @@ class Command(BaseCommand):
         parser.add_argument("--sites", required=True, help="site_id séparés par des virgules")
         parser.add_argument("--debut", default=None, help="Date initiale du site (AAAA-MM-JJ), sinon veille du 1er du mois")
         parser.add_argument("--fin", default=None, help="Date finale du site (AAAA-MM-JJ), sinon dernier jour du mois")
+        parser.add_argument("--ed", default=None, help="Heures Energy Desk à rappeler dans la sortie : SITE=heures,SITE=heures")
 
-    def handle(self, *args, mois, sites, debut, fin, **opts):
+    def handle(self, *args, mois, sites, debut, fin, ed=None, **opts):
         import snowflake.connector
         from django.conf import settings
 
@@ -39,6 +40,7 @@ class Command(BaseCommand):
         p0 = date.fromisoformat(debut) if debut else None
         p1 = date.fromisoformat(fin) if fin else None
         ids = [s.strip().upper() for s in sites.split(",") if s.strip()]
+        ed_h = {k.strip().upper(): float(v) for k, v in (x.split("=", 1) for x in (ed or "").split(",") if "=" in x)}
         data_ids = {s.upper(): d for s, d in INV.objects.filter(site_id__in=ids).values_list("site_id", "data_id")}
         affiche = self._periodes_suivi_conso(m0, m1, ids) if not (p0 and p1) else {}
 
@@ -48,6 +50,21 @@ class Command(BaseCommand):
             vals = list(qs.values_list("date", "dg_on_runtime_h"))
             ren = [float(v) for _, v in vals if v is not None]
             return (round(sum(ren), 2) if ren else None), len(ren), sum(1 for v in ren if v == 0), len(vals)
+
+        def autres(site, a, b, strict_start):
+            """Autres temps de marche synchronisés : compteur tracker (incréments DG_TOTAL_RUNNING_TIME) et créneaux 5 min GE en marche."""
+            qs = F.objects.filter(site_id__iexact=site, date__lte=b)
+            qs = qs.filter(date__gt=a) if strict_start else qs.filter(date__gte=a)
+            t, sl, dse = [], [], []
+            for tr, n, d in qs.values_list("tracker_runtime_h", "tracker_ge_on_slots", "dse_runtime_h"):
+                if tr is not None:
+                    t.append(float(tr))
+                if n is not None:
+                    sl.append(n * 5 / 60)
+                if d is not None:
+                    dse.append(float(d))
+            r = lambda xs: (round(sum(xs), 2) if xs else None, len(xs))  # noqa: E731
+            return {"tracker": r(t), "slots": r(sl), "dse": r(dse)}
 
         kw = dict(account=settings.SNOWFLAKE_ACCOUNT, user=settings.SNOWFLAKE_USER, warehouse=settings.SNOWFLAKE_WAREHOUSE,
                   role=settings.SNOWFLAKE_ROLE, database="DB_GFMS_ANALYTICS_PROD", schema="GOLD",
@@ -104,9 +121,14 @@ class Command(BaseCommand):
                 if not site_c or not date_c:
                     continue
                 try:
-                    cur.execute(f'SELECT SUM("{valeur}") * {facteur}, COUNT(*) FROM {view} WHERE "{site_c}" = %(s)s AND "{date_c}" >= %(a)s AND "{date_c}" <= %(b)s',
-                                {"s": site, "a": a, "b": b})
-                    out[view] = cur.fetchone()
+                    q = lambda c: '"' + c.replace("%", "%%") + '"'  # noqa: E731 — « % » d'un nom de colonne doublé (paramètres %(x)s)
+                    cur.execute(f"SELECT SUM(TRY_TO_DOUBLE(REPLACE(TO_VARCHAR({q(valeur)}), '%%', ''))), COUNT(*), "
+                                f"MAX(TRY_TO_DOUBLE(REPLACE(TO_VARCHAR({q(valeur)}), '%%', ''))) FROM {view} "
+                                f"WHERE {q(site_c)} = %(s)s AND {q(date_c)} >= %(a)s AND {q(date_c)} <= %(b)s", {"s": site, "a": a, "b": b})
+                    tot, n, mx = cur.fetchone()
+                    if tot is not None and facteur != 1.0:
+                        tot = tot * (24.0 if mx is not None and mx <= 1.0 else facteur)   # pourcentage en fraction (0-1) ou en % (0-100)
+                    out[view] = (tot, n)
                 except Exception as e:
                     out[view] = f"illisible ({type(e).__name__})"
             return out
@@ -114,6 +136,8 @@ class Command(BaseCommand):
         f = lambda v: "n.d." if v is None else f"{float(v):,.2f}".replace(",", " ")  # noqa: E731
         for site in ids:
             w(f"\n== {site} (DATA_ID {data_ids.get(site, 'absent de l inventaire')}) ==")
+            if site in ed_h:
+                w(f"  Energy Desk : {ed_h[site]:g} h")
             periodes = [("mois civil", m0, m1, False)]
             q0, q1, h_aff = (p0, p1, None) if p0 and p1 else affiche.get(site, (None, None, None))
             if q0 and q1:
@@ -126,6 +150,9 @@ class Command(BaseCommand):
                 tot, n, n0, nl = base(site, a, b, strict)
                 w(f"  [{lib} : {a} → {b}]")
                 w(f"    EnerTrack (base)          : {f(tot)} h  ({n} jour(s) renseigné(s) sur {nl} ligne(s), dont {n0} à 0 h)")
+                au = autres(site, a, b, strict)
+                w(f"    Compteur tracker (base)   : {f(au['tracker'][0])} h ({au['tracker'][1]} j) ; créneaux GE en marche × 5 min : "
+                  f"{f(au['slots'][0])} h ({au['slots'][1]} j) ; compteur contrôleur : {f(au['dse'][0])} h ({au['dse'][1]} j)")
                 s = sf(site, a if not strict else date.fromordinal(a.toordinal() + 1), b)
                 g = s.get("genset")
                 if g:
