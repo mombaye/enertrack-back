@@ -3364,6 +3364,30 @@ class RuntimeInvestigationsOct2026Tests(SimpleTestCase):
         self.assertEqual(o["tm_retenu_h"], 4.0)
 
 
+class DiagnosticTempsMarcheCommandTests(SimpleTestCase):
+    def test_sortie(self):
+        from io import StringIO
+        from unittest import mock
+
+        from django.core.management import call_command
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        def enrich(rows, fetch=False):
+            for r in rows:
+                r["estimation_theorique"] = {"tm_jours_periode": 28, "tm_controleur_h": 82.67, "tm_controleur_visibilite_pct": 100.0,
+                                             "tm_terrain_h": 107.0, "tm_terrain_visibilite_pct": 100.0, "tm_retenu_h": 107.0,
+                                             "tm_source": "relevé de terrain", "tm_controleur_ecart_motif": "sous-estimé"}
+        out = StringIO()
+        with mock.patch("fuel_tracking.management.commands.diagnose_conso_theorique.screen_rows", lambda a, b: [{"site_id": "DBL_2323"}]), \
+                mock.patch.object(S, "enrich", enrich):
+            call_command("diagnostic_temps_marche", "--mois", "2026-10", "--sites", "DBL_2323,XXX_0001", stdout=out)
+        txt = out.getvalue()
+        self.assertIn("règles du 03/12/2026 présentes", txt)
+        self.assertIn("RETENU : 107.0 h — relevé de terrain", txt)
+        self.assertIn("XXX_0001 : absent", txt)
+
+
 class StockEstimateTests(SimpleTestCase):
     """ESTIMATION STOCK FUEL (fichier Output App Fuel, colonnes CJ / CK) : valeurs de lignes réelles du fichier d'octobre 2026."""
 
