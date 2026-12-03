@@ -314,6 +314,10 @@ class StatementTimeoutTests(TestCase):
         svc.sf = mock.Mock(database="DB", schema="GOLD", _connect=lambda: Conn())
         acm, grid = svc.prefetch_pairs([(["DKR_0001"], date(2026, 9, 1), date(2026, 9, 30))])
         self.assertTrue(executed[0].startswith("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 300"))
+        # attente en file de l'entrepôt bornée elle aussi (campagne figée au lot 1 le 03/12/2026)
+        self.assertTrue(executed[1].startswith("ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 300"))
+        lm = [x for x in executed if "QUALIFY ROW_NUMBER()" in x]
+        self.assertTrue(lm and "g.DATE >= %s" in lm[0])                 # « dernier mois complet » borné dans le temps
         self.assertFalse(any(x.split()[0].upper() in {"INSERT", "UPDATE", "DELETE", "DROP", "CREATE"} for x in executed))
         self.assertIn(svc._cache_entry_key("DKR_0001", date(2026, 9, 1), date(2026, 9, 30)), grid)
 

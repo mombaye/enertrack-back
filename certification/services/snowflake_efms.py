@@ -22,6 +22,10 @@ from certification.services.snowflake_service import SnowflakeService, Snowflake
 
 logger = logging.getLogger(__name__)
 
+# « Dernier mois complet » (repli quand le 30 j manque) : recherché sur ~13 mois avant la période au lieu de tout l'historique
+# GRID_REPORT (requête bornée : elle seule parcourait des années de données pour 250 sites).
+LM_LOOKBACK_DAYS = 400
+
 
 def _as_date(v):
     """DATE renvoyée par le connecteur (date, datetime ou texte ISO) → date."""
@@ -136,6 +140,9 @@ class SnowflakeEfmsService(EfmsService):
             if statement_timeout:
                 # Paramètre de session (lecture seule sur les données) : borne chaque requête de ce préchargement.
                 cursor.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {int(statement_timeout)}")
+                # Attente en FILE de l'entrepôt (saturé / suspendu) : non comptée dans le délai ci-dessus → bornée elle aussi,
+                # sinon une requête peut attendre sans fin avant de démarrer (campagne figée au lot 1 le 03/12/2026).
+                cursor.execute(f"ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = {int(statement_timeout)}")
             for i in range(0, len(pairs), n):
                 chunk = pairs[i:i + n]
                 # Bornes calculées en Python (aucune arithmétique de dates côté SQL) :
@@ -245,12 +252,14 @@ class SnowflakeEfmsService(EfmsService):
                         FROM p
                         JOIN {db_schema}.GRID_REPORT g ON g.SITE_ID = p.SITE_ID AND g.DATE < p.D1
                         WHERE g.SITE_ID IN ({",".join(["%s"] * len(lm_sites))})
+                          AND g.DATE >= %s
                           AND g.GRID_ENERGY_CONSO_PER_DAY IS NOT NULL
                           AND g.GRID_ENERGY_CONSO_PER_DAY > 0.1
                         GROUP BY p.SITE_ID, p.D1, YEAR(g.DATE), MONTH(g.DATE)
                         HAVING COUNT(g.DATE) >= {int(self.MIN_POINTS_EXTRAPOL)}
                         QUALIFY ROW_NUMBER() OVER (PARTITION BY p.SITE_ID, p.D1 ORDER BY YEAR(g.DATE) DESC, MONTH(g.DATE) DESC) = 1
-                    """, tuple(x for pr in lm_pairs for x in pr) + tuple(lm_sites))
+                    """, tuple(x for pr in lm_pairs for x in pr) + tuple(lm_sites)
+                       + (min(d1 for _, d1 in lm_pairs) - timedelta(days=LM_LOOKBACK_DAYS),))
                     lm_rows = {(r[0], _as_date(r[1])): r for r in cursor.fetchall()}
 
                 for sid, d1, d2 in need_lm:
