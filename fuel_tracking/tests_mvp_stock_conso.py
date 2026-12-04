@@ -3857,6 +3857,36 @@ class EnocReadingRefuelTests(SimpleTestCase):
         g = S.enoc_reading(None, S.refuel_readings([mes])[("STL_0633", d)])
         self.assertEqual((g["releve"]["type"], S.enoc_litres_retenables(g, 1312.0)), ("apres", (120.0, None)))
 
+    def test_ticket_importe_suivi_refueling(self):
+        """SUIVI-2610-0095 tel qu'il est dans notre copie ENOC (sortie enoc_ticket du 04/12/2026) : opération du 02/10 avec
+        niveau après 120 L / 5 cm et compteur 1 796 h, mais demande créée le 03/12 par l'import du fichier « Suivi refueling »
+        → pas une clôture technicien : terrain (1 312 L) prioritaire ; niveau avant daté du 02/10, jamais du 03/12."""
+        from datetime import timezone as tz
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        m = self.mov(site_id_resolved="STL_0633", enoc_reference="SUIVI-2610-0095", raw_status="done",
+                     requested_at=datetime(2026, 12, 3, 12, 4, tzinfo=tz.utc), approved_at=datetime(2026, 10, 2, tzinfo=tz.utc),
+                     planned_at=datetime(2026, 10, 2, tzinfo=tz.utc), actual_operation_at=datetime(2026, 10, 2, tzinfo=tz.utc),
+                     approved_quantity_l=100, actual_quantity_l=100, tank_level_before_l=20, tank_level_before_cm=1,
+                     tank_level_after_l=120, tank_level_after_cm=5, generator_hourmeter_before_h=1615.57,
+                     generator_hourmeter_after_h=1796, field_sources={"level_after_l": "operation.level_after_l"},
+                     comment="Import suivi refueling Octobre 2026 (Ajout Total) - Appoint carburant")
+        rr = S.refuel_readings([m])
+        self.assertNotIn(("STL_0633", date(2026, 12, 3)), rr)                           # rien daté du jour de l'import
+        g = S.enoc_reading(None, rr[("STL_0633", date(2026, 10, 2))])
+        self.assertEqual((g["litres"], g["releve"]["type"], g["compteur"]), (120.0, "apres_estime", 1796.0))
+        lit, motif = S.enoc_litres_retenables(g, 1312.0)
+        self.assertIsNone(lit)
+        self.assertIn("import du suivi refueling", motif)
+        # même ticket détecté sans l'observation : créé plus d'un jour après l'opération
+        g = S.enoc_reading(None, S.refuel_readings([{**m, "comment": None}])[("STL_0633", date(2026, 10, 2))])
+        self.assertEqual(g["releve"]["type"], "apres_estime")
+        # ticket clôturé par le technicien (créé avant l'opération) avec 120 L / 5 cm : ENOC prioritaire
+        tech = {**m, "comment": None, "requested_at": datetime(2026, 10, 1, 18, 0, tzinfo=tz.utc)}
+        g = S.enoc_reading(None, S.refuel_readings([tech])[("STL_0633", date(2026, 10, 2))])
+        self.assertEqual(S.enoc_litres_retenables(g, 1312.0), (120.0, None))
+
     def test_plus_recent_entre_gardien_et_refueling(self):
         from fuel_tracking.services import stock_initial_sources as S
 
