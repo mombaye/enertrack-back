@@ -72,6 +72,14 @@ def wmedian(pairs):
 
 def read_rows(path: str):
     """Lignes du fichier sous forme de dict (clé = en-tête), ligne d'en-tête repérée par SITE_ID et LOCAL_DATE."""
+    import os
+
+    if not os.path.isfile(path):
+        dossier = os.path.dirname(path) or "."
+        voisins = sorted(f for f in os.listdir(dossier) if f.lower().endswith((".csv", ".xlsx", ".xlsm"))) if os.path.isdir(dossier) else []
+        raise CommandError(f"Fichier introuvable dans le conteneur : {path}. "
+                           + (f"Fichiers .csv / .xlsx présents dans {dossier} : {', '.join(voisins[:30]) or 'aucun'}."
+                              if os.path.isdir(dossier) else f"Le dossier {dossier} n'existe pas dans le conteneur."))
     if path.lower().endswith((".xlsx", ".xlsm")):
         import openpyxl
 
