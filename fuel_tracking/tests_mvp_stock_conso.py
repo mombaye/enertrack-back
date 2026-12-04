@@ -3388,6 +3388,16 @@ class DiagnosticTempsMarcheCommandTests(SimpleTestCase):
         self.assertIn("XXX_0001 : absent", txt)
 
 
+class TotalConsoPondereeTests(SimpleTestCase):
+    def test_total_conso_ponderee(self):
+        from fuel_tracking.services.stock_initial_sources import totals
+
+        rows = [{"estimation_theorique": {"conso_ponderee_l": 1065.6}}, {"estimation_theorique": {"conso_ponderee_l": 0.0}},
+                {"estimation_theorique": {"conso_ponderee_l": None}}]
+        t = totals(rows, enriched=True)["estimation_theorique"]["conso_ponderee_l"]
+        self.assertEqual(t, {"total": 1065.6, "sites": 2})   # n.d. jamais compté comme 0 ; 0 L compté
+
+
 class StockEstimateTests(SimpleTestCase):
     """ESTIMATION STOCK FUEL (fichier Output App Fuel, colonnes CJ / CK) : valeurs de lignes réelles du fichier d'octobre 2026."""
 
