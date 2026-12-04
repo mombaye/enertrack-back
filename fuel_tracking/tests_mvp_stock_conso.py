@@ -3398,6 +3398,24 @@ class TotalConsoPondereeTests(SimpleTestCase):
         self.assertEqual(t, {"total": 1065.6, "sites": 2})   # n.d. jamais compté comme 0 ; 0 L compté
 
 
+class TerrainRuntimeEnocTests(SimpleTestCase):
+    """Relevé de terrain : fichier de clôture, sinon index compteur saisi dans ENOC (décision du 04/12/2026)."""
+
+    def test_ordre_des_paires(self):
+        from fuel_tracking.services.stock_initial_sources import terrain_runtime as T
+
+        F, E = "fichier de clôture", "relevé ENOC"
+        self.assertEqual(T((100, F), (150, F), (90, E), (400, E), 30), (50.0, None, F))            # fichier d'abord
+        self.assertEqual(T((None, F), (None, F), (1000, E), (1236.5, E), 35), (236.5, None, E))    # ENOC si fichier absent
+        self.assertEqual(T((1000, F), (None, F), (None, E), (1042.57, E), 28),
+                         (42.57, None, f"{F} (initial) / {E} (final)"))                              # paire mixte
+        h, m, src = T((None, F), (None, F), (100, E), (1350, E), 25)                                # 1 250 h en 25 j : impossible
+        self.assertEqual((h, src), (None, None))
+        self.assertIn("incohérent", m)
+        self.assertEqual(T((None, F), (None, F), (None, E), (None, E), 30), (None, None, None))
+        self.assertIn("absent", T((100, F), (None, F), (None, E), (None, E), 30)[1])
+
+
 class StockEstimateTests(SimpleTestCase):
     """ESTIMATION STOCK FUEL (fichier Output App Fuel, colonnes CJ / CK) : valeurs de lignes réelles du fichier d'octobre 2026."""
 

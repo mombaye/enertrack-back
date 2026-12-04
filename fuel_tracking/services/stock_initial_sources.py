@@ -2144,6 +2144,13 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         r["estimation_theorique"]["tm_index_fms_motif"] = (None if fi is not None and ff is not None and ff >= fi else
                                                          "relevé FMS initial ou final absent" if (fi is None) != (ff is None) else
                                                          f"compteur FMS final ({ff:g} h) inférieur à l'initial ({fi:g} h)" if fi is not None and ff is not None else None)
+        # Temps de marche GE (relevé de terrain), décision du 04/12/2026 : les relevés d'index compteur faits SUR SITE passent avant
+        # l'alarme day_dg_on. Fichier de clôture d'abord ; à défaut, relevé visuel du compteur saisi dans ENOC (gardien / refueling).
+        h_t, m_t, src_t = terrain_runtime(
+            (ci, "fichier de clôture"), (cf, "fichier de clôture"),
+            (r["stock_initial_sources"].get("compteur_gardiennage_h"), "relevé ENOC"),
+            (r["stock_final_sources"].get("compteur_gardiennage_h"), "relevé ENOC"), jours)
+        r["estimation_theorique"].update(tm_terrain_h=h_t, tm_terrain_motif=m_t, tm_terrain_source=src_t)
         # Source de donnée Temps de marche GE : ordre d'Ops (fichier Output App Fuel d'octobre, 400 sites) complété par les
         # correctifs du 01/12/2026 : Index Compteur FMS → compteur contrôleur GE → relevé de terrain → Alarme day_dg_on FMS →
         # Alarme day_rectifier_on FMS (hors réseau), source incohérente avec les kWh produits écartée (voir retained_runtime).
@@ -2408,6 +2415,28 @@ def enoc_litres_retenables(g: dict, terrain) -> tuple[float | None, str | None]:
         return None, (f"ticket ENOC {x.get('ref') or ''} sans niveau après livraison : estimation {g.get('litres'):g} L "
                       "(niveau avant + quantité approuvée) écartée, relevé de terrain retenu").replace("  ", " ")
     return (g or {}).get("litres"), None
+
+
+def terrain_runtime(ini_fichier, fin_fichier, ini_enoc, fin_enoc, jours) -> tuple[float | None, str | None, str | None]:
+    """Temps de marche GE (relevé de terrain) = index compteur relevé sur site à la date finale − à la date initiale.
+    Chaque argument : (index en h ou None, libellé). Paires essayées dans l'ordre : fichier/fichier, ENOC/ENOC, fichier/ENOC,
+    ENOC/fichier (même compteur physique lu sur site). Paire retenue : les deux index présents, final ≥ initial et écart
+    ≤ 24 h × jours. Aucune : (None, raison de la première paire présente, None), jamais 0 par défaut."""
+    motif = None
+    for (a, la), (b, lb) in ((ini_fichier, fin_fichier), (ini_enoc, fin_enoc), (ini_fichier, fin_enoc), (ini_enoc, fin_fichier)):
+        a, b = _f(a), _f(b)
+        if a is None or b is None:
+            continue
+        src = la if la == lb else f"{la} (initial) / {lb} (final)"
+        if b < a:
+            motif = motif or f"compteur final ({b:g} h) inférieur au compteur initial ({a:g} h) — {src}"
+        elif jours and b - a > 24 * jours:
+            motif = motif or f"écart des compteurs incohérent ({b - a:.0f} h sur {jours} jours) — {src}"
+        else:
+            return round(b - a, 2), None, src
+    if motif is None and any(_f(x[0]) is not None for x in (ini_fichier, fin_fichier, ini_enoc, fin_enoc)):
+        motif = "relevé de terrain initial ou final absent (fichier de clôture et ENOC)"
+    return None, motif, None
 
 
 def _first_of(*candidates):
