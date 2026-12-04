@@ -1432,6 +1432,51 @@ def _rect_report_fill(runtimes: dict, fetch: bool) -> str | None:
     return err
 
 
+GE5_FIELDS = ("ge5_points", "ge5_active_points", "ge5_status1_points", "ge5_status_points", "ge5_low_points", "ge5_high_points",
+              "ge5_median_kw", "ge5_min_kw", "ge5_max_kw")
+GE5_KEYS = ("p5_ge_kw", "p5_ge_min_kw", "p5_ge_max_kw", "p5_ge_pct_bas", "p5_ge_pct_milieu", "p5_ge_pct_haut", "p5_ge_heures_actives",
+            "p5_ge_jours", "p5_ge_motif", "tm_ge_status1_h", "tm_ge_status_jours", "tm_ge_status_motif")
+
+
+def _ge_5min(days) -> dict:
+    """Méthode « 5 minutes » de l'équipe data (extraction energy_runtime, F. Paulus LOKO ROKA), sur la période du site, à partir
+    des indicateurs journaliers calculés sur les pas de 5 min de GFMS_DATA_TRACKER_NC (puissance active du GE > 0) :
+      - médiane ≈ médiane des médianes du jour pondérée par les pas actifs ; min = plus petite min > 0 ; max = plus grand max ;
+      - % du temps : pas sous le 10e centile du jour (bas), au-dessus du 90e (haut), le reste (milieu), ÷ pas actifs ;
+      - heures GE en marche (statut) : pas au statut GE_STATUS = 1 × 5 min.
+    Affichage pour comparaison seulement : la puissance retenue et la conso théorique ne changent pas. Aucune mesure → n.d. + raison."""
+    days = list(days)
+    act = [d for d in days if (d.get("ge5_active_points") or 0) > 0 and d.get("ge5_median_kw") is not None]
+    st = [d for d in days if (d.get("ge5_status_points") or 0) > 0]
+    out = dict.fromkeys(GE5_KEYS)
+    out["p5_ge_jours"], out["tm_ge_status_jours"] = len(act), len(st)
+    if st:
+        out["tm_ge_status1_h"] = round(sum(d.get("ge5_status1_points") or 0 for d in st) * 5 / 60, 2)
+    else:
+        out["tm_ge_status_motif"] = "aucun statut GE (GE_STATUS) reçu sur la période"
+    if not act:
+        recus = any((d.get("ge5_points") or 0) > 0 for d in days)
+        out["p5_ge_motif"] = ("puissance GE remontée à 0 sur toute la période : le panel ne mesure pas la puissance du GE" if recus
+                              else "aucune mesure de 5 min (GFMS_DATA_TRACKER_NC) sur la période")
+        return out
+    xs = sorted((float(d["ge5_median_kw"]), d["ge5_active_points"]) for d in act)
+    tot, acc = sum(w for _, w in xs), 0
+    for v, w_ in xs:
+        acc += w_
+        if acc >= tot / 2:
+            out["p5_ge_kw"] = round(v, 2)
+            break
+    mins = [float(d["ge5_min_kw"]) for d in act if d.get("ge5_min_kw") is not None]
+    maxs = [float(d["ge5_max_kw"]) for d in act if d.get("ge5_max_kw") is not None]
+    out["p5_ge_min_kw"] = round(min(mins), 2) if mins else None
+    out["p5_ge_max_kw"] = round(max(maxs), 2) if maxs else None
+    lo = sum(d.get("ge5_low_points") or 0 for d in act)
+    hi = sum(d.get("ge5_high_points") or 0 for d in act)
+    out.update(p5_ge_pct_bas=round(100 * lo / tot, 1), p5_ge_pct_haut=round(100 * hi / tot, 1),
+               p5_ge_pct_milieu=round(100 * (tot - lo - hi) / tot, 1), p5_ge_heures_actives=round(tot * 5 / 60, 2))
+    return out
+
+
 def _power_medians(rows, lines, kinds: dict, kva: dict) -> dict:
     """site → puissances médianes mesurées (kW) sur la plage du fichier (lendemain de la date initiale → date finale), depuis les
     faits journaliers Snowflake en base (aucun appel Snowflake) :
@@ -1467,7 +1512,7 @@ def _power_medians(rows, lines, kinds: dict, kva: dict) -> dict:
                       "rect_power_points",
                       "rect_power_median_kw", "rect_power_values_kw", "rect_power_min_kw", "rect_power_max_kw",
                       "rect_power_n_min", "rect_power_n_max", "ac_power_min_kw", "ac_power_max_kw", "ac_power_points",
-                      "ac_power_n_min", "ac_power_n_max", "measured_conso_l")):
+                      "ac_power_n_min", "ac_power_n_max", "measured_conso_l", *GE5_FIELDS)):
         sid = f["site_id"].upper()
         d0, d1 = span.get(sid, (None, None))
         if d0 and d0 < f["date"] <= d1:
@@ -1516,7 +1561,7 @@ def _power_medians(rows, lines, kinds: dict, kva: dict) -> dict:
                     # Grid (décision du 03/12/2026) : moyenne des min / max journaliers des relevés AC > 0, % du temps sur ces relevés
                     **_minmax_jours("p_grid", [f for f in fx.values() if f["ac_active_power_avg_w"] is not None and f["ac_active_power_avg_w"] > 0],
                                     "du compteur AC (Grid)", "ac_power_min_kw", "ac_power_max_kw", "ac_power_n_min", "ac_power_n_max", "ac_power_points"),
-                    "p_ge_kw": ge, "p_ge_jours": len(ge_days), "p_ge_motif": ge_motif,
+                    "p_ge_kw": ge, "p_ge_jours": len(ge_days), "p_ge_motif": ge_motif, **_ge_5min(fx.values()),
                     "p_ge_min_kw": round(min(ge_days), 2) if ge_days else None, "p_ge_max_kw": round(max(ge_days), 2) if ge_days else None,
                     "p_load_dc_kw": round(median(load), 2) if load else None, "p_load_dc_jours": len(load),
                     "p_load_dc_motif": None if load else "aucune donnée AVERAGE_LOAD (load DC) sur la période",
@@ -2175,6 +2220,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
                                          p_rect_dispo_pct=pw.get("p_rect_dispo_pct"), p_rect_source=pw.get("p_rect_source"),
                                          p_rect_motif=pw.get("p_rect_motif"),
                                          p_ge_kw=pw.get("p_ge_kw"), p_ge_jours=pw.get("p_ge_jours"), p_ge_motif=pw.get("p_ge_motif"),
+                                         **{k: pw.get(k) for k in GE5_KEYS},   # méthode 5 min (équipe data), comparaison
                                          p_grid_kw=pw.get("p_grid_kw"), p_grid_jours=pw.get("p_grid_jours"),
                                          # min / max : mêmes valeurs journalières que la médiane (même filtre, même période)
                                          **{k: pw.get(k) for k in ("p_rect_min_kw", "p_rect_max_kw", "p_ge_min_kw", "p_ge_max_kw",
@@ -2548,7 +2594,7 @@ TOTAL_FIELDS = {
                             "compteur_fms_h", "compteur_retenu_h"),
     "estimation_theorique": ("prp_kva", "prp_kw", "tm_dg_on_h", "tm_rectifier_h", "tm_terrain_h", "tm_index_fms_h", "tm_controleur_h",
                              "tm_retenu_h",
-                             "p_rect_kw", "p_ge_kw", "p_grid_kw", "p_load_dc_kw", "p_batt_kw", "p_retenue_kw",
+                             "p_rect_kw", "p_ge_kw", "p_grid_kw", "p_load_dc_kw", "p_batt_kw", "p_retenue_kw", "p5_ge_kw", "tm_ge_status1_h",
                              "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l"),
     "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l"),
     "analyse_mensuelle": ("conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l"),

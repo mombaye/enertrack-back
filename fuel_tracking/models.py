@@ -945,6 +945,18 @@ class FuelSiteDailyFacts(models.Model):
     tracker_runtime_h = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True, help_text="Σ incréments DG_TOTAL_RUNNING_TIME_MINUTES sur intervalles plausibles ÷ 60 (h).")
     tracker_covered_min = models.IntegerField(null=True, blank=True, help_text="Minutes couvertes par des intervalles continus et plausibles.")
     tracker_ge_on_slots = models.IntegerField(null=True, blank=True, help_text="Créneaux 5 min avec incrément compteur > 0.")
+    # Méthode « 5 minutes » de l'équipe data (extraction energy_runtime) : puissance active du GE par pas de 5 min
+    ge5_points = models.IntegerField(null=True, blank=True, help_text="Pas de 5 min reçus (GFMS_DATA_TRACKER_NC).")
+    ge5_active_points = models.IntegerField(null=True, blank=True, help_text="Pas de 5 min avec puissance GE > 0.")
+    ge5_status1_points = models.IntegerField(null=True, blank=True, help_text="Pas de 5 min au statut GE_STATUS = 1 (GE en marche).")
+    ge5_status_points = models.IntegerField(null=True, blank=True, help_text="Pas de 5 min avec un statut GE renseigné.")
+    ge5_low_points = models.IntegerField(null=True, blank=True, help_text="Pas actifs sous le 10e centile du jour.")
+    ge5_high_points = models.IntegerField(null=True, blank=True, help_text="Pas actifs au-dessus du 90e centile du jour.")
+    ge5_p10_kw = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    ge5_median_kw = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    ge5_p90_kw = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
+    ge5_min_kw = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True, help_text="Plus petite puissance GE > 0 du jour.")
+    ge5_max_kw = models.DecimalField(max_digits=12, decimal_places=4, null=True, blank=True)
     tracker_last_ts = models.DateTimeField(null=True, blank=True,
                                            help_text="Dernier horodatage du jour d'une mesure DG_TOTAL_RUNNING_TIME_MINUTES (panel GE) ; "
                                                      "aucune mesure ce jour-là → NULL (carte panel en perte de communication).")

@@ -3494,6 +3494,36 @@ class ComparerEnergyRuntimeTests(SimpleTestCase):
         self.assertIsNone(ag["rect_max_kw"])                           # colonne absente : n.d., jamais 0
 
 
+class Ge5MinTests(SimpleTestCase):
+    """Méthode « 5 minutes » de l'équipe data (energy_runtime) : agrégation sur la période du site."""
+
+    def test_agregation(self):
+        from fuel_tracking.services.stock_initial_sources import _ge_5min
+
+        jours = [dict(ge5_points=288, ge5_active_points=120, ge5_status1_points=118, ge5_status_points=288, ge5_low_points=12,
+                      ge5_high_points=12, ge5_median_kw=20, ge5_min_kw=15, ge5_max_kw=22.3),
+                 dict(ge5_points=288, ge5_active_points=24, ge5_status1_points=24, ge5_status_points=288, ge5_low_points=2,
+                      ge5_high_points=3, ge5_median_kw=16, ge5_min_kw=12, ge5_max_kw=18),
+                 dict(ge5_points=288, ge5_active_points=0, ge5_status1_points=0, ge5_status_points=288, ge5_low_points=0,
+                      ge5_high_points=0, ge5_median_kw=None, ge5_min_kw=None, ge5_max_kw=None)]
+        o = _ge_5min(jours)
+        self.assertEqual((o["p5_ge_kw"], o["p5_ge_min_kw"], o["p5_ge_max_kw"], o["p5_ge_jours"]), (20.0, 12.0, 22.3, 2))
+        self.assertEqual((o["p5_ge_pct_bas"], o["p5_ge_pct_milieu"], o["p5_ge_pct_haut"]), (9.7, 79.9, 10.4))
+        self.assertEqual((o["p5_ge_heures_actives"], o["tm_ge_status1_h"]), (12.0, 11.83))
+
+    def test_panel_sans_mesure_de_puissance(self):
+        from fuel_tracking.services.stock_initial_sources import _ge_5min
+
+        # MBR_1582 du 02 au 06/10 : 288 pas par jour, puissance à 0, 55 pas au statut 1
+        o = _ge_5min([dict(ge5_points=288, ge5_active_points=0, ge5_status1_points=11, ge5_status_points=288)] * 5)
+        self.assertIsNone(o["p5_ge_kw"])                     # jamais 0 kW inventé
+        self.assertIn("ne mesure pas la puissance", o["p5_ge_motif"])
+        self.assertEqual(o["tm_ge_status1_h"], 4.58)
+        o = _ge_5min([])
+        self.assertIn("aucune mesure", o["p5_ge_motif"])
+        self.assertIsNone(o["tm_ge_status1_h"])
+
+
 class StockEstimateTests(SimpleTestCase):
     """ESTIMATION STOCK FUEL (fichier Output App Fuel, colonnes CJ / CK) : valeurs de lignes réelles du fichier d'octobre 2026."""
 

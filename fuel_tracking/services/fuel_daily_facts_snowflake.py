@@ -148,6 +148,33 @@ tracker_last AS (
     SELECT data_id, day, MAX(ts) AS last_ts FROM tracker_iv
     WHERE day >= %(d_start)s AND day <= %(d_end)s GROUP BY data_id, day
 ),
+ge5_pts AS (
+    -- Méthode « 5 minutes » (extraction energy_runtime de l'équipe data) : puissance active du GE par pas de 5 min (kW ;
+    -- valeur au-delà de 1000 lue comme des W), colonne DG_GENSET_TOTAL_INSTANT_POWER_VALUE, sinon
+    -- IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER ; statut GE_STATUS (1 = GE en marche)
+    SELECT ID AS data_id, CAST("TIMESTAMP" AS DATE) AS day, TIME_SLICE("TIMESTAMP", 5, 'MINUTE') AS slot,
+           MAX(COALESCE(IFF(DG_GENSET_TOTAL_INSTANT_POWER_VALUE > 1000, DG_GENSET_TOTAL_INSTANT_POWER_VALUE / 1000.0,
+                            NULLIF(DG_GENSET_TOTAL_INSTANT_POWER_VALUE, 0)),
+                        IFF(IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER > 1000, IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER / 1000.0,
+                            IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER))) AS p_kw,
+           MAX(TRY_TO_NUMBER(TO_VARCHAR(GE_STATUS))) AS st
+    FROM {prod}.GFMS_DATA_TRACKER_NC
+    WHERE "TIMESTAMP" >= %(d_start)s::TIMESTAMP_NTZ AND "TIMESTAMP" < DATEADD('day', 1, %(d_end)s::TIMESTAMP_NTZ)
+      AND ID IN ({ids})
+    GROUP BY 1, 2, 3
+),
+ge5_thr AS (
+    SELECT data_id, day, PERCENTILE_CONT(0.1) WITHIN GROUP (ORDER BY p_kw) AS p10, MEDIAN(p_kw) AS med,
+           PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY p_kw) AS p90, MIN(p_kw) AS mn, MAX(p_kw) AS mx
+    FROM ge5_pts WHERE p_kw > 0 GROUP BY data_id, day
+),
+ge5_daily AS (
+    SELECT p.data_id, p.day, COUNT(*) AS n_pts, COUNT_IF(p.p_kw > 0) AS n_act, COUNT_IF(p.st = 1) AS n_st1,
+           COUNT_IF(p.st IS NOT NULL) AS n_st, COUNT_IF(p.p_kw > 0 AND p.p_kw < t.p10) AS n_low, COUNT_IF(p.p_kw > t.p90) AS n_high,
+           MAX(t.p10) AS p10, MAX(t.med) AS med, MAX(t.p90) AS p90, MAX(t.mn) AS mn, MAX(t.mx) AS mx
+    FROM ge5_pts p LEFT JOIN ge5_thr t ON t.data_id = p.data_id AND t.day = p.day
+    GROUP BY p.data_id, p.day
+),
 rect_slots AS (
     SELECT ID AS data_id, TIME_SLICE("TIMESTAMP", 5, 'MINUTE') AS slot,
            AVG(P_DC) / %(p_dc_div)s AS p_dc_kw,
@@ -276,6 +303,7 @@ universe AS (
     SELECT data_id, day FROM genset
     UNION SELECT data_id, day FROM tracker_daily
     UNION SELECT data_id, day FROM tracker_last
+    UNION SELECT data_id, day FROM ge5_daily
     UNION SELECT data_id, day FROM rect_daily
     UNION SELECT data_id, day FROM ac
     UNION SELECT data_id, day FROM fuel
@@ -296,7 +324,8 @@ SELECT u.data_id, u.day,
        rp.rect_power_points, rp.rect_power_median_kw, rp.rect_power_values,
        rp.rect_power_min_kw, rp.rect_power_max_kw, rp.rect_power_n_min, rp.rect_power_n_max,
        apd.ac_min, apd.ac_max, apd.ac_pts, apd.ac_n_min, apd.ac_n_max,
-       tl.last_ts
+       tl.last_ts,
+       g5.n_pts, g5.n_act, g5.n_st1, g5.n_st, g5.n_low, g5.n_high, g5.p10, g5.med, g5.p90, g5.mn, g5.mx
 FROM universe u
 LEFT JOIN genset g ON g.data_id = u.data_id AND g.day = u.day
 LEFT JOIN tracker_daily td ON td.data_id = u.data_id AND td.day = u.day
@@ -309,6 +338,7 @@ LEFT JOIN batt_daily bd ON bd.data_id = u.data_id AND bd.day = u.day
 LEFT JOIN rect_power_daily rp ON rp.data_id = u.data_id AND rp.day = u.day
 LEFT JOIN ac_power_daily apd ON apd.data_id = u.data_id AND apd.day = u.day
 LEFT JOIN tracker_last tl ON tl.data_id = u.data_id AND tl.day = u.day
+LEFT JOIN ge5_daily g5 ON g5.data_id = u.data_id AND g5.day = u.day
 """
 
 
@@ -324,6 +354,12 @@ tracker_on_slots AS (
 ),
 tracker_last AS (
     SELECT NULL::NUMBER AS data_id, NULL::DATE AS day, NULL::TIMESTAMP_NTZ AS last_ts WHERE FALSE
+),
+ge5_daily AS (
+    SELECT NULL::NUMBER AS data_id, NULL::DATE AS day, NULL::NUMBER AS n_pts, NULL::NUMBER AS n_act, NULL::NUMBER AS n_st1,
+           NULL::NUMBER AS n_st, NULL::NUMBER AS n_low, NULL::NUMBER AS n_high, NULL::FLOAT AS p10, NULL::FLOAT AS med,
+           NULL::FLOAT AS p90, NULL::FLOAT AS mn, NULL::FLOAT AS mx
+    WHERE FALSE
 ),
 """
 
@@ -383,7 +419,8 @@ def fetch_daily_facts(data_ids: list[int], d_start: date, d_end: date, country: 
                  ac_w, ac_energy, ac_points, measured_l, raw_points, total_h, fms_level,
                  load_w, charge_ah, discharge_ah, b_pts, b_pos, b_i, b_v, b_kw, b_vals,
                  rect_pts, rect_med, rect_vals, rect_min, rect_max, rect_n_min, rect_n_max,
-                 ac_min, ac_max, ac_pts, ac_n_min, ac_n_max, last_ts) in cur.fetchall():
+                 ac_min, ac_max, ac_pts, ac_n_min, ac_n_max, last_ts,
+                 g5_pts, g5_act, g5_st1, g5_st, g5_low, g5_high, g5_p10, g5_med, g5_p90, g5_mn, g5_mx) in cur.fetchall():
                 rows.append({
                     "data_id": int(data_id), "date": day,
                     "dse_runtime_h": _dec(dse_h), "dg_on_runtime_h": _dec(dg_on_h), "dg_production_kwh": _dec(prod_kwh),
@@ -417,6 +454,11 @@ def fetch_daily_facts(data_ids: list[int], d_start: date, d_end: date, country: 
                     "ac_power_n_min": int(ac_n_min) if ac_n_min is not None else None,
                     "ac_power_n_max": int(ac_n_max) if ac_n_max is not None else None,
                     "tracker_last_ts": _aware(last_ts),
+                    **{k: int(v) if v is not None else None for k, v in (
+                        ("ge5_points", g5_pts), ("ge5_active_points", g5_act), ("ge5_status1_points", g5_st1),
+                        ("ge5_status_points", g5_st), ("ge5_low_points", g5_low), ("ge5_high_points", g5_high))},
+                    "ge5_p10_kw": _dec(g5_p10), "ge5_median_kw": _dec(g5_med), "ge5_p90_kw": _dec(g5_p90),
+                    "ge5_min_kw": _dec(g5_mn), "ge5_max_kw": _dec(g5_mx),
                 })
     finally:
         conn.close()
