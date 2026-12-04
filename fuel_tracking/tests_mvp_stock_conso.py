@@ -3463,6 +3463,37 @@ class PanelIndexFigeTests(TestCase):
         self.assertEqual((v["index_h"], v["index_fige"]), (1035.0, True))
 
 
+class ComparerEnergyRuntimeTests(SimpleTestCase):
+    """Audit extraction energy_runtime (équipe data) : lecture du fichier et agrégation sur la période du site."""
+
+    def test_lecture_et_agregation(self):
+        import os
+        import tempfile
+
+        from fuel_tracking.management.commands import comparer_energy_runtime as C
+
+        head = ("COUNTRY\tSITE_ID\tLOCAL_DATE\tGE_STATUS_1_RUNTIME_HOURS\tGE_ACTIVE_POWER_HOURS\tGE_REPORTED_ENERGY_KWH\tGE_MAX_POWER_KW\t"
+                "GE_MIN_POSITIVE_POWER_KW\tGE_MEDIAN_ACTIVE_POWER_KW\tGE_LOW_POWER_DURATION_HOURS\tGE_MIDDLE_POWER_DURATION_HOURS\t"
+                "GE_HIGH_POWER_DURATION_HOURS")
+        lignes = ["energy_runtime — Senegal — octobre26", "", head,
+                  "Senegal\tMBR_1582\t2026-10-02\t10\t10\t200\t22\t15\t20\t1\t8\t1",
+                  "Senegal\tMBR_1582\t2026-10-03\t2\t2\t30\t18\t12\t16\t0.2\t1.6\t0.2",
+                  "Senegal\tMBR_1582\t2026-10-04\t0\t0\t0\t\t\t\t0\t0\t0"]
+        fd, path = tempfile.mkstemp(suffix=".csv")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lignes))
+        try:
+            rows = list(C.read_rows(path))
+        finally:
+            os.remove(path)
+        self.assertEqual([r["LOCAL_DATE"] for r in rows], ["2026-10-02", "2026-10-03", "2026-10-04"])
+        ag = C.aggregate([{k: C._num(r.get(k)) for k in C.NUM} for r in rows])
+        self.assertEqual((ag["ge_status1_h"], ag["ge_kwh"], ag["ge_max_kw"], ag["ge_min_kw"]), (12.0, 230.0, 22.0, 12.0))
+        self.assertEqual(ag["ge_mediane_kw"], 20.0)                    # médiane pondérée par les heures actives (10 h à 20 kW)
+        self.assertEqual((ag["ge_pct_bas"], ag["ge_pct_milieu"], ag["ge_pct_haut"]), (10.0, 80.0, 10.0))
+        self.assertIsNone(ag["rect_max_kw"])                           # colonne absente : n.d., jamais 0
+
+
 class StockEstimateTests(SimpleTestCase):
     """ESTIMATION STOCK FUEL (fichier Output App Fuel, colonnes CJ / CK) : valeurs de lignes réelles du fichier d'octobre 2026."""
 
