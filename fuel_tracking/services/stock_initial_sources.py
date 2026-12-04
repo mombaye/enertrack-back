@@ -450,6 +450,19 @@ def _level_ok(litres, cm) -> float | None:
     return v
 
 
+def _apres_mesure(m: dict, avant: float | None, qte: float | None) -> bool:
+    """Le niveau APRÈS d'un ticket de refueling est-il une mesure du technicien à la clôture ? Non quand il vient de la demande
+    (champ lu hors de l'opération, cf. field_sources) ou quand, sans hauteur en cm, il vaut exactement niveau avant +
+    quantité (valeur recopiée / calculée, pas lue sur la jauge)."""
+    src = str(((m.get("field_sources") or {}).get("level_after_l") or (m.get("field_sources") or {}).get("level_after") or "")).lower()
+    if src.startswith("request"):
+        return False
+    a = _f(m.get("tank_level_after_l"))
+    if m.get("tank_level_after_cm") is None and a is not None and avant is not None and qte is not None and abs(a - (avant + qte)) < 0.5:
+        return False
+    return True
+
+
 def refuel_readings(movs) -> dict:
     """Mouvements ENOC qualifiés (dicts) → (site, jour) → relevés de refueling :
       - niveau / compteur AVANT, à l'heure de création de la demande ;
@@ -492,8 +505,18 @@ def refuel_readings(movs) -> dict:
                                                      "niveau après écarté"), **base)
                 apres = None
             cpt_apres = hm(m.get("generator_hourmeter_after_h"))
+            # Ticket clôturé SANS niveau après mesuré par le technicien (règle du 04/12/2026, ex. SUIVI-2610-0095 STL_0633 :
+            # « demande terminée avant la mise en place de la clôture détaillée ») : niveau après absent, ou recopié de la
+            # demande (avant + quantité, sans hauteur en cm) → seulement une estimation ; le relevé de terrain passe devant.
+            # (un niveau après mesuré mais incohérent, écarté ci-dessus, ne donne pas d'estimation : on ne sait pas qui se trompe)
+            q_est = qty if qty is not None else _f(m.get("approved_quantity_l"))
+            sans_mesure = _level_ok(m.get("tank_level_after_l"), m.get("tank_level_after_cm")) is None
+            if apres is not None and not _apres_mesure(m, avant, q_est):
+                apres, sans_mesure = None, True
             if apres is not None or cpt_apres is not None:
                 put(site, t_op, type="apres", litres=apres, compteur=cpt_apres, quantite_l=qty, **base)
+            if apres is None and sans_mesure and avant is not None and q_est is not None:
+                put(site, t_op, type="apres_estime", litres=round(avant + q_est, 3), compteur=None, quantite_l=q_est, cloture=True, **base)
         elif str(m.get("raw_status") or "").lower() in REFUEL_APPROVED and avant is not None and _f(m.get("approved_quantity_l")) is not None:
             appr = _f(m.get("approved_quantity_l"))
             put(site, loc(m.get("planned_at") or m.get("approved_at")), type="apres_estime", litres=round(avant + appr, 3), compteur=None,
@@ -522,7 +545,7 @@ def _refuel_readings(pairs) -> dict:
             .values("id", "site_id_resolved", "enoc_reference", "type_family", "raw_status", "requested_at", "actual_operation_at",
                     "planned_at", "approved_at", "tank_level_before_l", "tank_level_before_cm", "tank_level_after_l",
                     "tank_level_after_cm", "actual_quantity_l", "approved_quantity_l", "generator_hourmeter_before_h",
-                    "generator_hourmeter_after_h"))
+                    "generator_hourmeter_after_h", "field_sources"))
     return {k: v for k, v in refuel_readings(movs).items() if k in pairs}
 
 
@@ -533,7 +556,8 @@ def enoc_reading(guard: dict | None, refuels: list | None) -> dict:
     cands = [x for x in (refuels or []) if x.get("type") != "ecarte"]
     if guard and (guard.get("litres") is not None or guard.get("compteur") is not None):
         cands.append({"type": "gardien", "heure": guard.get("heure"), "litres": guard.get("litres"), "compteur": guard.get("compteur")})
-    key = lambda x: x.get("heure") or ""  # noqa: E731
+    # même heure : le niveau APRÈS le refueling (mesuré ou estimé) passe après le niveau AVANT de la même opération
+    key = lambda x: (x.get("heure") or "", x.get("type") in ("apres", "apres_estime"))  # noqa: E731
     lit = max((x for x in cands if x.get("litres") is not None), key=key, default=None)
     cpt = max((x for x in cands if x.get("compteur") is not None), key=key, default=None)
     label = lambda x: (SRC_GUARD if x["type"] == "gardien" else SRC_REFUEL) if x else None  # noqa: E731
@@ -569,7 +593,7 @@ def refuel_double_count(r: dict, counted: dict) -> None:
                      "motif": (f"{x.get('ref')} : {abs(delta):g} L déjà compris dans le stock initial (niveau après refueling) : retiré "
                                "des entrées de la période") if delta < 0 else
                               (f"{x.get('ref')} : {delta:g} L compris dans le stock final (niveau après refueling"
-                               f"{', estimé non clôturé' if x.get('type') == 'apres_estime' else ''}) : ajouté aux entrées de la période")})
+                               f"{(', estimé clôturé sans niveau après' if x.get('cloture') else ', estimé non clôturé') if x.get('type') == 'apres_estime' else ''}) : ajouté aux entrées de la période")})
     rv["corrections_refueling"] = corr or None
 
 
@@ -2463,8 +2487,9 @@ def enoc_litres_retenables(g: dict, terrain) -> tuple[float | None, str | None]:
     Retourne (litres ENOC à retenir, raison quand l'estimation ENOC est écartée)."""
     x = (g or {}).get("releve") or {}
     if x.get("type") == "apres_estime" and terrain is not None:
-        return None, (f"ticket ENOC {x.get('ref') or ''} sans niveau après livraison : estimation {g.get('litres'):g} L "
-                      "(niveau avant + quantité approuvée) écartée, relevé de terrain retenu").replace("  ", " ")
+        quoi = "clôturé sans niveau après mesuré" if x.get("cloture") else "sans niveau après livraison"
+        return None, (f"ticket ENOC {x.get('ref') or ''} {quoi} : estimation {g.get('litres'):g} L "
+                      "(niveau avant + quantité) écartée, relevé de terrain retenu").replace("  ", " ")
     return (g or {}).get("litres"), None
 
 

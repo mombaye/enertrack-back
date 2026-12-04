@@ -3834,6 +3834,29 @@ class EnocReadingRefuelTests(SimpleTestCase):
         g = S.enoc_reading(None, S.refuel_readings([clos])[("STL_0982", d)])
         self.assertEqual(S.enoc_litres_retenables(g, 477.0), (248.0, None))
 
+    def test_ticket_cloture_sans_niveau_apres_terrain_prioritaire(self):
+        """SUIVI-2610-0095 (STL_0633) : ticket « Terminée », niveau avant 20 L / 1 cm, 100 L approuvés, clôture non détaillée
+        (aucun niveau après mesuré). Règle du 04/12/2026 : estimation 120 L seulement ; le relevé de terrain (1 312 L) passe devant."""
+        from fuel_tracking.services import stock_initial_sources as S
+
+        d = date(2026, 10, 2)
+        base = self.mov(site_id_resolved="STL_0633", enoc_reference="SUIVI-2610-0095", raw_status="done",
+                        requested_at=datetime(2026, 10, 2, 0, 0), actual_operation_at=datetime(2026, 10, 2, 0, 0),
+                        tank_level_before_l=20, tank_level_before_cm=1, approved_quantity_l=100, generator_hourmeter_before_h=1615.57)
+        for cas in (base,                                                                # aucun niveau après
+                    {**base, "tank_level_after_l": 120, "actual_quantity_l": 100},       # niveau après = avant + quantité, sans cm
+                    {**base, "tank_level_after_l": 118, "field_sources": {"level_after_l": "request.level_after_liters"}}):  # lu dans la demande
+            g = S.enoc_reading(None, S.refuel_readings([cas])[("STL_0633", d)])
+            self.assertEqual((g["litres"], g["releve"]["type"]), (120.0 if cas.get("tank_level_after_l") != 118 else 120.0, "apres_estime"))
+            lit, motif = S.enoc_litres_retenables(g, 1312.0)
+            self.assertIsNone(lit)
+            self.assertIn("clôturé sans niveau après mesuré", motif)
+            self.assertEqual(S.enoc_litres_retenables(g, None)[0], 120.0)               # pas de terrain : estimation gardée
+        # niveau après mesuré à la jauge (hauteur en cm) : ENOC reste prioritaire
+        mes = {**base, "tank_level_after_l": 120, "tank_level_after_cm": 15, "actual_quantity_l": 100}
+        g = S.enoc_reading(None, S.refuel_readings([mes])[("STL_0633", d)])
+        self.assertEqual((g["releve"]["type"], S.enoc_litres_retenables(g, 1312.0)), ("apres", (120.0, None)))
+
     def test_plus_recent_entre_gardien_et_refueling(self):
         from fuel_tracking.services import stock_initial_sources as S
 
