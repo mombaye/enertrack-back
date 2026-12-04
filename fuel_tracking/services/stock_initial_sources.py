@@ -2431,7 +2431,8 @@ def terrain_runtime(ini_fichier, fin_fichier, ini_enoc, fin_enoc, jours) -> tupl
         if b < a:
             motif = motif or f"compteur final ({b:g} h) inférieur au compteur initial ({a:g} h) — {src}"
         elif jours and b - a > 24 * jours:
-            motif = motif or f"écart des compteurs incohérent ({b - a:.0f} h sur {jours} jours) — {src}"
+            motif = motif or (f"écart des compteurs incohérent ({b - a:.0f} h sur {jours} jours : initial {a:g} h, final {b:g} h) — "
+                              f"{src}")
         else:
             return round(b - a, 2), None, src
     if motif is None and any(_f(x[0]) is not None for x in (ini_fichier, fin_fichier, ini_enoc, fin_enoc)):
