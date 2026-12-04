@@ -195,6 +195,43 @@ def _snapshot_levels(pairs) -> dict:
     return {k: _f(next(iter(v))) for k, v in out.items() if len(v) == 1}   # valeurs contradictoires : aucune
 
 
+# Index compteur panel GE figé (décision du 04/12/2026) : une carte panel en perte de communication garde la même valeur
+# d'index ; GENSET_REPORT recopie alors ce dernier index les jours suivants. L'index du jour du relevé n'est retenu que si
+# le panel a envoyé au moins une mesure CE jour-là (dernier horodatage GFMS_DATA_TRACKER_NC du jour du relevé).
+PANEL_LOOKBACK_JOURS = 90
+
+
+def panel_freshness(pairs) -> dict:
+    """(site, jour) → {"index_dernier_ts": ISO | None, "index_fige": bool | None, "index_fige_motif": str | None}.
+    - une mesure panel ce jour-là → index_fige False ;
+    - dernière mesure AVANT le jour du relevé → index_fige True + motif (date et heure de la dernière mesure) ;
+    - aucune mesure panel du site sur les PANEL_LOOKBACK_JOURS jours → index_fige None (contrôle impossible, index gardé)."""
+    from fuel_tracking.models import FuelSiteDailyFacts as F
+
+    if not pairs:
+        return {}
+    days = [d for _, d in pairs]
+    last: dict[str, list] = {}
+    for sid, ts in (F.objects.filter(site_id__in={s for s, _ in pairs}, tracker_last_ts__isnull=False,
+                                     date__gte=min(days) - timedelta(days=PANEL_LOOKBACK_JOURS), date__lte=max(days))
+                    .values_list("site_id", "tracker_last_ts")):
+        last.setdefault(sid, []).append(ts)
+    out = {}
+    for sid, d in pairs:
+        tss = [t for t in last.get(sid, []) if t.date() <= d]
+        if not tss:
+            out[(sid, d)] = {"index_dernier_ts": None, "index_fige": None,
+                             "index_fige_motif": f"aucune mesure du panel GE sur les {PANEL_LOOKBACK_JOURS} jours précédents : "
+                                                 "perte de communication non vérifiable"}
+            continue
+        t = max(tss)
+        fige = t.date() < d
+        out[(sid, d)] = {"index_dernier_ts": t.isoformat(), "index_fige": fige,
+                         "index_fige_motif": (f"index compteur panel GE figé : dernière mesure reçue le {t:%d/%m/%Y à %H:%M}, relevé du "
+                                              f"{d:%d/%m/%Y} (carte panel en perte de communication)") if fige else None}
+    return out
+
+
 def _fetch_snowflake(pairs) -> tuple[dict, str | None]:
     """(site, jour) → {"niveau_l", "index_h"} lus dans NOTRE base : faits journaliers copiés depuis Snowflake par la synchro
     horaire (VW_FUEL_REPORT, GENSET_REPORT). Aucun appel Snowflake ici : réponse en quelques millisecondes.
@@ -226,6 +263,8 @@ def _fetch_snowflake(pairs) -> tuple[dict, str | None]:
     for k, lvl in _snapshot_levels(pairs).items():
         if "niveau_l" not in out.get(k, {}):
             out.setdefault(k, {})["niveau_l"] = lvl
+    for k, v in panel_freshness({k for k, x in out.items() if x.get("index_h") is not None}).items():
+        out[k].update(v)
     # Jour « pas encore synchronisé » = AUCUN site n'a de faits ce jour-là (et non : le site affiché n'en a pas — un site
     # sans GE dans l'inventaire Snowflake n'a jamais de faits, ce n'est pas un retard de synchro). La synchro de ces jours
     # est lancée automatiquement en tâche de fond (voir missing_fact_days / warm_cache).
@@ -2037,6 +2076,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         g = enoc_reading(guards.get((r["site_id"], d)), refuels.get((r["site_id"], d))) if d else {}
         p = sf.get((r["site_id"], d), {}) if d else {}
         fms, idx = p.get("niveau_l"), p.get("index_h")
+        idx_ok = idx if p.get("index_fige") is not True else None   # index figé (lost-comm) : affiché, jamais retenu
         ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None or idx is not None, statuts)
         # ordre : Fuel Sensor FMS (si fiable) → relevé ENOC (gardien / refueling) → relevé de terrain (absent en période personnalisée)
         enoc_i, enoc_motif_i = enoc_litres_retenables(g, terrain)
@@ -2044,11 +2084,13 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         line = (lines.get(r["site_id"]) or {}).get("ini") or {}
         cpt_terrain = _f(line.get("compteur_terrain_initial_h"))
         # ordre : Index Compteur FMS (si fiable) → Société de gardiennage → relevé de terrain du fichier de clôture
-        cpt, csrc = _first_of((idx if ok_i else None, SRC_INDEX_FMS), (g.get("compteur"), g.get("source_compteur")),
+        cpt, csrc = _first_of((idx_ok if ok_i else None, SRC_INDEX_FMS), (g.get("compteur"), g.get("source_compteur")),
                               (cpt_terrain, SRC_TERRAIN))
         r["stock_initial_sources"] = {
             "date": d.isoformat() if d else None, "terrain_l": terrain, "gardiennage_l": g.get("litres"), "fms_l": fms,
             "retenue_l": retenue, "source": src, "compteur_terrain_h": cpt_terrain, "compteur_gardiennage_h": g.get("compteur"), "compteur_fms_h": idx,
+            "compteur_fms_dernier_ts": p.get("index_dernier_ts"), "compteur_fms_fige": p.get("index_fige"),
+            "compteur_fms_motif": p.get("index_fige_motif"),
             "compteur_retenu_h": cpt, "source_compteur": csrc, "releve_enoc": _releve_detail(g), "fms_ecarte_motif": ecart_i,
             "enoc_ecarte_motif": enoc_motif_i if src == SRC_TERRAIN else None,
             **_fiab_fields(fiab, r["site_id"], d),
@@ -2127,12 +2169,15 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         enoc_f, enoc_motif_f = enoc_litres_retenables(gf, terrain_f)
         ret_f, src_f = _first_of((pf.get("niveau_l") if ok_f else None, SRC_FMS), (enoc_f, gf.get("source")),
                                  (terrain_f, SRC_TERRAIN))
-        cpt_f, csrc_f = _first_of((pf.get("index_h") if ok_f else None, SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),
+        idx_f_ok = pf.get("index_h") if pf.get("index_fige") is not True else None   # index figé (lost-comm) : jamais retenu
+        cpt_f, csrc_f = _first_of((idx_f_ok if ok_f else None, SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),
                                   (cpt_terrain_f, SRC_TERRAIN))
         r["stock_final_sources"] = {
             "date": df.isoformat() if df else None, "terrain_l": terrain_f, "gardiennage_l": gf.get("litres"), "fms_l": pf.get("niveau_l"),
             "retenue_l": ret_f, "source": src_f, "compteur_terrain_h": cpt_terrain_f, "compteur_gardiennage_h": gf.get("compteur"),
             "compteur_fms_h": pf.get("index_h"), "compteur_retenu_h": cpt_f, "source_compteur": csrc_f,
+            "compteur_fms_dernier_ts": pf.get("index_dernier_ts"), "compteur_fms_fige": pf.get("index_fige"),
+            "compteur_fms_motif": pf.get("index_fige_motif"),
             "releve_enoc": _releve_detail(gf), "fms_ecarte_motif": ecart_f,
             "enoc_ecarte_motif": enoc_motif_f if src_f == SRC_TERRAIN else None,
             **_fiab_fields(fiab, r["site_id"], df),
@@ -2144,6 +2189,12 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         r["estimation_theorique"]["tm_index_fms_motif"] = (None if fi is not None and ff is not None and ff >= fi else
                                                          "relevé FMS initial ou final absent" if (fi is None) != (ff is None) else
                                                          f"compteur FMS final ({ff:g} h) inférieur à l'initial ({fi:g} h)" if fi is not None and ff is not None else None)
+        # Index panel figé (lost-comm) à l'une des deux dates : temps de marche Index FMS n.d., raison au survol (décision du 04/12/2026)
+        figes = [m for m in (r["stock_initial_sources"].get("compteur_fms_motif") if r["stock_initial_sources"].get("compteur_fms_fige") else None,
+                             pf.get("index_fige_motif") if pf.get("index_fige") else None) if m]
+        if figes and r["estimation_theorique"]["tm_index_fms_h"] is not None:
+            r["estimation_theorique"]["tm_index_fms_h"] = None
+            r["estimation_theorique"]["tm_index_fms_motif"] = " ; ".join(figes)
         # Temps de marche GE (relevé de terrain), décision du 04/12/2026 : les relevés d'index compteur faits SUR SITE passent avant
         # l'alarme day_dg_on. Fichier de clôture d'abord ; à défaut, relevé visuel du compteur saisi dans ENOC (gardien / refueling).
         h_t, m_t, src_t = terrain_runtime(

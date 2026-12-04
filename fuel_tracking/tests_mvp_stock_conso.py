@@ -1284,7 +1284,9 @@ class FmsFromDailyFactsTests(MvpBase):
         with mock.patch("fuel_tracking.services.fuel_daily_facts_snowflake._connect", side_effect=AssertionError("Snowflake appelé")):
             vals, err = S._snowflake_points({("S_1", d), ("S_2", d), ("S_3", d)})
         self.assertIsNone(err)
-        self.assertEqual(vals, {("S_1", d): {"niveau_l": 634.6, "index_h": 502.48}, ("S_3", d): {"index_h": 10.0}})
+        self.assertEqual({k: {c: x for c, x in v.items() if c in ("niveau_l", "index_h")} for k, v in vals.items()},   # champs du contrôle panel (index figé) à part
+                         {("S_1", d): {"niveau_l": 634.6, "index_h": 502.48}, ("S_3", d): {"index_h": 10.0}})
+        self.assertIsNone(vals[("S_1", d)]["index_fige"])   # aucune mesure panel : contrôle impossible, index gardé
 
     def test_day_not_synced_yet_is_reported_and_sync_requested(self):
         from datetime import date
@@ -1322,7 +1324,7 @@ class FmsFromDailyFactsTests(MvpBase):
         self._fact(1, "S_1", d, None, 7)
         SNAP.objects.create(site_id="S_1", snapshot_year=2026, snapshot_month=9, stock_snowflake_l=Decimal("640.5"), stock_snowflake_date=d)
         vals, _ = S._snowflake_points({("S_1", d)})
-        self.assertEqual(vals[("S_1", d)], {"niveau_l": 640.5, "index_h": 7.0})
+        self.assertEqual({c: x for c, x in vals[("S_1", d)].items() if c in ("niveau_l", "index_h")}, {"niveau_l": 640.5, "index_h": 7.0})
 
     def test_sync_query_reads_level_and_counter(self):
         from fuel_tracking.services.fuel_daily_facts_snowflake import build_daily_facts_sql
@@ -3414,6 +3416,51 @@ class TerrainRuntimeEnocTests(SimpleTestCase):
         self.assertIn("incohérent", m)
         self.assertEqual(T((None, F), (None, F), (None, E), (None, E), 30), (None, None, None))
         self.assertIn("absent", T((100, F), (None, F), (None, E), (None, E), 30)[1])
+
+
+class PanelIndexFigeTests(TestCase):
+    """Index compteur panel GE figé : carte panel en perte de communication (décision du 04/12/2026)."""
+
+    def _fact(self, d, ts=None, h=None, site="KLK_0497"):
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+
+        F.objects.create(country="Senegal", data_id=1, site_id=site, date=d, tracker_last_ts=ts, dg_total_running_h=h)
+
+    def test_derniere_mesure_avant_le_releve(self):
+        from datetime import datetime, timezone as tz
+
+        from fuel_tracking.services.stock_initial_sources import panel_freshness
+
+        # mesures jusqu'au 21/10 14:05, puis plus rien ; GENSET_REPORT recopie 1 035 h jusqu'au 25/10 (jour du relevé)
+        self._fact(date(2026, 10, 20), datetime(2026, 10, 20, 23, 55, tzinfo=tz.utc), 1030)
+        self._fact(date(2026, 10, 21), datetime(2026, 10, 21, 14, 5, tzinfo=tz.utc), 1035)
+        for j in (22, 23, 24, 25):
+            self._fact(date(2026, 10, j), None, 1035)
+        o = panel_freshness({("KLK_0497", date(2026, 10, 25))})[("KLK_0497", date(2026, 10, 25))]
+        self.assertTrue(o["index_fige"])
+        self.assertIn("dernière mesure reçue le 21/10/2026 à 14:05, relevé du 25/10/2026", o["index_fige_motif"])
+        # le 21/10 lui-même : mesure du jour → index valable
+        o = panel_freshness({("KLK_0497", date(2026, 10, 21))})[("KLK_0497", date(2026, 10, 21))]
+        self.assertEqual((o["index_fige"], o["index_fige_motif"]), (False, None))
+
+    def test_sans_mesure_panel_controle_impossible(self):
+        from fuel_tracking.services.stock_initial_sources import panel_freshness
+
+        self._fact(date(2026, 10, 25), None, 1035, site="ORG_0176")
+        o = panel_freshness({("ORG_0176", date(2026, 10, 25))})[("ORG_0176", date(2026, 10, 25))]
+        self.assertIsNone(o["index_fige"])   # jamais « figé » par défaut : index gardé, raison affichée
+        self.assertIn("non vérifiable", o["index_fige_motif"])
+
+    def test_index_fige_non_retenu_dans_le_releve(self):
+        from datetime import datetime, timezone as tz
+
+        from fuel_tracking.services.stock_initial_sources import _fetch_snowflake
+
+        self._fact(date(2026, 10, 21), datetime(2026, 10, 21, 14, 5, tzinfo=tz.utc), 1035)
+        self._fact(date(2026, 10, 25), None, 1035)
+        out, _ = _fetch_snowflake({("KLK_0497", date(2026, 10, 25))})
+        v = out[("KLK_0497", date(2026, 10, 25))]
+        self.assertEqual((v["index_h"], v["index_fige"]), (1035.0, True))
 
 
 class StockEstimateTests(SimpleTestCase):

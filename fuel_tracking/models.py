@@ -945,6 +945,9 @@ class FuelSiteDailyFacts(models.Model):
     tracker_runtime_h = models.DecimalField(max_digits=10, decimal_places=4, null=True, blank=True, help_text="Σ incréments DG_TOTAL_RUNNING_TIME_MINUTES sur intervalles plausibles ÷ 60 (h).")
     tracker_covered_min = models.IntegerField(null=True, blank=True, help_text="Minutes couvertes par des intervalles continus et plausibles.")
     tracker_ge_on_slots = models.IntegerField(null=True, blank=True, help_text="Créneaux 5 min avec incrément compteur > 0.")
+    tracker_last_ts = models.DateTimeField(null=True, blank=True,
+                                           help_text="Dernier horodatage du jour d'une mesure DG_TOTAL_RUNNING_TIME_MINUTES (panel GE) ; "
+                                                     "aucune mesure ce jour-là → NULL (carte panel en perte de communication).")
 
     # RECTIFIER_EFFICIENCY_STATUS — agrégé par créneaux de 5 minutes
     rectifier_slots = models.IntegerField(null=True, blank=True)

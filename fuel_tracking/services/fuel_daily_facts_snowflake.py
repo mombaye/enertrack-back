@@ -61,6 +61,15 @@ def _dec(v):
     return None if v is None else Decimal(str(v))
 
 
+def _aware(ts):
+    """Horodatage Snowflake TIMESTAMP_NTZ (heure de Dakar = UTC) → datetime aware UTC ; None si absent."""
+    if ts is None:
+        return None
+    from datetime import timezone as dt_tz
+
+    return ts if ts.tzinfo else ts.replace(tzinfo=dt_tz.utc)
+
+
 def _values(v) -> list[float] | None:
     """ARRAY Snowflake (texte JSON côté connecteur) → liste de float ; None si absent."""
     if v is None:
@@ -133,6 +142,11 @@ tracker_daily AS (
 ),
 tracker_on_slots AS (
     SELECT DISTINCT data_id, TIME_SLICE(ts, 5, 'MINUTE') AS slot FROM tracker_ok WHERE delta_min > 0
+),
+tracker_last AS (
+    -- Dernière mesure du compteur panel GE reçue chaque jour (perte de communication : aucune ligne, l'index n'avance plus)
+    SELECT data_id, day, MAX(ts) AS last_ts FROM tracker_iv
+    WHERE day >= %(d_start)s AND day <= %(d_end)s GROUP BY data_id, day
 ),
 rect_slots AS (
     SELECT ID AS data_id, TIME_SLICE("TIMESTAMP", 5, 'MINUTE') AS slot,
@@ -261,6 +275,7 @@ rect_power_daily AS (
 universe AS (
     SELECT data_id, day FROM genset
     UNION SELECT data_id, day FROM tracker_daily
+    UNION SELECT data_id, day FROM tracker_last
     UNION SELECT data_id, day FROM rect_daily
     UNION SELECT data_id, day FROM ac
     UNION SELECT data_id, day FROM fuel
@@ -280,7 +295,8 @@ SELECT u.data_id, u.day,
        bd.batt_kw_med, bd.batt_values,
        rp.rect_power_points, rp.rect_power_median_kw, rp.rect_power_values,
        rp.rect_power_min_kw, rp.rect_power_max_kw, rp.rect_power_n_min, rp.rect_power_n_max,
-       apd.ac_min, apd.ac_max, apd.ac_pts, apd.ac_n_min, apd.ac_n_max
+       apd.ac_min, apd.ac_max, apd.ac_pts, apd.ac_n_min, apd.ac_n_max,
+       tl.last_ts
 FROM universe u
 LEFT JOIN genset g ON g.data_id = u.data_id AND g.day = u.day
 LEFT JOIN tracker_daily td ON td.data_id = u.data_id AND td.day = u.day
@@ -292,6 +308,7 @@ LEFT JOIN battery b ON b.data_id = u.data_id AND b.day = u.day
 LEFT JOIN batt_daily bd ON bd.data_id = u.data_id AND bd.day = u.day
 LEFT JOIN rect_power_daily rp ON rp.data_id = u.data_id AND rp.day = u.day
 LEFT JOIN ac_power_daily apd ON apd.data_id = u.data_id AND apd.day = u.day
+LEFT JOIN tracker_last tl ON tl.data_id = u.data_id AND tl.day = u.day
 """
 
 
@@ -304,6 +321,9 @@ NO_TRACKER_CTES = """tracker_daily AS (
 ),
 tracker_on_slots AS (
     SELECT NULL::NUMBER AS data_id, NULL::TIMESTAMP_NTZ AS slot WHERE FALSE
+),
+tracker_last AS (
+    SELECT NULL::NUMBER AS data_id, NULL::DATE AS day, NULL::TIMESTAMP_NTZ AS last_ts WHERE FALSE
 ),
 """
 
@@ -363,7 +383,7 @@ def fetch_daily_facts(data_ids: list[int], d_start: date, d_end: date, country: 
                  ac_w, ac_energy, ac_points, measured_l, raw_points, total_h, fms_level,
                  load_w, charge_ah, discharge_ah, b_pts, b_pos, b_i, b_v, b_kw, b_vals,
                  rect_pts, rect_med, rect_vals, rect_min, rect_max, rect_n_min, rect_n_max,
-                 ac_min, ac_max, ac_pts, ac_n_min, ac_n_max) in cur.fetchall():
+                 ac_min, ac_max, ac_pts, ac_n_min, ac_n_max, last_ts) in cur.fetchall():
                 rows.append({
                     "data_id": int(data_id), "date": day,
                     "dse_runtime_h": _dec(dse_h), "dg_on_runtime_h": _dec(dg_on_h), "dg_production_kwh": _dec(prod_kwh),
@@ -396,6 +416,7 @@ def fetch_daily_facts(data_ids: list[int], d_start: date, d_end: date, country: 
                     "ac_power_points": int(ac_pts) if ac_pts is not None else None,
                     "ac_power_n_min": int(ac_n_min) if ac_n_min is not None else None,
                     "ac_power_n_max": int(ac_n_max) if ac_n_max is not None else None,
+                    "tracker_last_ts": _aware(last_ts),
                 })
     finally:
         conn.close()
