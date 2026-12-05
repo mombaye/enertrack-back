@@ -1446,15 +1446,25 @@ GE5_KEYS = ("p5_ge_kw", "p5_ge_min_kw", "p5_ge_max_kw", "p5_ge_pct_bas", "p5_ge_
             "p5_ge_jours", "p5_ge_motif", "tm_ge_status1_h", "tm_ge_status_jours", "tm_ge_status_motif")
 
 
-def _ge_5min(days) -> dict:
+GE5_MAX_KW = 1000.0   # au-delà : jamais une puissance de GE (ex. 429 496,73 kW = sentinelle 2^32 du panel), valeur ignorée
+
+
+def _ge_5min(days, cap: float | None = None) -> dict:
     """Méthode « 5 minutes » de l'équipe data (extraction energy_runtime, F. Paulus LOKO ROKA), sur la période du site, à partir
     des indicateurs journaliers calculés sur les pas de 5 min de GFMS_DATA_TRACKER_NC (puissance active du GE > 0) :
       - médiane ≈ médiane des médianes du jour pondérée par les pas actifs ; min = plus petite min > 0 ; max = plus grand max ;
       - % du temps : pas sous le 10e centile du jour (bas), au-dessus du 90e (haut), le reste (milieu), ÷ pas actifs ;
       - heures GE en marche (statut) : pas au statut GE_STATUS = 1 × 5 min.
-    Affichage pour comparaison seulement : la puissance retenue et la conso théorique ne changent pas. Aucune mesure → n.d. + raison."""
+    Valeurs impossibles écartées (05/12/2026) : au-delà de GE5_MAX_KW (sentinelle du panel) ou du plafond du GE `cap`
+    (105 % × kVA × 0,8, même plafond que la puissance GE EnerTrack) — jour dont la médiane est impossible écarté, min / max
+    impossibles écartés. Affichage pour comparaison seulement : la puissance retenue et la conso théorique ne changent pas.
+    Aucune mesure → n.d. + raison."""
     days = list(days)
-    act = [d for d in days if (d.get("ge5_active_points") or 0) > 0 and d.get("ge5_median_kw") is not None]
+    lim = min(GE5_MAX_KW, cap) if cap else GE5_MAX_KW
+    ok = lambda v: v is not None and 0 < float(v) <= lim  # noqa: E731
+    act0 = [d for d in days if (d.get("ge5_active_points") or 0) > 0 and d.get("ge5_median_kw") is not None]
+    act = [d for d in act0 if ok(d["ge5_median_kw"])]
+    ecartes = len(act0) - len(act)
     st = [d for d in days if (d.get("ge5_status_points") or 0) > 0]
     out = dict.fromkeys(GE5_KEYS)
     out["p5_ge_jours"], out["tm_ge_status_jours"] = len(act), len(st)
@@ -1462,6 +1472,10 @@ def _ge_5min(days) -> dict:
         out["tm_ge_status1_h"] = round(sum(d.get("ge5_status1_points") or 0 for d in st) * 5 / 60, 2)
     else:
         out["tm_ge_status_motif"] = "aucun statut GE (GE_STATUS) reçu sur la période"
+    if not act and ecartes:
+        out["p5_ge_motif"] = (f"{ecartes} jour(s) de mesure écarté(s) : puissance GE impossible (> {lim:g} kW, valeur invalide "
+                              "remontée par le panel)")
+        return out
     if not act:
         recus = any((d.get("ge5_points") or 0) > 0 for d in days)
         out["p5_ge_motif"] = ("puissance GE remontée à 0 sur toute la période : le panel ne mesure pas la puissance du GE" if recus
@@ -1474,14 +1488,16 @@ def _ge_5min(days) -> dict:
         if acc >= tot / 2:
             out["p5_ge_kw"] = round(v, 2)
             break
-    mins = [float(d["ge5_min_kw"]) for d in act if d.get("ge5_min_kw") is not None]
-    maxs = [float(d["ge5_max_kw"]) for d in act if d.get("ge5_max_kw") is not None]
+    mins = [float(d["ge5_min_kw"]) for d in act if ok(d.get("ge5_min_kw"))]
+    maxs = [float(d["ge5_max_kw"]) for d in act if ok(d.get("ge5_max_kw"))]
     out["p5_ge_min_kw"] = round(min(mins), 2) if mins else None
     out["p5_ge_max_kw"] = round(max(maxs), 2) if maxs else None
     lo = sum(d.get("ge5_low_points") or 0 for d in act)
     hi = sum(d.get("ge5_high_points") or 0 for d in act)
     out.update(p5_ge_pct_bas=round(100 * lo / tot, 1), p5_ge_pct_haut=round(100 * hi / tot, 1),
                p5_ge_pct_milieu=round(100 * (tot - lo - hi) / tot, 1), p5_ge_heures_actives=round(tot * 5 / 60, 2))
+    if ecartes:
+        out["p5_ge_motif"] = f"{ecartes} jour(s) écarté(s) : puissance GE impossible (> {lim:g} kW, valeur invalide remontée par le panel)"
     return out
 
 
@@ -1569,7 +1585,7 @@ def _power_medians(rows, lines, kinds: dict, kva: dict) -> dict:
                     # Grid (décision du 03/12/2026) : moyenne des min / max journaliers des relevés AC > 0, % du temps sur ces relevés
                     **_minmax_jours("p_grid", [f for f in fx.values() if f["ac_active_power_avg_w"] is not None and f["ac_active_power_avg_w"] > 0],
                                     "du compteur AC (Grid)", "ac_power_min_kw", "ac_power_max_kw", "ac_power_n_min", "ac_power_n_max", "ac_power_points"),
-                    "p_ge_kw": ge, "p_ge_jours": len(ge_days), "p_ge_motif": ge_motif, **_ge_5min(fx.values()),
+                    "p_ge_kw": ge, "p_ge_jours": len(ge_days), "p_ge_motif": ge_motif, **_ge_5min(fx.values(), cap),
                     "p_ge_min_kw": round(min(ge_days), 2) if ge_days else None, "p_ge_max_kw": round(max(ge_days), 2) if ge_days else None,
                     "p_load_dc_kw": round(median(load), 2) if load else None, "p_load_dc_jours": len(load),
                     "p_load_dc_min_kw": round(min(load), 2) if load else None, "p_load_dc_max_kw": round(max(load), 2) if load else None,

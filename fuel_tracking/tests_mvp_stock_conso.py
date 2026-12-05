@@ -3539,6 +3539,24 @@ class Ge5MinTests(SimpleTestCase):
         self.assertEqual((o["p5_ge_pct_bas"], o["p5_ge_pct_milieu"], o["p5_ge_pct_haut"]), (9.7, 79.9, 10.4))
         self.assertEqual((o["p5_ge_heures_actives"], o["tm_ge_status1_h"]), (12.0, 11.83))
 
+    def test_valeurs_impossibles_ecartees(self):
+        """05/12/2026 : 429 496,73 kW (sentinelle 2^32 du panel) affiché en min / médiane / max : jamais une puissance de GE."""
+        from fuel_tracking.services.stock_initial_sources import _ge_5min
+
+        bad = dict(ge5_points=288, ge5_active_points=288, ge5_status1_points=0, ge5_status_points=288, ge5_low_points=0,
+                   ge5_high_points=0, ge5_median_kw=429496.7296, ge5_min_kw=429496.7296, ge5_max_kw=429496.7296)
+        o = _ge_5min([bad] * 3)
+        self.assertEqual((o["p5_ge_kw"], o["p5_ge_min_kw"], o["p5_ge_max_kw"]), (None, None, None))
+        self.assertIn("3 jour(s) de mesure écarté(s)", o["p5_ge_motif"])
+        # un jour valide + un jour sentinelle ; max aberrant d'un jour valide écarté ; plafond du GE (cap) appliqué
+        good = dict(bad, ge5_active_points=100, ge5_median_kw=11.2, ge5_min_kw=7.0, ge5_max_kw=429496.7296)
+        good2 = dict(good, ge5_median_kw=12.0, ge5_min_kw=8.0, ge5_max_kw=14.9)
+        o = _ge_5min([bad, good, good2])
+        self.assertEqual((o["p5_ge_min_kw"], o["p5_ge_max_kw"], o["p5_ge_jours"]), (7.0, 14.9, 2))
+        self.assertIn("1 jour(s) écarté(s)", o["p5_ge_motif"])
+        o = _ge_5min([good, good2, dict(good2, ge5_median_kw=40.0, ge5_max_kw=45.0)], cap=20.16)   # GE 24 kVA : 105 % × 24 × 0,8
+        self.assertEqual((o["p5_ge_max_kw"], o["p5_ge_jours"]), (14.9, 2))
+
     def test_panel_sans_mesure_de_puissance(self):
         from fuel_tracking.services.stock_initial_sources import _ge_5min
 

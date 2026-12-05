@@ -153,10 +153,14 @@ ge5_pts AS (
     -- valeur au-delà de 1000 lue comme des W), colonne DG_GENSET_TOTAL_INSTANT_POWER_VALUE, sinon
     -- IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER ; statut GE_STATUS (1 = GE en marche)
     SELECT ID AS data_id, CAST("TIMESTAMP" AS DATE) AS day, TIME_SLICE("TIMESTAMP", 5, 'MINUTE') AS slot,
-           MAX(COALESCE(IFF(DG_GENSET_TOTAL_INSTANT_POWER_VALUE > 1000, DG_GENSET_TOTAL_INSTANT_POWER_VALUE / 1000.0,
-                            NULLIF(DG_GENSET_TOTAL_INSTANT_POWER_VALUE, 0)),
-                        IFF(IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER > 1000, IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER / 1000.0,
-                            IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER))) AS p_kw,
+           -- valeur brute > 1 000 000 (> 1 000 kW, ex. 429 496 729,6 = 2^32 ÷ 10, sentinelle « mesure invalide » du panel) :
+           -- jamais une puissance de GE → ignorée (05/12/2026)
+           MAX(COALESCE(IFF(DG_GENSET_TOTAL_INSTANT_POWER_VALUE > 1000000, NULL,
+                            IFF(DG_GENSET_TOTAL_INSTANT_POWER_VALUE > 1000, DG_GENSET_TOTAL_INSTANT_POWER_VALUE / 1000.0,
+                                NULLIF(DG_GENSET_TOTAL_INSTANT_POWER_VALUE, 0))),
+                        IFF(IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER > 1000000, NULL,
+                            IFF(IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER > 1000, IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER / 1000.0,
+                                IM_PWC1_DG1_AC_INPUT_TOTAL_ACTIVE_POWER)))) AS p_kw,
            MAX(TRY_TO_NUMBER(TO_VARCHAR(GE_STATUS))) AS st
     FROM {prod}.GFMS_DATA_TRACKER_NC
     WHERE "TIMESTAMP" >= %(d_start)s::TIMESTAMP_NTZ AND "TIMESTAMP" < DATEADD('day', 1, %(d_end)s::TIMESTAMP_NTZ)
