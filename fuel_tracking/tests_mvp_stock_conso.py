@@ -3890,7 +3890,7 @@ class EnocReadingRefuelTests(SimpleTestCase):
         self.assertEqual((g["litres"], g["releve"]["type"]), (250.0, "apres_estime"))
         lit, motif = S.enoc_litres_retenables(g, 477.0)
         self.assertIsNone(lit)
-        self.assertIn("sans niveau après livraison", motif)
+        self.assertIn("non clôturé : relevé de terrain retenu", motif)
         self.assertEqual(S.enoc_litres_retenables(g, None), (250.0, None))               # pas de terrain : avant + approuvée
         # ticket clôturé avec niveau après : la valeur ENOC reste prioritaire sur le terrain
         clos = {**oa_l, "raw_status": "done", "actual_operation_at": datetime(2026, 10, 2, 10, 0), "tank_level_after_l": 248, "actual_quantity_l": 200}
@@ -3913,12 +3913,48 @@ class EnocReadingRefuelTests(SimpleTestCase):
             self.assertEqual((g["litres"], g["releve"]["type"]), (120.0 if cas.get("tank_level_after_l") != 118 else 120.0, "apres_estime"))
             lit, motif = S.enoc_litres_retenables(g, 1312.0)
             self.assertIsNone(lit)
-            self.assertIn("clôturé sans niveau après mesuré", motif)
-            self.assertEqual(S.enoc_litres_retenables(g, None)[0], 120.0)               # pas de terrain : estimation gardée
+            self.assertIn("clôturé sans niveau après ravitaillement déclaré", motif)
+            # règle du 05/12/2026 : ticket clôturé sans niveau après → relevé de terrain ; pas de terrain → rien d'ENOC
+            lit, motif = S.enoc_litres_retenables(g, None)
+            self.assertIsNone(lit)
+            self.assertIn("pas de relevé de terrain", motif)
         # niveau après mesuré à la jauge (hauteur en cm) : ENOC reste prioritaire
         mes = {**base, "tank_level_after_l": 120, "tank_level_after_cm": 15, "actual_quantity_l": 100}
         g = S.enoc_reading(None, S.refuel_readings([mes])[("STL_0633", d)])
         self.assertEqual((g["releve"]["type"], S.enoc_litres_retenables(g, 1312.0)), ("apres", (120.0, None)))
+
+    def test_algo_enoc_du_05_12_2026(self):
+        """Algo du Fuel Manager (05/12/2026). Ticket non clôturé : relevé de terrain, sinon niveau avant + quantité approuvée.
+        Ticket clôturé : niveau après déclaré, sinon relevé de terrain. Cas KLK_0497 (SUIVI-2610-0185, « Terminée », import du
+        suivi refueling, niveau avant 40 L / 2 cm, 200 L approuvés, pas de niveau après) : 1 088 L du terrain, jamais 40 L."""
+        from fuel_tracking.services import stock_initial_sources as S
+
+        d = date(2026, 10, 5)
+        klk = self.mov(site_id_resolved="KLK_0497", enoc_reference="SUIVI-2610-0185", raw_status="done",
+                       requested_at=datetime(2026, 10, 5), approved_at=datetime(2026, 10, 5), actual_operation_at=datetime(2026, 10, 5),
+                       tank_level_before_l=40, tank_level_before_cm=2, approved_quantity_l=200, generator_hourmeter_before_h=325,
+                       comment="Import suivi refueling Octobre 2026 (Ajout Total) - Appoint Carburant")
+        g = S.enoc_reading(None, S.refuel_readings([klk])[("KLK_0497", d)])
+        lit, motif = S.enoc_litres_retenables(g, 1088.0)
+        self.assertIsNone(lit)
+        self.assertIn("relevé de terrain retenu", motif)
+        self.assertEqual(g["compteur"], 325.0)                                          # le compteur reste utilisable
+        # ticket clôturé dont le jour du relevé ne porte que le niveau AVANT (opération le lendemain) : terrain, jamais l'avant
+        lend = {**klk, "comment": None, "actual_operation_at": datetime(2026, 10, 6, 9, 0), "tank_level_after_l": 235,
+                "tank_level_after_cm": 30, "actual_quantity_l": 200}
+        g = S.enoc_reading(None, S.refuel_readings([lend])[("KLK_0497", d)])
+        self.assertEqual((g["releve"]["type"], S.enoc_litres_retenables(g, 1088.0)[0]), ("avant", None))
+        # le lendemain, le niveau après déclaré est retenu, même si un relevé de terrain existe
+        g = S.enoc_reading(None, S.refuel_readings([lend])[("KLK_0497", date(2026, 10, 6))])
+        self.assertEqual(S.enoc_litres_retenables(g, 1088.0), (235.0, None))
+        # ticket NON clôturé (validé) le jour de la demande : terrain s'il existe, sinon avant + approuvée
+        val = {**klk, "raw_status": "validated", "actual_operation_at": None, "comment": None, "planned_at": datetime(2026, 10, 7)}
+        g = S.enoc_reading(None, S.refuel_readings([val])[("KLK_0497", d)])
+        self.assertEqual(g["releve"]["type"], "avant")
+        self.assertIsNone(S.enoc_litres_retenables(g, 1088.0)[0])
+        self.assertEqual(S.enoc_litres_retenables(g, None), (240.0, None))
+        # gardien : inchangé
+        self.assertEqual(S.enoc_litres_retenables(S.enoc_reading({"litres": 55.0, "heure": "2026-10-05T08:00"}, None), 1088.0), (55.0, None))
 
     def test_ticket_importe_suivi_refueling(self):
         """SUIVI-2610-0095 tel qu'il est dans notre copie ENOC (sortie enoc_ticket du 04/12/2026) : opération du 02/10 avec
