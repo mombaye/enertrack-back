@@ -1186,7 +1186,7 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertIsNone(x["fms_ecarte_motif"])
 
     def test_fms_set_aside_when_declared_status_not_oui(self):
-        """Règle du Fuel Manager du 02/12/2026 : Fuel Sensor (niveau ET Index Compteur) retenu UNIQUEMENT si son statut de fiabilité
+        """Règle du Fuel Manager du 02/12/2026 : niveau Fuel Sensor retenu UNIQUEMENT si son statut de fiabilité
         déclaré est « Oui » (fichier « Fiabilité capteurs ») ; sinon relevé ENOC, sinon relevé de terrain. Le taux calculé ne décide pas."""
         from datetime import date
         from unittest import mock
@@ -1196,11 +1196,13 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         d = date(2026, 9, 30)
         enoc = {"site_id": "DKR_0001", "date_releve": "2026-09-30T17:00:00", "tanks": [{"level_liters": 950, "level_cm": 82}], "hour_meter": 1234}
         fms = (980.0, S.SRC_FMS, 5000.0, S.SRC_INDEX_FMS)
+        # Index Compteur FMS (panel GE) : retenu quel que soit le statut du Fuel Sensor (décision du 05/12/2026)
+        idx = (5000.0, S.SRC_INDEX_FMS)
         cases = [({"DKR_0001": {"fuel_sensor": True}}, {"fiabilite_pct": 40.0}, [enoc], fms, None),            # Oui : retenu même à 40 %
-                 ({"DKR_0001": {"fuel_sensor": False}}, {"fiabilite_pct": 99.0}, [enoc], (950.0, S.SRC_GUARD, 1234.0, S.SRC_GUARD), "« Non »"),
-                 ({"AUTRE_0001": {"fuel_sensor": True}}, {"fiabilite_pct": 99.0}, [enoc], (950.0, S.SRC_GUARD, 1234.0, S.SRC_GUARD), "non renseigné pour ce site"),
-                 ({}, {"fiabilite_pct": 99.0}, [], (1000.0, S.SRC_TERRAIN, None, None), "aucun fichier"),
-                 ({"DKR_0001": {"fuel_sensor": None}}, None, [], (1000.0, S.SRC_TERRAIN, None, None), "non renseigné")]
+                 ({"DKR_0001": {"fuel_sensor": False}}, {"fiabilite_pct": 99.0}, [enoc], (950.0, S.SRC_GUARD, *idx), "« Non »"),
+                 ({"AUTRE_0001": {"fuel_sensor": True}}, {"fiabilite_pct": 99.0}, [enoc], (950.0, S.SRC_GUARD, *idx), "non renseigné pour ce site"),
+                 ({}, {"fiabilite_pct": 99.0}, [], (1000.0, S.SRC_TERRAIN, *idx), "aucun fichier"),
+                 ({"DKR_0001": {"fuel_sensor": None}}, None, [], (1000.0, S.SRC_TERRAIN, *idx), "non renseigné")]
         for statuts, fiab, docs, expected, motif in cases:
             rows = self._rows()
             with mock.patch.object(S, "_fms_reliabilities", return_value=({("DKR_0001", d): fiab} if fiab else {}, None)), \

@@ -21,13 +21,14 @@ Sources (lecture seule ; ENOC et Snowflake ne sont jamais modifiés) :
                                             (FuelSiteDailyFacts.dg_total_running_h) ;
   Compteur genset (relevé de terrain)       fichier de clôture (Closing « Relevé Visuel Compteur genset à la date de relevé »,
                                             Output App Fuel « … (relevé de terrain) »), ligne du site, date initiale ;
-  Compteur retenu                           Index Compteur FMS (même condition de fiabilité), sinon Société de gardiennage,
-                                            sinon relevé de terrain.
+  Compteur retenu                           Index Compteur FMS du panel GE (sans condition sur le Fuel Sensor, décision du
+                                            05/12/2026 ; jamais un index figé), sinon Société de gardiennage, sinon relevé de terrain.
 
 Bloc « DONNÉES DE STOCK FINAL » : mêmes sources à la « Date de Relevé Finale » de la ligne du fichier. Quantité de terrain et
 compteur de terrain : fichier de clôture (sept., oct.) ; gardiennage : ENOC du jour exact ; FMS : faits journaliers Snowflake.
-Quantité retenue ET compteur retenu : FMS si statut de fiabilité déclaré « Oui » (fichier « Fiabilité capteurs »), sinon Société de gardiennage / refueling ENOC, sinon relevé
-de terrain (source affichée).
+Quantité retenue : FMS si statut de fiabilité déclaré « Oui » (fichier « Fiabilité capteurs »), sinon Société de gardiennage /
+refueling ENOC, sinon relevé de terrain. Compteur retenu : Index FMS du panel GE (sans condition Fuel Sensor), sinon ENOC,
+sinon relevé de terrain (source affichée).
 Snowflake indisponible : les colonnes FMS restent vides (« n.d. »), jamais 0 ; l'écran ne casse pas.
 
 Bloc « DONNÉES DE RAVITAILLEMENT » (6 colonnes) : TOUT vient d'ENOC (lecture seule), sur la plage de dates de la ligne du
@@ -65,10 +66,11 @@ from django.core.cache import cache
 logger = logging.getLogger(__name__)
 SRC_TERRAIN, SRC_FMS, SRC_GUARD = "Relevé de terrain (fichier de clôture)", "Fuel Sensor FMS (Snowflake)", "Relevé de gardien (ENOC)"
 SRC_INDEX_FMS = "Index Compteur FMS (Snowflake)"
-# Règle du Fuel Manager (02/12/2026, réponse écrite) : le Fuel Sensor (niveau ET Index Compteur) n'est retenu que si son STATUT DE
+# Règle du Fuel Manager (02/12/2026, réponse écrite) : le niveau Fuel Sensor n'est retenu que si son STATUT DE
 # FIABILITÉ DÉCLARÉ est « Oui » (fichier « Fiabilité capteurs », Configuration) ; sinon relevé ENOC, sinon relevé de terrain.
 # Le taux de fiabilité calculé (VW_FUEL_REPORT) reste affiché ; il n'est exigé EN PLUS que si settings.FUEL_FMS_EXIGER_TAUX = True
 # (seuil FMS_FIABILITE_SEUIL_PCT, surchargeable par settings.FUEL_FMS_FIABILITE_SEUIL_PCT).
+# L'Index Compteur FMS vient de la carte panel GE, pas du Fuel Sensor : aucune condition Fuel Sensor (décision du 05/12/2026).
 FMS_FIABILITE_SEUIL_PCT = 80.0
 SRC_REFUEL = "Refueling ENOC"   # niveau / compteur avant ou après un refueling (Carte Total, Truck)
 
@@ -2163,14 +2165,15 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         p = sf.get((r["site_id"], d), {}) if d else {}
         fms, idx = p.get("niveau_l"), p.get("index_h")
         idx_ok = idx if p.get("index_fige") is not True else None   # index figé (lost-comm) : affiché, jamais retenu
-        ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None or idx is not None, statuts)
+        ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None, statuts)   # niveau seulement (décision du 05/12/2026)
         # ordre : Fuel Sensor FMS (si fiable) → relevé ENOC (gardien / refueling) → relevé de terrain (absent en période personnalisée)
         enoc_i, enoc_motif_i = enoc_litres_retenables(g, terrain)
         retenue, src = _first_of((fms if ok_i else None, SRC_FMS), (enoc_i, g.get("source")), (terrain, SRC_TERRAIN))
         line = (lines.get(r["site_id"]) or {}).get("ini") or {}
         cpt_terrain = _f(line.get("compteur_terrain_initial_h"))
-        # ordre : Index Compteur FMS (si fiable) → Société de gardiennage → relevé de terrain du fichier de clôture
-        cpt, csrc = _first_of((idx_ok if ok_i else None, SRC_INDEX_FMS), (g.get("compteur"), g.get("source_compteur")),
+        # ordre : Index Compteur FMS (panel GE, sans condition Fuel Sensor : décision du 05/12/2026 ; jamais figé) → Société de
+        # gardiennage → relevé de terrain du fichier de clôture
+        cpt, csrc = _first_of((idx_ok, SRC_INDEX_FMS), (g.get("compteur"), g.get("source_compteur")),
                               (cpt_terrain, SRC_TERRAIN))
         r["stock_initial_sources"] = {
             "date": d.isoformat() if d else None, "terrain_l": terrain, "gardiennage_l": g.get("litres"), "fms_l": fms,
@@ -2251,13 +2254,14 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         terrain_f = _f(line.get("stock_terrain_final_l") if line.get("stock_terrain_final_l") is not None
                        else (line.get("stock_final_l") if "stock_initial_l" in line else None))   # ancien contexte Closing
         cpt_terrain_f = _f(line.get("compteur_terrain_final_h"))
-        # ordre (quantité ET compteur) : Fuel Sensor / Index FMS (si fiable) → relevé ENOC → relevé de terrain du fichier
-        ok_f, ecart_f = fms_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None or pf.get("index_h") is not None, statuts)
+        # ordre (quantité) : Fuel Sensor (si fiable) → relevé ENOC → relevé de terrain du fichier ; compteur : Index FMS du panel GE
+        # (sans condition Fuel Sensor, décision du 05/12/2026 ; jamais figé) → relevé ENOC → relevé de terrain
+        ok_f, ecart_f = fms_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None, statuts)
         enoc_f, enoc_motif_f = enoc_litres_retenables(gf, terrain_f)
         ret_f, src_f = _first_of((pf.get("niveau_l") if ok_f else None, SRC_FMS), (enoc_f, gf.get("source")),
                                  (terrain_f, SRC_TERRAIN))
         idx_f_ok = pf.get("index_h") if pf.get("index_fige") is not True else None   # index figé (lost-comm) : jamais retenu
-        cpt_f, csrc_f = _first_of((idx_f_ok if ok_f else None, SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),
+        cpt_f, csrc_f = _first_of((idx_f_ok, SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),
                                   (cpt_terrain_f, SRC_TERRAIN))
         r["stock_final_sources"] = {
             "date": df.isoformat() if df else None, "terrain_l": terrain_f, "gardiennage_l": gf.get("litres"), "fms_l": pf.get("niveau_l"),
@@ -2338,7 +2342,7 @@ def fms_exiger_taux() -> bool:
 
 
 def fms_retenable(fiab: dict, site: str, d: date | None, has_fms: bool, statuts: dict | None = None) -> tuple[bool, str | None]:
-    """Le Fuel Sensor (niveau et Index Compteur) du site au jour `d` peut-il être retenu ? Retourne (retenable, motif
+    """Le niveau Fuel Sensor du site au jour `d` peut-il être retenu ? Retourne (retenable, motif
     d'écartement) ; le motif n'est donné que si une valeur FMS existait et a été écartée.
     - `statuts` fourni (cas normal, règle du Fuel Manager du 02/12/2026) : oui seulement si le statut de fiabilité DÉCLARÉ du
       Fuel Sensor est « Oui » (fichier « Fiabilité capteurs ») ; + taux calculé ≥ seuil si FUEL_FMS_EXIGER_TAUX ;

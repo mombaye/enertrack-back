@@ -12,7 +12,8 @@ Format du Fuel Manager « ESCO_SN_Fuel_Sensor_Level_Status » (02/12/2026, ongle
   - fuel sensor fiable : le capteur remonte les données exactes du niveau de carburant ;
   - débitmètre fiable  : le capteur remonte les données exactes du débit de carburant.
 
-Règle du Fuel Manager (02/12/2026) pour les stocks initial et final et le compteur retenus : Fuel Sensor UNIQUEMENT si son
+Règle du Fuel Manager (02/12/2026) pour les stocks initial et final retenus (pas le compteur : l'Index Compteur FMS vient
+du panel GE, sans condition Fuel Sensor depuis le 05/12/2026) : Fuel Sensor UNIQUEMENT si son
 statut de fiabilité est renseigné à « Oui » dans ce fichier, sinon relevé ENOC, sinon relevé de terrain.
 Valeurs reconnues : Oui / Non (aussi O, N, Yes, No, 1, 0, Vrai, Faux). Vide = non renseigné. Autre valeur = ligne rejetée, jamais
 devinée. Le DERNIER fichier importé fait foi (un nouveau fichier remplace le précédent).
