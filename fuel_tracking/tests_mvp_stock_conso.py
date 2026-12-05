@@ -2278,6 +2278,32 @@ class TheoreticalConsoTests(SimpleTestCase):
         r = theoretical_conso(self.base(p_grid_kw=0.0))                      # 0 kW n'est pas une puissance mesurée
         self.assertIsNone(r["p_retenue_kw"])
 
+    def test_cph_min_median_max_selon_source_retenue(self):
+        """Décision du 05/12/2026 : CPH aux puissances min / médiane / max de la source de la puissance retenue."""
+        from fuel_tracking.services.stock_initial_sources import theoretical_conso
+
+        cph = lambda x: round(0.5 * x * x + 3.2 * x + 1.3, 3)  # noqa: E731
+        # redresseur retenu (8 > 6) : CPH aux puissances REDRESSEUR, jamais GE
+        r = theoretical_conso(self.base(p_ge_kw=6.0, p_ge_min_kw=1.0, p_ge_max_kw=15.0,
+                                        p_rect_kw=8.0, p_rect_min_kw=4.0, p_rect_max_kw=12.0))
+        self.assertEqual((r["cph_min_p_kw"], r["cph_median_p_kw"], r["cph_max_p_kw"]), (4.0, 8.0, 12.0))
+        self.assertEqual((r["cph_min_l_h"], r["cph_median_l_h"], r["cph_max_l_h"]), (cph(0.25), cph(0.5), cph(0.75)))
+        self.assertEqual(r["cph_median_l_h"], r["cph_l_h"])                                 # médiane = CPH théorique
+        self.assertTrue(r["cph_min_extrapolation"])                                         # 25 % de charge
+        # Load DC + recharge batterie : la recharge s'ajoute aux niveaux min / max
+        r = theoretical_conso(self.base(p_load_dc_kw=3.0, p_batt_kw=1.0, p_load_dc_min_kw=2.0, p_load_dc_max_kw=5.0))
+        self.assertEqual((r["cph_min_p_kw"], r["cph_median_p_kw"], r["cph_max_p_kw"]), (3.0, 4.0, 6.0))
+        # max au-delà de 105 % de la PRP : n.d. avec la raison ; min absent : n.d.
+        r = theoretical_conso(self.base(p_ge_kw=9.0, p_ge_max_kw=20.0))
+        self.assertIsNone(r["cph_max_l_h"])
+        self.assertIn("105 %", r["cph_max_motif"])
+        self.assertIsNone(r["cph_min_l_h"])
+        self.assertIn("puissance minimale n.d.", r["cph_min_motif"])
+        # pas de puissance retenue : les trois n.d., jamais 0
+        r = theoretical_conso(self.base())
+        self.assertEqual((r["cph_min_l_h"], r["cph_median_l_h"], r["cph_max_l_h"]), (None, None, None))
+        self.assertTrue(r["cph_max_motif"])
+
     def test_cas_non_calculables(self):
         from fuel_tracking.services.stock_initial_sources import theoretical_conso
 

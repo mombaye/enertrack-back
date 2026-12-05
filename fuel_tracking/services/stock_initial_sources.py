@@ -1572,6 +1572,7 @@ def _power_medians(rows, lines, kinds: dict, kva: dict) -> dict:
                     "p_ge_kw": ge, "p_ge_jours": len(ge_days), "p_ge_motif": ge_motif, **_ge_5min(fx.values()),
                     "p_ge_min_kw": round(min(ge_days), 2) if ge_days else None, "p_ge_max_kw": round(max(ge_days), 2) if ge_days else None,
                     "p_load_dc_kw": round(median(load), 2) if load else None, "p_load_dc_jours": len(load),
+                    "p_load_dc_min_kw": round(min(load), 2) if load else None, "p_load_dc_max_kw": round(max(load), 2) if load else None,
                     "p_load_dc_motif": None if load else "aucune donnée AVERAGE_LOAD (load DC) sur la période",
                     **_bandes("p_ge", ge_days, ge, ge_h),
                     **_bandes("p_load_dc", load, round(median(load), 2) if load else None),
@@ -1743,7 +1744,54 @@ def theoretical_conso(e: dict) -> dict:
         out["conso_theorique_l"] = 0.0
         out["conso_theorique_motif"] = "GE à l'arrêt sur la période (temps de marche retenu 0 h) : 0 L"
     out.update(_conso_ponderee(e, out))
+    out.update(cph_min_med_max(e, out))
     return out
+
+
+CPH_NIVEAUX = (("min", "min_kw", "minimale"), ("median", None, "médiane"), ("max", "max_kw", "maximale"))
+
+
+def cph_min_med_max(e: dict, out: dict) -> dict:
+    """CPH (L/h) aux puissances minimale, médiane et maximale de la SOURCE de la puissance retenue (décision du 05/12/2026) :
+    puissance redresseur retenue → CPH aux puissances redresseur min / médiane / max ; GE → GE ; Load DC (+ recharge batterie
+    médiane, ajoutée à chaque niveau) → Load DC ; Grid → Grid. Min / max = valeurs déjà affichées (mêmes valeurs journalières
+    que la médiane). Même courbe a, b, c et même PRP que le CPH théorique (le CPH médian est donc le CPH théorique).
+    Une étape impossible → null avec la raison, jamais 0."""
+    r = {f"cph_{k}_{s}": None for k, _, _ in CPH_NIVEAUX for s in ("l_h", "p_kw", "taux_charge", "motif")}
+    r.update({f"cph_{k}_extrapolation": False for k, _, _ in CPH_NIVEAUX})
+    pre = SRC_PREFIX.get(out.get("p_retenue_source"))
+    base_motif = None
+    if out.get("p_retenue_kw") is None or pre is None:
+        base_motif = out.get("p_retenue_motif") or "puissance retenue n.d."
+    elif out.get("cph_a") is None or len(e.get("prp_kw") or []) != 1:
+        base_motif = out.get("taux_charge_motif") or out.get("conso_theorique_motif") or "courbe CPH ou PRP n.d."
+    if base_motif:
+        for k, _, _ in CPH_NIVEAUX:
+            r[f"cph_{k}_motif"] = base_motif
+        return r
+    extra = (e.get("p_batt_kw") or 0) if pre == "p_load_dc" else 0
+    a, b, c, prp = out["cph_a"], out["cph_b"], out["cph_c"], e["prp_kw"][0]
+    for k, champ, nom in CPH_NIVEAUX:
+        p = out["p_retenue_kw"] if champ is None else e.get(f"{pre}_{champ}")
+        if p is None:
+            r[f"cph_{k}_motif"] = f"puissance {nom} n.d. pour la source retenue"
+            continue
+        if champ is not None:
+            p = round(p + extra, 2)
+        x = p / prp
+        r[f"cph_{k}_p_kw"], r[f"cph_{k}_taux_charge"] = p, round(x, 4)
+        if x > TAUX_CHARGE_MAX:
+            r[f"cph_{k}_motif"] = f"puissance {nom} {p:g} kW > 105 % de la PRP ({prp:g} kW) : incohérente avec le GE"
+            continue
+        cph = a * x * x + b * x + c
+        if cph <= 0:
+            r[f"cph_{k}_motif"] = f"CPH ≤ 0 à {x * 100:.1f} % de charge (hors domaine de la courbe)"
+            continue
+        r[f"cph_{k}_l_h"] = round(cph, 3)
+        if x < TAUX_CHARGE_EXTRAPOLATION:
+            r[f"cph_{k}_extrapolation"] = True
+            r[f"cph_{k}_motif"] = "charge < 50 % : estimation mathématique (extrapolation de la courbe)"
+    return r
 
 
 def _theoretical_conso_cph(e: dict) -> dict:
@@ -2234,6 +2282,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
                                          # min / max : mêmes valeurs journalières que la médiane (même filtre, même période)
                                          **{k: pw.get(k) for k in ("p_rect_min_kw", "p_rect_max_kw", "p_ge_min_kw", "p_ge_max_kw",
                                                                    "p_grid_min_kw", "p_grid_max_kw", "p_rect_min_max_motif", "p_rect_min_max_jours",
+                                                                   "p_load_dc_min_kw", "p_load_dc_max_kw",
                                                                    "p_grid_min_max_motif", "p_grid_min_max_jours")},
                                          # % du temps à chaque niveau (crête / médiane / minimale) et puissances moyennes des niveaux
                                          **{f"{pre}_{k}": pw.get(f"{pre}_{k}") for pre in ("p_rect", "p_ge", "p_grid", "p_load_dc")
