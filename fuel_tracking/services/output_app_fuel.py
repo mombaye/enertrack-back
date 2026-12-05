@@ -241,7 +241,8 @@ def process_output_file(batch, rows, file_name: str, resolver, tanks_of) -> dict
 def backfill_terrain_counters() -> int:
     """Fichiers de clôture importés avant l'ajout du compteur : relit la copie d'archive (Closing ou Output App Fuel) et complète
     le contexte des relevés de clôture avec les valeurs de terrain du fichier : compteur à la date initiale, quantité et compteur
-    à la date finale, fabricant et type de GE de la ligne (v4 puis v5, 24/11/2026).
+    à la date finale, fabricant et type de GE de la ligne (v4 puis v5, 24/11/2026), capacité batterie installée (Ah) et loads
+    moyens AC / DC mesurés du Closing (v6, 05/12/2026).
     Idempotent (lot marqué). Lecture seule de l'archive ; aucune valeur inventée (case vide du fichier → rien)."""
     from pathlib import Path
 
@@ -253,7 +254,7 @@ def backfill_terrain_counters() -> int:
     done = 0
     for b in FuelImportBatch.objects.filter(source_type="CLOSING").exclude(status__in=("REJECTED", "FAILED")):
         st = (b.summary or {}).get("stocks_closing") or {}
-        if "terrain_repris_v5" in st or not b.archive_path or not Path(b.archive_path).is_file():
+        if "terrain_repris_v6" in st or not b.archive_path or not Path(b.archive_path).is_file():
             continue
         oaf = st.get("format") == FILE_LABEL
         recs = []
@@ -261,7 +262,7 @@ def backfill_terrain_counters() -> int:
             recs = parse_rows(list(rows)) if oaf else closing_stock_rows(list(rows))[0]
         resolver = SiteResolver()
         keys = ("compteur_terrain_initial_h", "stock_terrain_final_l", "compteur_terrain_final_h", "temps_marche_terrain_h",
-                "fabricant_ge", "type_ge")
+                "fabricant_ge", "type_ge", "batterie_ah", "load_ac_closing_w", "load_dc_closing_w")   # v6 (05/12/2026) : batterie, loads
         by_key = {}
         for r in recs:
             sid = resolver.resolve(r["site"])
@@ -278,7 +279,7 @@ def backfill_terrain_counters() -> int:
                 o.source_context = {**ctx, **v}
                 upd.append(o)
         Obs.objects.bulk_update(upd, ["source_context"], batch_size=1000)
-        b.summary = {**(b.summary or {}), "stocks_closing": {**st, "terrain_repris_v5": len(upd)}}
+        b.summary = {**(b.summary or {}), "stocks_closing": {**st, "terrain_repris_v6": len(upd)}}
         b.save(update_fields=["summary"])
         done += 1
     return done

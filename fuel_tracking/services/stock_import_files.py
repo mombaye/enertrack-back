@@ -739,6 +739,8 @@ def _process_closing_stocks(batch, file_bytes: bytes, file_name: str, resolver) 
                        "stock_terrain_final_l": r.get("stock_terrain_final_l"), "compteur_terrain_final_h": r.get("compteur_terrain_final_h"),
                        "stock_initial_l": r["stock_initial_l"], "stock_final_l": r["stock_final_l"], "ligne": r["ligne"],
                        "fabricant_ge": r.get("fabricant_ge"), "type_ge": r.get("type_ge"),
+                       "batterie_ah": r.get("batterie_ah"), "load_ac_closing_w": r.get("load_ac_closing_w"),
+                       "load_dc_closing_w": r.get("load_dc_closing_w"),
                        **CT.target_context(targets, r["site"], site_id)}
             if event_id in existing:
                 Obs.objects.filter(pk=existing[event_id]).update(source_context=context)  # complète le contexte d'un stock déjà importé

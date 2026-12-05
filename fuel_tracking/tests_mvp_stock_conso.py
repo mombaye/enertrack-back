@@ -1496,6 +1496,19 @@ class TerrainFinalParsingTests(MvpBase):
         r = parse_rows([head, ["DKR_0001", "X", "30/09/2026", 500, 324.42, "28/10/2026", 280, 290, 295, "Fuel Sensor", 400]])[0]
         self.assertEqual((r["stock_terrain_final_l"], r["compteur_terrain_final_h"], r["stock_final_l"]), (280, 400, 295))
 
+    def test_closing_capacite_batterie_et_loads(self):
+        """Formule du Closing : capacité batterie (Ah) et Load AC / DC mesurés lus dans le fichier Closing."""
+        from fuel_tracking.services.stock_file_analysis import closing_stock_rows
+
+        head = ["ID du site", "LOAD Moyen DC Mesuré [W]", "LOAD Moyen AC Mesuré [W]", "Capacité totale batterie installée [Ah]",
+                "Date de Relevé Initiale", "Qtité laissée à la date du relevé", "Relevé Visuel Compteur genset  à la date de relevé",
+                "Date de Relevé Finale", "Qtité laissée à la date du relevé", "Relevé Visuel Compteur genset  à la date de relevé"]
+        fin = ["30/09/2026", 500, 1200.5, "28/10/2026", 300, 1300]
+        r = closing_stock_rows([head, ["KDG_2714", 7000, 0, 3460] + fin])[0][0]
+        self.assertEqual((r["load_dc_closing_w"], r["load_ac_closing_w"], r["batterie_ah"]), (7000, 0, 3460))
+        r = closing_stock_rows([head, ["KDG_2714", 7000, "", ""] + fin])[0][0]
+        self.assertIsNone(r["batterie_ah"])                                                         # absent ≠ 0
+
 
 class TerrainCounterParsingTests(MvpBase):
     """Compteur genset relevé sur le terrain à la date initiale : lu dans le Closing et dans l'Output App Fuel."""
@@ -2303,6 +2316,34 @@ class TheoreticalConsoTests(SimpleTestCase):
         r = theoretical_conso(self.base())
         self.assertEqual((r["cph_min_l_h"], r["cph_median_l_h"], r["cph_max_l_h"]), (None, None, None))
         self.assertTrue(r["cph_max_motif"])
+
+    def test_formule_closing_recharge_batterie(self):
+        """Décision du 05/12/2026 : sans puissance GE / redresseur ni recharge batterie Snowflake, GE en marche → formule du
+        Closing (DM10). Valeurs du Closing de septembre : KDG_2714 (PRP 30 kVA, Load DC 7 000 W, Load AC 0, 3 460 Ah) →
+        recharge 16 069,74 W, puissance GE 24 kW ; DKR_0262 (60 kVA, 4 150 W, 800 Ah) → recharge min(…, 800 × 0,19 × 56,4)."""
+        from fuel_tracking.services.stock_initial_sources import SEL_SRC_FORMULE_CLOSING, puissance_ge_formule_closing, theoretical_conso
+
+        kw, batt, motif = puissance_ge_formule_closing(7.0, 0.0, 30.0, 3460.0)
+        self.assertEqual((kw, batt, motif), (24.0, 16.07, None))
+        kw, batt, _ = puissance_ge_formule_closing(4.15, 0.0, 60.0, 800.0)
+        self.assertEqual(batt, round(800 * 0.19 * 56.4 / 1000, 2))                                   # plafond batterie
+        self.assertEqual(kw, round((4150 * 1.05 * 1.025 / 0.95 + 800 * 0.19 * 56.4) / 1000, 2))
+        self.assertIn("capacité batterie", puissance_ge_formule_closing(7.0, None, 30.0, None)[2])
+        # dans la chaîne : GE 30 kVA → PRP 24 kW ; puissance retenue 24 kW, taux de charge 100 %
+        base = self.base(p_load_dc_kw=7.0, prp_kva=[30.0], prp_kw=[24.0], batterie_ah=3460.0, load_ac_closing_w=0.0)
+        r = theoretical_conso(base)
+        self.assertEqual((r["p_retenue_kw"], r["p_retenue_source"], r["taux_charge"]), (24.0, SEL_SRC_FORMULE_CLOSING, 1.0))
+        self.assertIn("formule du Closing", r["p_retenue_motif"])
+        # recharge batterie Snowflake présente : règle inchangée (Load DC + recharge)
+        self.assertEqual(theoretical_conso({**base, "p_batt_kw": 1.0})["p_retenue_source"], "LOAD_DC_PLUS_RECHARGE_BATTERIE")
+        # GE sans temps de marche ou capacité batterie absente : Load DC seul, avec la raison
+        r = theoretical_conso({**base, "tm_retenu_h": 0})
+        self.assertEqual(r["p_retenue_source"], "LOAD_DC_SEUL")
+        r = theoretical_conso({**base, "batterie_ah": None})
+        self.assertEqual(r["p_retenue_source"], "LOAD_DC_SEUL")
+        self.assertIn("formule du Closing impossible", r["p_retenue_motif"])
+        # puissance GE ou redresseur mesurée : jamais la formule
+        self.assertEqual(theoretical_conso({**base, "p_rect_kw": 5.0})["p_retenue_source"], "PUISSANCE_MEDIANE_REDRESSEUR")
 
     def test_cas_non_calculables(self):
         from fuel_tracking.services.stock_initial_sources import theoretical_conso

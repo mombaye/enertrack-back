@@ -1657,6 +1657,30 @@ def _fuel_sensor_conso(levels: dict, d0, d1) -> dict:
 SEL_SRC_GE, SEL_SRC_RECT = "PUISSANCE_MEDIANE_GE", "PUISSANCE_MEDIANE_REDRESSEUR"
 SEL_SRC_LOAD_BATT, SEL_SRC_LOAD = "LOAD_DC_PLUS_RECHARGE_BATTERIE", "LOAD_DC_SEUL"
 SEL_SRC_GRID = "PUISSANCE_GRID_MEDIANE"   # dernier recours (décision du 26/11/2026) : toutes les autres puissances n.d.
+SEL_SRC_FORMULE_CLOSING = "LOAD_PLUS_RECHARGE_BATTERIE_FORMULE_CLOSING"
+
+# Formule du Closing « Puissance maximale Disponible recharge batterie [W] » (décision du 05/12/2026), pour les sites sans
+# puissance GE ni redresseur et sans recharge batterie mesurée dans Snowflake, mais dont le GE a tourné :
+#   recharge (W) = min(PRP kVA × 0,8 × 1000 − Load DC × 1,05 × 1,025 ÷ 0,95 − Load AC × 1,025 ; Capacité batterie Ah × 0,19 × 56,4)
+#   (PRP 0 → 0) ; puissance débitée par le GE = Load DC × 1,05 × 1,025 ÷ 0,95 + Load AC × 1,025 + recharge
+#   (= « % Charge du GE Boost Time » × PRP du Closing).
+CLOSING_PF, CLOSING_DC_COEF, CLOSING_AC_COEF = 0.8, 1.05 * 1.025 / 0.95, 1.025
+CLOSING_FACTEUR_CHARGE_BATT, CLOSING_TENSION_BATT_V = 0.19, 56.4
+
+
+def puissance_ge_formule_closing(load_dc_kw, load_ac_kw, prp_kva, batterie_ah) -> tuple[float | None, float | None, str | None]:
+    """(puissance GE kW, recharge batterie kW, raison si n.d.) selon la formule du Closing. Load AC absent → non ajouté
+    (raison donnée) ; Load DC, PRP ou capacité batterie absents → n.d. (jamais 0 inventé)."""
+    if load_dc_kw is None:
+        return None, None, "Load DC telco n.d."
+    if not prp_kva:
+        return None, None, "Puissance PRP (kVA) n.d."
+    if batterie_ah is None:
+        return None, None, "capacité batterie installée (Ah) absente du fichier de clôture"
+    charge_w = load_dc_kw * 1000 * CLOSING_DC_COEF + (load_ac_kw or 0) * 1000 * CLOSING_AC_COEF
+    dispo_w = min(prp_kva * CLOSING_PF * 1000 - charge_w, batterie_ah * CLOSING_FACTEUR_CHARGE_BATT * CLOSING_TENSION_BATT_V)
+    dispo_w = max(dispo_w, 0.0)   # charge déjà au-delà de la PRP : aucune recharge disponible (jamais négative)
+    return round((charge_w + dispo_w) / 1000, 2), round(dispo_w / 1000, 2), None
 TAUX_CHARGE_MAX = 1.05            # au-delà de 105 % de la PRP : puissance incohérente avec le GE, aucune conso calculée
 TAUX_CHARGE_EXTRAPOLATION = 0.5   # en dessous de 50 % : extrapolation de la parabole (points 50 / 75 / 100 %)
 
@@ -1692,7 +1716,19 @@ def _bandes(prefix: str, values: list, med: float | None, poids: list | None = N
     return out
 
 
-SRC_PREFIX = {SEL_SRC_GE: "p_ge", SEL_SRC_RECT: "p_rect", SEL_SRC_LOAD_BATT: "p_load_dc", SEL_SRC_LOAD: "p_load_dc", SEL_SRC_GRID: "p_grid"}
+SRC_PREFIX = {SEL_SRC_GE: "p_ge", SEL_SRC_RECT: "p_rect", SEL_SRC_LOAD_BATT: "p_load_dc", SEL_SRC_LOAD: "p_load_dc", SEL_SRC_GRID: "p_grid",
+              SEL_SRC_FORMULE_CLOSING: "p_load_dc"}
+
+
+def _niveau_kw(e: dict, out: dict, p_source):
+    """Puissance GE d'un niveau (min / crête…) à partir de la valeur de la source : formule du Closing appliquée au Load DC du
+    niveau, ou valeur + recharge batterie (Load DC + recharge), ou valeur telle quelle."""
+    if p_source is None:
+        return None
+    if out.get("p_retenue_source") == SEL_SRC_FORMULE_CLOSING:
+        return puissance_ge_formule_closing(p_source, _kw_w(e.get("load_ac_closing_w")), _prp_kva(e), e.get("batterie_ah"))[0]
+    extra = (e.get("p_batt_kw") or 0) if SRC_PREFIX.get(out.get("p_retenue_source")) == "p_load_dc" else 0
+    return round(p_source + extra, 2)
 
 
 def _conso_ponderee(e: dict, out: dict) -> dict:
@@ -1718,9 +1754,9 @@ def _conso_ponderee(e: dict, out: dict) -> dict:
     if any(v is None for v in pct.values()):
         r["conso_ponderee_motif"] = "répartition du temps par niveau de puissance n.d. (valeurs journalières absentes)"
         return r
-    extra = (e.get("p_batt_kw") or 0) if pre == "p_load_dc" else 0   # Load DC + recharge batterie : la recharge s'ajoute à chaque niveau
-    niveaux = (("crête", e.get(f"{pre}_crete_moy_kw"), pct["crete"]), ("médiane", out["p_retenue_kw"] - extra, pct["mediane"]),
-               ("minimale", e.get(f"{pre}_min_moy_kw"), pct["min"]))
+    # Load DC + recharge batterie : la recharge s'ajoute à chaque niveau ; formule du Closing : appliquée au Load DC du niveau
+    niveaux = (("crête", _niveau_kw(e, out, e.get(f"{pre}_crete_moy_kw")), pct["crete"]), ("médiane", out["p_retenue_kw"], pct["mediane"]),
+               ("minimale", _niveau_kw(e, out, e.get(f"{pre}_min_moy_kw")), pct["min"]))
     a, b, c, prp, tm = out["cph_a"], out["cph_b"], out["cph_c"], e["prp_kw"][0], float(e["tm_retenu_h"])
     total, detail = 0.0, []
     for nom, p, part in niveaux:
@@ -1730,7 +1766,6 @@ def _conso_ponderee(e: dict, out: dict) -> dict:
         if p is None:
             r["conso_ponderee_motif"] = f"puissance {nom} n.d."
             return r
-        p = round(p + extra, 2)
         x = p / prp
         if x > TAUX_CHARGE_MAX:
             r["conso_ponderee_motif"] = f"puissance {nom} {p:g} kW > 105 % de la PRP ({prp:g} kW) : incohérente avec le GE"
@@ -1749,6 +1784,15 @@ def _conso_ponderee(e: dict, out: dict) -> dict:
     if r["conso_ponderee_extrapolation"]:
         r["conso_ponderee_motif"] = "un niveau à moins de 50 % de charge : estimation mathématique (extrapolation de la courbe)"
     return r
+
+
+def _kw_w(v) -> float | None:
+    return None if v is None else round(float(v) / 1000, 4)
+
+
+def _prp_kva(e: dict) -> float | None:
+    kva = e.get("prp_kva") or []
+    return float(kva[0]) if len(kva) == 1 and kva[0] else None
 
 
 def theoretical_conso(e: dict) -> dict:
@@ -1785,15 +1829,12 @@ def cph_min_med_max(e: dict, out: dict) -> dict:
         for k, _, _ in CPH_NIVEAUX:
             r[f"cph_{k}_motif"] = base_motif
         return r
-    extra = (e.get("p_batt_kw") or 0) if pre == "p_load_dc" else 0
     a, b, c, prp = out["cph_a"], out["cph_b"], out["cph_c"], e["prp_kw"][0]
     for k, champ, nom in CPH_NIVEAUX:
-        p = out["p_retenue_kw"] if champ is None else e.get(f"{pre}_{champ}")
+        p = out["p_retenue_kw"] if champ is None else _niveau_kw(e, out, e.get(f"{pre}_{champ}"))
         if p is None:
             r[f"cph_{k}_motif"] = f"puissance {nom} n.d. pour la source retenue"
             continue
-        if champ is not None:
-            p = round(p + extra, 2)
         x = p / prp
         r[f"cph_{k}_p_kw"], r[f"cph_{k}_taux_charge"] = p, round(x, 4)
         if x > TAUX_CHARGE_MAX:
@@ -1822,7 +1863,7 @@ def _theoretical_conso_cph(e: dict) -> dict:
     Une étape impossible → null avec la raison, jamais 0."""
     out = {"p_retenue_kw": None, "p_retenue_source": None, "p_retenue_motif": None, "p_retenue_reserve": False,
            "taux_charge": None, "taux_charge_motif": None, "cph_l_h": None, "cph_a": None, "cph_b": None, "cph_c": None,
-           "cph_extrapolation": False, "conso_theorique_l": None, "conso_theorique_motif": None}
+           "cph_extrapolation": False, "conso_theorique_l": None, "conso_theorique_motif": None, "p_formule_recharge_kw": None}
     ge, rect = e.get("p_ge_kw"), e.get("p_rect_kw")
     cand = [(v, src) for v, src in ((ge, SEL_SRC_GE), (rect, SEL_SRC_RECT)) if v is not None and v > 0]
     if cand:
@@ -1832,8 +1873,21 @@ def _theoretical_conso_cph(e: dict) -> dict:
         out["p_retenue_kw"] = round(e["p_load_dc_kw"] + (batt or 0), 2)
         out["p_retenue_source"] = SEL_SRC_LOAD_BATT if batt is not None else SEL_SRC_LOAD
         if batt is None:
-            out["p_retenue_reserve"] = True
-            out["p_retenue_motif"] = "recharge batterie n.d. : Load DC telco seul (puissance probablement sous-estimée)"
+            f_kw, f_batt, f_motif = (puissance_ge_formule_closing(e["p_load_dc_kw"], _kw_w(e.get("load_ac_closing_w")), _prp_kva(e),
+                                                                  e.get("batterie_ah"))
+                                     if (e.get("tm_retenu_h") or 0) > 0 else (None, None, "GE sans temps de marche"))
+            if f_kw is not None:
+                out["p_retenue_kw"], out["p_retenue_source"] = f_kw, SEL_SRC_FORMULE_CLOSING
+                out["p_formule_recharge_kw"] = f_batt
+                out["p_retenue_motif"] = (
+                    f"recharge batterie Snowflake n.d. : formule du Closing — Load DC {e['p_load_dc_kw']:g} kW × 1,05 × 1,025 ÷ 0,95"
+                    + (f" + Load AC {_kw_w(e.get('load_ac_closing_w')):g} kW × 1,025" if e.get("load_ac_closing_w") is not None
+                       else " (Load AC absent du fichier : non ajouté)")
+                    + f" + recharge disponible {f_batt:g} kW (min(PRP × 0,8 − charge ; {e.get('batterie_ah'):g} Ah × 0,19 × 56,4 V))")
+            else:
+                out["p_retenue_reserve"] = True
+                out["p_retenue_motif"] = ("recharge batterie n.d. : Load DC telco seul (puissance probablement sous-estimée)"
+                                          + (f" ; formule du Closing impossible : {f_motif}" if f_motif else ""))
     elif e.get("p_grid_kw") is not None and e["p_grid_kw"] > 0:
         out["p_retenue_kw"], out["p_retenue_source"] = e["p_grid_kw"], SEL_SRC_GRID
         out["p_retenue_motif"] = "puissances GE, redresseur et load DC n.d. : Puissance Grid médiane mesurée retenue"
@@ -2368,6 +2422,9 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         # correctifs du 01/12/2026 : Index Compteur FMS → compteur contrôleur GE → relevé de terrain → Alarme day_dg_on FMS →
         # Alarme day_rectifier_on FMS (hors réseau), source incohérente avec les kWh produits écartée (voir retained_runtime).
         e = r["estimation_theorique"]
+        # formule du Closing (recharge batterie) : capacité batterie et load AC de la ligne du fichier de clôture
+        e["batterie_ah"] = _f(li.get("batterie_ah") if li.get("batterie_ah") is not None else lf.get("batterie_ah"))
+        e["load_ac_closing_w"] = _f(li.get("load_ac_closing_w") if li.get("load_ac_closing_w") is not None else lf.get("load_ac_closing_w"))
         e.update(retained_runtime(e))
         e.pop("_kwh_jours", None)   # valeurs journalières de contrôle, hors API
         e.update(theoretical_conso(e))

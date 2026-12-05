@@ -119,6 +119,9 @@ def closing_stock_rows(rows) -> tuple[list[dict], dict]:
                     "conso_closing": _first_idx(header, "qtité cons considéréé", i1 + 1, i_end),
                     "conso_niveau": _first_idx(header, "qtité consommée sur la période de relevé niveau fuel", i1 + 1, i_end),
                     "marque_ge_1": _first_idx(header, "marque ge installé #1"), "type_ge_1": _first_idx(header, "type de ge #1"),
+                    # formule « Puissance maximale Disponible recharge batterie [W] » du Closing (décision du 05/12/2026)
+                    "batterie_ah": _first_idx(header, "capacité totale batterie installée"),
+                    "load_ac_w": _first_idx(header, "load moyen ac mesuré"), "load_dc_w": _first_idx(header, "load moyen dc mesuré"),
                     "marque_ge_2": _first_idx(header, "marque ge installé #2"), "type_ge_2": _first_idx(header, "type de ge #2"),
                 }
             continue
@@ -139,6 +142,8 @@ def closing_stock_rows(rows) -> tuple[list[dict], dict]:
             "compteur_terrain_initial_h": F.parse_number(get("compteur_initial")),
             # bloc « Date de Relevé Finale » du Closing : quantité laissée et compteur relevés à cette date
             "stock_terrain_final_l": F.parse_number(get("stock_final")), "compteur_terrain_final_h": F.parse_number(get("compteur_final")),
+            "batterie_ah": F.parse_number(get("batterie_ah")), "load_ac_closing_w": F.parse_number(get("load_ac_w")),
+            "load_dc_closing_w": F.parse_number(get("load_dc_w")),
             # GE #1 puis #2 (« / » si deux GE), comme le registre : type de GE du site lu dans le fichier de clôture du mois
             **_ge_labels([(get("marque_ge_1"), get("type_ge_1")), (get("marque_ge_2"), get("type_ge_2"))]),
         })
