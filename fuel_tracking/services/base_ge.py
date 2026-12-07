@@ -9,6 +9,9 @@ Fabricant GE (facultatif, Base GE VF5 : quand la colonne existe, c'est elle qui 
 Onglet « GENSET DB » du même fichier (Base GE VF5, décision du 25/11/2026) : PRP [kVA] et courbe CPH (a, b, c) par type de GE,
 lus à l'import et gardés dans le résumé du lot ; source PRIORITAIRE de la PRP et des courbes du Suivi Conso (GENSET DB du
 Closing de référence et fiches constructeur seulement pour un type absent de cet onglet).
+Colonne facultative « Capacité (totale) batterie installée [Ah] » (décision du Fuel Manager du 07/12/2026, plus de fichier
+Output App Fuel à partir de novembre) : source de la capacité batterie de la formule du Closing (puissance GE des sites sans
+puissance GE / redresseur ni recharge batterie Snowflake) ; case vide → rien (jamais 0).
 Chaque ligne devient une ligne d'import (FuelImportRow) : ACCEPTED ; WARNING si site inconnu de Gestion des sites, doublon
 (première occurrence conservée) ou type vide ; jamais de type inventé. Le dernier fichier importé fait foi (relu par ge_info).
 """
@@ -34,7 +37,8 @@ def find_header(rows) -> tuple[int, dict] | None:
             kva = next((i for i, x in enumerate(h) if x.startswith("puissance ge")), None)
             nom = h.index("nom") if "nom" in h else None
             fab = h.index("fabricant ge") if "fabricant ge" in h else None   # Base GE VF5 : colonne fabricant à part
-            return n, {"site": h.index("site id"), "type": h.index("type de ge"), "kva": kva, "nom": nom, "fab": fab}
+            batt = next((i for i, x in enumerate(h) if "batterie" in x and "capacit" in x), None)   # capacité batterie (Ah)
+            return n, {"site": h.index("site id"), "type": h.index("type de ge"), "kva": kva, "nom": nom, "fab": fab, "batt": batt}
     return None
 
 
@@ -70,6 +74,9 @@ def process_base_ge_file(batch, file_bytes: bytes, file_name: str) -> dict:
         raw = {"site_id": site_raw, "nom": F._jsonable(get(row, "nom")), "type_ge": typ, "puissance_ge_kva": kva}
         if cols.get("fab") is not None:
             raw["fabricant_ge"] = fab
+        if cols.get("batt") is not None:
+            ah = F.parse_number(get(row, "batt"))
+            raw["batterie_ah"] = ah if ah is not None and ah > 0 else None   # 0 ou vide : capacité non renseignée
         msgs, status = [], Row.ValidationStatus.ACCEPTED
         if key in seen:
             msgs.append({"code": "DUPLICATE_ALREADY_IMPORTED", "message": "Site déjà présent plus haut : première occurrence conservée."})
@@ -243,3 +250,25 @@ def split_label(label, brands) -> tuple[str | None, str | None]:
         if up.startswith(b.upper()) and (len(lab) == n or not lab[n].isalnum()):
             return lab[:n].strip(), lab[n:].strip() or None
     return None, lab
+
+
+def latest_batteries() -> tuple[dict[str, float], str | None]:
+    """site → capacité batterie installée (Ah) du dernier fichier Base GE importé (colonne facultative ; sites avec ou sans
+    type de GE, première occurrence) ; (valeurs, nom du fichier). Vide si aucun fichier ou colonne absente."""
+    from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
+
+    b = B.objects.filter(source_type="BASE_GE").exclude(status__in=("REJECTED", "FAILED")).order_by("-received_at").first()
+    if b is None:
+        return {}, None
+    out: dict[str, float] = {}
+    seen = set()
+    for sid_res, sid_raw, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
+                                  .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
+        key = (sid_res or sid_raw or "").strip().upper()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        ah = (raw or {}).get("batterie_ah")
+        if ah is not None:
+            out[key] = float(ah)
+    return out, b.file_name

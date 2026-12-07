@@ -1676,7 +1676,7 @@ def puissance_ge_formule_closing(load_dc_kw, load_ac_kw, prp_kva, batterie_ah) -
     if not prp_kva:
         return None, None, "Puissance PRP (kVA) n.d."
     if batterie_ah is None:
-        return None, None, "capacité batterie installée (Ah) absente du fichier de clôture"
+        return None, None, "capacité batterie installée (Ah) absente du fichier Base GE et du fichier de clôture"
     charge_w = load_dc_kw * 1000 * CLOSING_DC_COEF + (load_ac_kw or 0) * 1000 * CLOSING_AC_COEF
     dispo_w = min(prp_kva * CLOSING_PF * 1000 - charge_w, batterie_ah * CLOSING_FACTEUR_CHARGE_BATT * CLOSING_TENSION_BATT_V)
     dispo_w = max(dispo_w, 0.0)   # charge déjà au-delà de la PRP : aucune recharge disponible (jamais négative)
@@ -1883,7 +1883,8 @@ def _theoretical_conso_cph(e: dict) -> dict:
                     f"recharge batterie Snowflake n.d. : formule du Closing — Load DC {e['p_load_dc_kw']:g} kW × 1,05 × 1,025 ÷ 0,95"
                     + (f" + Load AC {_kw_w(e.get('load_ac_closing_w')):g} kW × 1,025" if e.get("load_ac_closing_w") is not None
                        else " (Load AC absent du fichier : non ajouté)")
-                    + f" + recharge disponible {f_batt:g} kW (min(PRP × 0,8 − charge ; {e.get('batterie_ah'):g} Ah × 0,19 × 56,4 V))")
+                    + f" + recharge disponible {f_batt:g} kW (min(PRP × 0,8 − charge ; {e.get('batterie_ah'):g} Ah × 0,19 × 56,4 V)"
+                    + (f", capacité batterie : {e['batterie_ah_source']})" if e.get("batterie_ah_source") else ")"))
             else:
                 out["p_retenue_reserve"] = True
                 out["p_retenue_motif"] = ("recharge batterie n.d. : Load DC telco seul (puissance probablement sous-estimée)"
@@ -2244,7 +2245,9 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     rerr = _rect_report_fill(runtimes, fetch)   # correctif 3 : RECTIFIER_REPORT des sites hors réseau sans RECTIFIER_EFFICIENCY_STATUS
     _closing_ge = closing_genset_types(lines)   # type de GE lu sur la ligne du fichier de clôture du mois (2ᵉ source)
     _ge_now = __import__("fuel_tracking.services.ge_info", fromlist=["x"]).sites_info((r["site_id"] for r in rows), _closing_ge)
-    from fuel_tracking.services.base_ge import latest_types as _latest_types
+    from fuel_tracking.services.base_ge import latest_batteries as _latest_batteries, latest_types as _latest_types
+
+    _batt_base, _batt_file = _latest_batteries()   # capacité batterie (Ah) du fichier Base GE : source prioritaire
 
     _base_kva = {k: v[1] for k, v in _latest_types()[0].items() if v[1]}
     _kinds = {}
@@ -2422,8 +2425,13 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         # correctifs du 01/12/2026 : Index Compteur FMS → compteur contrôleur GE → relevé de terrain → Alarme day_dg_on FMS →
         # Alarme day_rectifier_on FMS (hors réseau), source incohérente avec les kWh produits écartée (voir retained_runtime).
         e = r["estimation_theorique"]
-        # formule du Closing (recharge batterie) : capacité batterie et load AC de la ligne du fichier de clôture
-        e["batterie_ah"] = _f(li.get("batterie_ah") if li.get("batterie_ah") is not None else lf.get("batterie_ah"))
+        # formule du Closing (recharge batterie) : capacité batterie du fichier Base GE (décision du Fuel Manager du 07/12/2026),
+        # à défaut celle de la ligne du fichier de clôture ; load AC de la ligne du fichier de clôture
+        _ah_base = _batt_base.get(r["site_id"].upper())
+        _ah_clo = _f(li.get("batterie_ah") if li.get("batterie_ah") is not None else lf.get("batterie_ah"))
+        e["batterie_ah"] = _ah_base if _ah_base is not None else _ah_clo
+        e["batterie_ah_source"] = (f"Fichier Base GE ({_batt_file})" if _ah_base is not None else
+                                   "fichier de clôture" if _ah_clo is not None else None)
         e["load_ac_closing_w"] = _f(li.get("load_ac_closing_w") if li.get("load_ac_closing_w") is not None else lf.get("load_ac_closing_w"))
         e.update(retained_runtime(e))
         e.pop("_kwh_jours", None)   # valeurs journalières de contrôle, hors API

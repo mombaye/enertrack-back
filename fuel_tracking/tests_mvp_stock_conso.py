@@ -1744,6 +1744,28 @@ class BaseGeImportTests(MvpBase):
         self.assertEqual(out["DKR_0001"]["type_ge"], "SDMO - K22")                       # fichier Base GE prioritaire
         self.assertIn("Fichier Base GE (Base GE.xlsx)", out["DKR_0001"]["source_ge"])
 
+    def test_capacite_batterie_base_ge(self):
+        """Décision du Fuel Manager du 07/12/2026 : capacité batterie (Ah) lue dans le fichier Base GE (colonne « Capacité totale
+        batterie installee Ah »), prioritaire sur le fichier de clôture ; case vide ou 0 → rien (jamais 0 inventé)."""
+        from fuel_tracking.services import base_ge as BG
+        from fuel_tracking.services import stock_import_pipeline as P
+        from fuel_tracking.services.stock_initial_sources import theoretical_conso
+
+        data = self._xlsx([[None, "Site ID", "NOM", "Fabricant GE", "Type de GE", "Puissance GE (KVA)", "Capacité totale batterie installee \nAh "],
+                           [None, "KDG_2714", "S1", "SDMO", "K33", 30, 3460],
+                           [None, "DKR_2842", "S2", "SDMO", "K22", 20, None],
+                           [None, "ZIG_0008", "S3", None, None, None, 0]])
+        P.process_bytes(data, "Base_GE_VF6.xlsx", "BASE_GE", origin="UPLOAD")
+        caps, f = BG.latest_batteries()
+        self.assertEqual((caps, f), ({"KDG_2714": 3460.0}, "Base_GE_VF6.xlsx"))
+        e = {"p_ge_kw": None, "p_rect_kw": None, "p_load_dc_kw": 7.0, "p_batt_kw": None, "prp_kva": [30.0], "prp_kw": [24.0],
+             "tm_retenu_h": 10.0, "batterie_ah": 3460.0, "batterie_ah_source": "Fichier Base GE (Base_GE_VF6.xlsx)",
+             "load_ac_closing_w": None, "type_ge": "K33", "courbes_cph": [(0.5, 3.2, 1.3)]}
+        r = theoretical_conso(e)
+        self.assertEqual(r["p_retenue_kw"], 24.0)
+        self.assertIn("capacité batterie : Fichier Base GE (Base_GE_VF6.xlsx)", r["p_retenue_motif"])
+        self.assertIn("absente du fichier Base GE", theoretical_conso({**e, "batterie_ah": None})["p_retenue_motif"])
+
     def test_tous_les_sites_du_fichier_affiches(self):
         """Suivi Carburant : chaque site du fichier Base GE est une ligne du tableau, même sans bilan de stock, sans calcul CPH,
         absent de Gestion des sites ou « sans GE » selon l'inventaire Snowflake ; valeurs absentes = n.d., jamais 0."""
