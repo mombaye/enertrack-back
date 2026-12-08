@@ -2065,16 +2065,16 @@ class RuntimeTableTests(OutputAppFuelImportTests):
             S.enrich(rows)
         e = rows[0]["estimation_theorique"]
         self.assertEqual((e["tm_terrain_h"], e["tm_index_fms_h"]), (120.5, 130.25))
-        # colonne de comparaison (affichage seul) : index panel GE final − initial ; la colonne « compteur contrôleur » n'est pas modifiée
-        self.assertEqual((e["tm_controleur_index_h"], e["tm_controleur_index_initial_h"], e["tm_controleur_index_final_h"]),
-                         (130.25, 1000.0, 1130.25))
-        self.assertNotIn("index panel", S.TM_SOURCES[1][2])
+        # compteur contrôleur (décision du Fuel Manager du 08/12/2026) : index panel GE final − initial, jamais une somme partielle
+        self.assertEqual((e["tm_controleur_h"], e["tm_controleur_visibilite_pct"]), (130.25, 100.0))
+        self.assertEqual((e["tm_controleur_index_initial_h"], e["tm_controleur_index_final_h"]), (1000.0, 1130.25))
+        rows = self._rows()
         with mock.patch.object(S, "_guard_readings", return_value=({}, None)), \
                 mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", df): {"index_h": 1130.25}}, None)):
             S.enrich(rows)
         e = rows[0]["estimation_theorique"]
-        self.assertIsNone(e["tm_controleur_index_h"])
-        self.assertIn("index compteur panel GE initial absent", e["tm_controleur_index_motif"])
+        self.assertIsNone(e["tm_controleur_h"])                                                 # index initial absent : n.d.
+        self.assertIn("index compteur panel GE initial absent", e["tm_controleur_motif"])
 
 
 class TotalsRowTests(MvpBase):
@@ -3443,7 +3443,7 @@ class RuntimeInvestigationsOct2026Tests(SimpleTestCase):
         self.assertEqual(o["tm_sources_ecartees"], ["compteur contrôleur GE (sous-estimé)"])
         # TMB_0115 : 17 h vs 25 h, écart 8 h ≤ 10 h → contrôleur gardé
         o = R(self.e(tm_controleur_h=17.0, tm_controleur_jours=28, tm_terrain_h=25.0))
-        self.assertEqual(o["tm_source"], "Compteur contrôleur GE (DG_RUNTIME_CONTROLLER)")
+        self.assertEqual(o["tm_source"], "Compteur contrôleur GE (index panel GE final − initial)")
 
     def test_controleur_sous_estime_par_alarmes_concordantes(self):
         from fuel_tracking.services.stock_initial_sources import retained_runtime as R
@@ -3791,11 +3791,9 @@ class RuntimeCorrectifsTests(MvpBase):
 
         o = R(self.e(tm_controleur_h=120.5, tm_controleur_jours=28, tm_terrain_h=100.0, tm_dg_on_h=90.0, tm_dg_on_jours=30))
         self.assertEqual((o["tm_retenu_h"], o["tm_source"], o["tm_controleur_visibilite_pct"]),
-                         (120.5, "Compteur contrôleur GE (DG_RUNTIME_CONTROLLER)", 93.3))
+                         (120.5, "Compteur contrôleur GE (index panel GE final − initial)", 100.0))   # 2 index : 100 %
         o = R(self.e(tm_index_fms_h=118.0, tm_controleur_h=120.5, tm_controleur_jours=28))
         self.assertEqual(o["tm_source"], "FMS")                                           # Index FMS reste premier
-        o = R(self.e(tm_controleur_h=120.5, tm_controleur_jours=10, tm_terrain_h=100.0))  # 33 % : écarté
-        self.assertEqual((o["tm_retenu_h"], o["tm_source"]), (100.0, "relevé de terrain"))
 
     def test_c2_compteur_fige_kwh(self):
         from fuel_tracking.services.stock_initial_sources import retained_runtime as R

@@ -2414,24 +2414,23 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         if figes and r["estimation_theorique"]["tm_index_fms_h"] is not None:
             r["estimation_theorique"]["tm_index_fms_h"] = None
             r["estimation_theorique"]["tm_index_fms_motif"] = " ; ".join(figes)
-        # Colonne de COMPARAISON (affichage seul, demande du 08/12/2026, proposition du Fuel Manager) : temps de marche du compteur
-        # contrôleur = différence des deux index compteur de la carte panel GE lus dans Snowflake (GENSET_REPORT.TOTAL_DG_RUNNING_HOUR)
-        # aux dates initiale et finale. N'entre PAS dans le temps de marche retenu (la colonne « compteur contrôleur » garde la somme
-        # des heures journalières DG_RUNTIME_CONTROLLER). Un index absent ou figé, ou final < initial → n.d. avec la raison.
+        # Temps de marche GE (compteur contrôleur), décision du Fuel Manager du 08/12/2026 : DIFFÉRENCE des deux index compteur de
+        # la carte panel GE lus par EnerTrack dans Snowflake (GENSET_REPORT.TOTAL_DG_RUNNING_HOUR) aux dates initiale et finale — plus
+        # la somme des heures journalières DG_RUNTIME_CONTROLLER (partielle quand des jours manquent). Index absent ou figé, ou final <
+        # initial → n.d. avec la raison, jamais calculé.
         _et = r["estimation_theorique"]
-        _et.update(tm_controleur_index_h=None, tm_controleur_index_initial_h=fi, tm_controleur_index_final_h=ff,
-                   tm_controleur_index_ecart_h=None)
+        _et.update(tm_controleur_index_initial_h=fi, tm_controleur_index_final_h=ff)
         if fi is None or ff is None:
-            _et["tm_controleur_index_motif"] = ("index compteur panel GE " + " et ".join(
-                x for x, v in (("initial", fi), ("final", ff)) if v is None) + " absent (Snowflake) : n.d.")
+            _m = ("index compteur panel GE " + " et ".join(x for x, v in (("initial", fi), ("final", ff)) if v is None)
+                  + " absent (Snowflake) : temps de marche n.d.")
+            _et.update(tm_controleur_h=None, tm_controleur_jours=None, tm_controleur_motif=_m)
         elif figes:
-            _et["tm_controleur_index_motif"] = " ; ".join(figes)
+            _et.update(tm_controleur_h=None, tm_controleur_jours=None, tm_controleur_motif=" ; ".join(figes))
         elif ff < fi:
-            _et["tm_controleur_index_motif"] = f"index compteur panel GE final ({ff:g} h) inférieur à l'initial ({fi:g} h) : n.d."
+            _et.update(tm_controleur_h=None, tm_controleur_jours=None,
+                       tm_controleur_motif=f"index compteur panel GE final ({ff:g} h) inférieur à l'initial ({fi:g} h) : n.d.")
         else:
-            _et.update(tm_controleur_index_h=round(ff - fi, 2), tm_controleur_index_motif=None)
-            if _et.get("tm_controleur_h") is not None:   # écart avec la somme journalière (index − somme), pour comparer les 2 méthodes
-                _et["tm_controleur_index_ecart_h"] = round(_et["tm_controleur_index_h"] - _et["tm_controleur_h"], 2)
+            _et.update(tm_controleur_h=round(ff - fi, 2), tm_controleur_jours=_et.get("tm_jours_periode"), tm_controleur_motif=None)
         # Temps de marche GE (relevé de terrain), décision du 04/12/2026 : les relevés d'index compteur faits SUR SITE passent avant
         # l'alarme day_dg_on. Fichier de clôture d'abord ; à défaut, relevé visuel du compteur saisi dans ENOC (gardien / refueling).
         h_t, m_t, src_t = terrain_runtime(
@@ -2546,7 +2545,7 @@ def _tol_h(a: float, b: float) -> float:
     """Écart toléré entre deux temps de marche : max(10 h, 20 % de la plus grande valeur) (même règle que terrain_check)."""
     return max(TM_TERRAIN_ECART_MIN_H, TM_TERRAIN_ECART_PCT * max(a, b))
 TM_SOURCES = (("tm_index_fms", "Index Compteur FMS", "FMS"),
-              ("tm_controleur", "compteur contrôleur GE", "Compteur contrôleur GE (DG_RUNTIME_CONTROLLER)"),
+              ("tm_controleur", "compteur contrôleur GE", "Compteur contrôleur GE (index panel GE final − initial)"),
               ("tm_terrain", "relevé de terrain", "relevé de terrain"),
               ("tm_dg_on", "Alarme day_dg_on FMS", "Alarme day_dg_on FMS"),
               ("tm_rectifier", "Alarme day_rectifier_on FMS", "Alarme day_rectifier_on FMS"))
@@ -2564,7 +2563,7 @@ def _kwh_ge(e: dict) -> float | None:
 def retained_runtime(e: dict) -> dict:
     """Visibilité (%) de chaque source de temps de marche GE et temps de marche retenu.
       - Alarme day_dg_on FMS : jours renseignés (GENSET_REPORT) ÷ jours de la période ;
-      - compteur contrôleur GE (DG_RUNTIME_CONTROLLER, « RH » du Support Group) : jours renseignés ÷ jours de la période ;
+      - compteur contrôleur GE (index panel GE final − initial, décision du 08/12/2026) : 100 % quand les deux index existent ;
       - Alarme day_rectifier_on FMS : créneaux 5 min reçus ÷ (288 × jours de la période) — ou, hors réseau sans
         RECTIFIER_EFFICIENCY_STATUS, jours RECTIFIER_REPORT calculables ÷ jours de la période ;
       - Index Compteur FMS et relevé de terrain : compteur cumulatif lu aux deux dates du fichier → 100 % quand les deux
@@ -2579,7 +2578,7 @@ def retained_runtime(e: dict) -> dict:
     pct = lambda n: round(100 * n / jours, 1) if jours > 0 and n is not None else None  # noqa: E731
     vis = {
         "tm_index_fms": 100.0 if e.get("tm_index_fms_h") is not None else None,
-        "tm_controleur": pct(e.get("tm_controleur_jours")) if e.get("tm_controleur_h") is not None else None,
+        "tm_controleur": 100.0 if e.get("tm_controleur_h") is not None else None,
         "tm_terrain": 100.0 if e.get("tm_terrain_h") is not None else None,
         "tm_dg_on": pct(e.get("tm_dg_on_jours")) if e.get("tm_dg_on_h") is not None else None,
         "tm_rectifier": (e.get("tm_rectifier_dispo_pct") if e.get("tm_rectifier_h") is not None else None),
@@ -2768,7 +2767,7 @@ TOTAL_FIELDS = {
     "stock_final_sources": ("terrain_l", "gardiennage_l", "fms_l", "retenue_l", "compteur_terrain_h", "compteur_gardiennage_h",
                             "compteur_fms_h", "compteur_retenu_h"),
     "estimation_theorique": ("prp_kva", "prp_kw", "tm_dg_on_h", "tm_rectifier_h", "tm_terrain_h", "tm_index_fms_h", "tm_controleur_h",
-                             "tm_controleur_index_h", "tm_retenu_h",
+                             "tm_retenu_h",
                              "p_rect_kw", "p_ge_kw", "p_grid_kw", "p_load_dc_kw", "p_batt_kw", "p_retenue_kw", "p5_ge_kw", "tm_ge_status1_h",
                              "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l"),
     "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l"),
