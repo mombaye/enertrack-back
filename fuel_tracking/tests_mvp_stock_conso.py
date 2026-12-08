@@ -534,6 +534,13 @@ class OutputAppFuelImportTests(TmpRootMixin, MvpBase):
         b = P.process_bytes(self.output_bytes(), "Output App Fuel.xlsx", "CLOSING", origin="UPLOAD")
         self.assertEqual(b.summary["stocks_closing"]["sites_sans_ge"], ["DKR_0003"])
         self.assertEqual(sites_without_genset("2026-10"), {"DKR_0003"})
+        # novembre sans fichier Output (programme autonome) : l'affichage garde la dernière liste connue (octobre)
+        self.assertEqual(sites_without_genset("2026-11"), set())
+        self.assertEqual(sites_without_genset("2026-11", latest=True), {"DKR_0003"})
+        self.assertEqual(sites_without_genset("2026-09", latest=True), set())          # jamais la liste d'un mois suivant
+        from fuel_tracking.services.conso_comparison import fuel_stock_sites
+
+        self.assertNotIn("DKR_0003", fuel_stock_sites("2026-11"))
         cov = final_stock_coverage({"DKR_0001", "DKR_0003"}, mois="2026-10")
         self.assertEqual((cov["mois"], cov["sites_base"], cov["sites_sans_ge_exclus"]), ("2026-10", 1, 1))
         self.assertNotIn("DKR_0003", cov["sans_releve"])

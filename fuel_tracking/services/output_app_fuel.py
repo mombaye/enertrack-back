@@ -105,20 +105,26 @@ def parse_rows(rows) -> list[dict]:
     return out
 
 
-def sites_without_genset(month: str) -> set[str]:
+def sites_without_genset(month: str, latest: bool = False) -> set[str]:
     """Sites déclarés « Site sans GE et sans cuve » par le fichier Output App Fuel du mois `month` (AAAA-MM) : hors périmètre
-    carburant ce mois-là (jamais comptés « sans relevé » ni « non calculable »)."""
+    carburant ce mois-là (jamais comptés « sans relevé » ni « non calculable »).
+    `latest=True` (affichage du Suivi Carburant, 08/12/2026) : mois sans fichier Output (novembre et après, programme autonome)
+    → liste du DERNIER fichier Output d'un mois antérieur, pour garder le même périmètre « sites avec GE » que ce mois-là."""
     from fuel_tracking.models import FuelImportBatch
     from fuel_tracking.services.closing_upload import CANCEL_KEY, MONTH_KEY, final_stock_month
 
-    out = set()
+    by_month: dict[str, set[str]] = {}
     for b in FuelImportBatch.objects.filter(source_type="CLOSING", summary__stocks_closing__format=FILE_LABEL):
         s = b.summary or {}
         if CANCEL_KEY in s:
             continue
-        if (s.get(MONTH_KEY) or final_stock_month(b)[0]) == month:
-            out |= {x.upper() for x in (s.get("stocks_closing") or {}).get("sites_sans_ge") or []}
-    return out
+        m = s.get(MONTH_KEY) or final_stock_month(b)[0]
+        if m:
+            by_month.setdefault(m, set()).update(x.upper() for x in (s.get("stocks_closing") or {}).get("sites_sans_ge") or [])
+    if month in by_month or not latest:
+        return by_month.get(month, set())
+    before = sorted(m for m in by_month if m < month)
+    return by_month[before[-1]] if before else set()
 
 
 def backfill_sites_without_genset() -> int:

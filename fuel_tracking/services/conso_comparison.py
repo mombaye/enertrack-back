@@ -543,7 +543,7 @@ def fuel_stock_sites(month: str) -> set[str]:
     """Sites qui ont un stock de carburant dans les fichiers de clôture, sans ceux déclarés « sans GE et sans cuve » pour le mois."""
     from fuel_tracking.services.output_app_fuel import sites_without_genset
 
-    return closing_base_sites() - sites_without_genset(month)
+    return closing_base_sites() - sites_without_genset(month, latest=True)   # mois sans Output : dernière liste connue (08/12/2026)
 
 
 def closing_base_sites() -> set[str]:
@@ -594,7 +594,7 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
                  | {orig.get(s, s) for s in bge})
     from fuel_tracking.services.output_app_fuel import sites_without_genset as _sans_ge
 
-    sans_ge_ops = _sans_ge(d_from.strftime("%Y-%m"))
+    sans_ge_ops = _sans_ge(d_from.strftime("%Y-%m"), latest=True)
     rows = [_row(cph_by_site.get(sid), balances.get(sid), d_from, d_to, days, targets.get(sid.upper()), {}, sans_ge_ops,
                  site_id=sid, site_name=bge.get(sid.upper())) for sid in ids]
     # Correspondance avec la base du fichier Closing : un site sans correspondance est AFFICHÉ mais jamais utilisé dans les totaux et indicateurs.
@@ -604,7 +604,7 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
 
     base = perimeter_sites(d_from.strftime("%Y-%m"))
     sf = snowflake_sites()
-    sans_ge = (((sf[0] - sf[1]) - base) if sf is not None else sites_without_genset(d_from.strftime("%Y-%m"))) - set(bge)
+    sans_ge = (((sf[0] - sf[1]) - base) if sf is not None else sites_without_genset(d_from.strftime("%Y-%m"), latest=True)) - set(bge)
     n_sans_ge = sum(1 for r in rows if r["site_id"].upper() in sans_ge)
     rows = [r for r in rows if r["site_id"].upper() not in sans_ge]
     for r in rows:
