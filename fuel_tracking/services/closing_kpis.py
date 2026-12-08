@@ -206,7 +206,14 @@ def computed_kpis(d_from: date, d_to: date, sites: set[str] | None = None) -> di
     M, P = _label(d_from, d_to), _label(p_from, p_to)
     N = f"{MOIS[nxt_first.month - 1]} {nxt_first.year}"
     v = lambda label, val: {"libelle": label, "valeur": None if val is None else round(val, 3)}  # noqa: E731
-    inv = _snowflake_inventory(sites, {b.site_id.upper() for b in rows})
+    # Nombres de sites = sites du TABLEAU (périmètre affiché, filtres de l'écran appliqués), jamais tout l'inventaire (08/12/2026)
+    inv = _snowflake_inventory(base, {b.site_id.upper() for b in rows})
+    if inv and base is not None:
+        from fuel_tracking.services.conso_comparison import base_ge_sites
+
+        inv["ge_ids"] = (inv["ge_ids"] | base_ge_sites()) & base    # GE selon Snowflake ou déclaré dans le fichier Base GE
+        inv["avec_ge"], inv["avec_ge_et_bilan"] = len(inv["ge_ids"]), len(inv["ge_ids"] & {b.site_id.upper() for b in rows})
+    n_sites = len(base) if base is not None else (inv["sites"] if inv else len(rows))
     out = {
         "nb_sites_ge": v("Nbre de site avec GE", inv["avec_ge"] if inv else len(rows)),
         "stock_initial_l": v(f"Quantité laissée dans les cuves aux dates de relevés de début ({P})", stock_ini),
@@ -223,7 +230,7 @@ def computed_kpis(d_from: date, d_to: date, sites: set[str] | None = None) -> di
         "conso_releves_l": v("Quantité consommée entre les dates de relevés", conso),
         "perdue_l": v("Quantité perdue", perdue),
         "check_l": v("CHECK", check),
-        "nb_sites": v("Nbre de site", inv["sites"] if inv else (len(base) if base is not None else len(rows))),
+        "nb_sites": v("Nbre de site", n_sites),
         "nb_jours": v("Nbre de jour de la période -->", n_days),
         "ecart_theorique_l": v("Ecart Conso Théorique Vs Conso Variation de Stock", vid),
         "vol_probable_l": v("Probable Quantité volée (Investigations à mener)", vols),
@@ -251,9 +258,9 @@ def computed_kpis(d_from: date, d_to: date, sites: set[str] | None = None) -> di
     D = {
         "nb_sites_ge": ((f"Snowflake — inventaire des sites ESCO ({INVENTORY_VIEW}), synchronisé le {inv['synchro']}." if inv else
                          "Inventaire Snowflake vide : nombre de sites qui ont un bilan sur la période (repli)."),
-                        "Nombre de sites de l'inventaire Snowflake avec au moins un groupe électrogène (DG_COUNT ≥ 1)"
-                        + (", restreint aux sites affichés." if sites is not None else "."),
-                        [("Sites avec GE (Snowflake)", inv["avec_ge"] if inv else None), ("dont avec un bilan sur la période", inv["avec_ge_et_bilan"] if inv else len(rows)),
+                        "Nombre de sites du tableau (périmètre affiché) avec au moins un groupe électrogène (Snowflake DG_COUNT ≥ 1 "
+                        "ou GE déclaré dans le fichier Base GE).",
+                        [("Sites avec GE", inv["avec_ge"] if inv else None), ("dont avec un bilan sur la période", inv["avec_ge_et_bilan"] if inv else len(rows)),
                          ("dont consommation calculée", len({b.site_id.upper() for b in calc} & inv["ge_ids"]) if inv else n_calc)]),
         "stock_initial_l": (f"{stock_src} — stock initial retenu par site.", sum_on + " Σ stock initial.",
                             [("Sites", n_calc), ("Σ stock initial (L)", stock_ini)]),
@@ -283,9 +290,9 @@ def computed_kpis(d_from: date, d_to: date, sites: set[str] | None = None) -> di
                      ("− Consommé (L)", conso), ("− Perdu (L)", perdue), ("= CHECK (L)", check)]),
         "nb_sites": ((f"Snowflake — inventaire des sites ESCO ({INVENTORY_VIEW}), synchronisé le {inv['synchro']}." if inv else
                       "Inventaire Snowflake vide : sites des fichiers de clôture (repli)."),
-                     "Nombre total de sites de l'inventaire Snowflake (avec ou sans GE)" + (", restreint aux sites affichés." if sites is not None else "."),
-                     [("Sites (Snowflake)", inv["sites"] if inv else None), ("dont avec GE", inv["avec_ge"] if inv else None),
-                      ("Sites du périmètre de suivi (fichiers de clôture)", len(base) if base is not None else len(rows))]),
+                     "Nombre de sites du tableau (périmètre de suivi affiché, filtres de l'écran appliqués).",
+                     [("Sites du tableau", n_sites), ("dont avec GE", inv["avec_ge"] if inv else None),
+                      ("dont connus de l'inventaire Snowflake", inv["sites"] if inv else None)]),
     }
     for key, (src, op, comps) in D.items():
         out[key]["detail"] = {"source": src, "operation": op, "perimetre": perim, "periode": [d_from.isoformat(), d_to.isoformat()],

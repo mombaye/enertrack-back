@@ -835,8 +835,11 @@ class SnowflakePerimeterTests(MvpBase):
         INV.objects.create(country="SN", data_id=3, site_id="DKR_0003", dg_count=2)
         self.assertEqual(perimeter_sites("2026-10"), {"DKR_0001", "DKR_0003"})   # aucun stock dans les fichiers ici
         k = kpis_for_period(date(2026, 10, 1), date(2026, 10, 31))["kpis"]
-        self.assertEqual((k["nb_sites"]["valeur"], k["nb_sites_ge"]["valeur"]), (3, 2))
+        # nombres de sites = sites du tableau (périmètre), pas tout l'inventaire : DKR_0002 (sans GE) n'est pas affiché
+        self.assertEqual((k["nb_sites"]["valeur"], k["nb_sites_ge"]["valeur"]), (2, 2))
         self.assertIn("Snowflake", k["nb_sites_ge"]["detail"]["source"])
+        k = kpis_for_period(date(2026, 10, 1), date(2026, 10, 31), {"DKR_0001"})["kpis"]   # filtre de l'écran
+        self.assertEqual((k["nb_sites"]["valeur"], k["nb_sites_ge"]["valeur"]), (1, 1))
 
 
 class PerimeterUnionTests(OutputAppFuelImportTests):
