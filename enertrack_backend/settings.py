@@ -478,6 +478,8 @@ FUEL_GENSET_DB_MONTH = os.getenv("FUEL_GENSET_DB_MONTH", "2026-09")
 # Stock final : relevé le plus récent parmi ces sources (ordre = priorité à date égale). ENOC = niveaux avant / après ravitaillement.
 # ENOC_TERRAIN / ENOC_GARDIENNAGE : à ajouter dès que leurs collections Mongo sont raccordées.
 FUEL_FINAL_STOCK_SOURCES = [x.strip() for x in os.getenv("FUEL_FINAL_STOCK_SOURCES", "ENOC_TERRAIN,ENOC_GARDIENNAGE,ENOC").split(",") if x.strip()]
+# Stock final (à partir de FUEL_APP_STOCK_START) : relevé ENOC accepté jusqu'à N jours APRÈS la fin de période, avec réserve (08/12/2026)
+FUEL_FINAL_STOCK_POST_DAYS = int(os.getenv("FUEL_FINAL_STOCK_POST_DAYS", "5"))
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.
 FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS = int(os.getenv("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", "6"))

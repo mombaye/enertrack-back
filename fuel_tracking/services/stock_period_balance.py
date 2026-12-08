@@ -59,10 +59,12 @@ def current_rule_version() -> str:
     return MVP_RULE_VERSION if bool(getattr(settings, "FUEL_MVP_IGNORE_VALIDATION", False)) or getattr(settings, "FUEL_APP_STOCK_START", None) \
         else RULE_VERSION
 D0 = Decimal("0")
-SOURCE_RANK = {"CLOSING": 1, "LOLIFORCE": 2, "SCSS": 2, "ENOC": 3}
+FMS_SOURCE = "FMS"  # niveau Fuel Sensor du jour de la borne (faits journaliers Snowflake), capteur déclaré fiable « Oui » (08/12/2026)
+SOURCE_RANK = {"FMS": 1, "CLOSING": 1, "LOLIFORCE": 2, "SCSS": 2, "ENOC": 3}
 SOURCE_LABEL = {"CLOSING": "Closing mensuel validé", "LOLIFORCE": "Gardiennage Loliforce validé", "SCSS": "Gardiennage SCSS validé",
                 "ENOC": "Relevé ENOC qualifié", "APP": "Stock final du bilan précédent (EnerTrack)",
-                "ENOC_TERRAIN": "Relevé terrain ENOC", "ENOC_GARDIENNAGE": "Relevé gardiennage ENOC"}
+                "ENOC_TERRAIN": "Relevé terrain ENOC", "ENOC_GARDIENNAGE": "Relevé gardiennage ENOC",
+                FMS_SOURCE: "Fuel Sensor FMS (Snowflake, capteur déclaré fiable)"}
 APP_SOURCE = "APP"  # stock initial repris du stock final du bilan précédent (règle MVP, à partir de FUEL_APP_STOCK_START)
 MIN_REFERENCE_L = Decimal(20)  # sous ce seuil, une référence (CPH théorique, Snowflake) ne permet pas de calculer un pourcentage d'écart
 COMPONENTS = ("truck_l", "carte_total_l", "transferts_entrants_l", "transferts_sortants_l", "vols_l", "vidanges_l",
@@ -102,6 +104,9 @@ def cfg() -> dict:
         # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS la borne : utilisable avec réserve
         # (campagne de relevés terrain étalée sur les premiers jours du mois suivant). 0 = jamais (règle stricte).
         "post_days": int(getattr(settings, "FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", 0) or 0),
+        # À partir de FUEL_APP_STOCK_START : relevé ENOC fait jusqu'à N jours APRÈS la fin de période accepté comme stock final
+        # (avec réserve ; le mois suivant repart de ce relevé), décision du 08/12/2026. 0 = jamais.
+        "final_post_days": int(getattr(settings, "FUEL_FINAL_STOCK_POST_DAYS", 5) or 0),
         # écart d'arrondi : |variation négative| ≤ tolérance = 0 L (ex. −0,0006 L issu des stocks à 12 décimales du fichier), pas une anomalie
         "neg_tolerance": Decimal(str(getattr(settings, "FUEL_BALANCE_NEGATIVE_TOLERANCE_L", 0) or 0)),
         # Mois de RÉFÉRENCE (ex. septembre 2026) : le bilan reprend TELLE QUELLE la ligne du fichier Closing (aucun recalcul)
@@ -178,6 +183,11 @@ def _candidate(o: dict, boundary, final: bool, c: dict) -> dict:
         # Ligne du fichier de clôture DU MOIS dont Ops a retenu un stock final relevé plus tard (ex. 28/10 dans le Closing de septembre) :
         # retenu avec réserve, bilan sur la période effective (le mois suivant repart de ce même relevé : pas de double comptage).
         tier = "CLOSING_RETENU_APRES"
+    if tier == "POSTERIEUR" and final and o["source_type"] not in ("CLOSING", APP_SOURCE) and c.get("app_stock_start") \
+            and _day(boundary) >= c["app_stock_start"] and -age <= c.get("final_post_days", 0):
+        # Novembre et après : relevé ENOC fait quelques jours après la fin du mois (≤ final_post_days) : stock final avec réserve,
+        # période effective jusqu'à ce relevé ; le mois suivant repart de ce même relevé (pas de double comptage).
+        tier = "ENOC_APRES_BORNE"
     if tier == "POSTERIEUR" and not final and o["source_type"] == APP_SOURCE:
         # Stock initial = stock final du bilan précédent relevé après la borne : continuité exacte avec le mois précédent.
         tier = "BILAN_PRECEDENT_APRES"
@@ -202,7 +212,7 @@ def _candidate(o: dict, boundary, final: bool, c: dict) -> dict:
 
 
 def _tier_rank(tier: str) -> int:
-    return {"EXACT": 0, "FRAIS": 1, "RESERVE": 2, "APRES_BORNE": 2, "FICHIER_DU_MOIS": 2, "CLOSING_RETENU": 3, "CLOSING_RETENU_APRES": 4, "BILAN_PRECEDENT_APRES": 1}.get(tier, 9)
+    return {"EXACT": 0, "FRAIS": 1, "RESERVE": 2, "APRES_BORNE": 2, "FICHIER_DU_MOIS": 2, "CLOSING_RETENU": 3, "CLOSING_RETENU_APRES": 4, "BILAN_PRECEDENT_APRES": 1, "ENOC_APRES_BORNE": 2}.get(tier, 9)
 
 
 def _select(obs: list[dict], boundary, final: bool, tanks: list, c: dict) -> tuple[dict | None, list[dict], list[str]]:  # noqa: C901
@@ -216,8 +226,11 @@ def _select(obs: list[dict], boundary, final: bool, tanks: list, c: dict) -> tup
                      VALUE_RANK.get(x["mode_valeur"], 9), x["age_jours"])
     if final and c.get("final_sources"):
         # MVP : stock final = relevé le PLUS RÉCENT (≤ borne) parmi les sources ENOC ; à date égale, ordre de FUEL_FINAL_STOCK_SOURCES.
+        # 08/12/2026 : relevé le plus PROCHE de la borne (jours d'écart ; avant la borne de préférence à écart égal) ;
+        # Fuel Sensor fiable d'abord ; sinon le relevé le plus récent du jour, puis ordre de FUEL_FINAL_STOCK_SOURCES.
         order = {s: i for i, s in enumerate(c["final_sources"])}
-        key = lambda x: (-datetime.fromisoformat(x["date"]).timestamp(), order.get(str(x["source"]).upper(), 99),  # noqa: E731
+        key = lambda x: (x["age_jours"], 1 if x["tier"] == "ENOC_APRES_BORNE" else 0, 0 if x["source"] == FMS_SOURCE else 1,  # noqa: E731
+                         -datetime.fromisoformat(x["date"]).timestamp(), order.get(str(x["source"]).upper(), 99),
                          VALUE_RANK.get(x["mode_valeur"], 9))
     usable.sort(key=key)
     cands.sort(key=lambda x: (_tier_rank(x["tier"]), x["age_jours"], x["rang_priorite"]))
@@ -254,6 +267,7 @@ def _select(obs: list[dict], boundary, final: bool, tanks: list, c: dict) -> tup
                     "APRES_BORNE": f"relevé de clôture postérieur de {chosen['age_jours']} j à la borne (réserve, ≤ {c.get('post_days', 0)} j)",
                     "CLOSING_RETENU": f"stock final retenu par Ops dans le fichier de clôture, relevé {chosen['age_jours']} j avant la borne (réserve)",
                     "CLOSING_RETENU_APRES": f"stock final retenu par Ops dans le fichier de clôture du mois, relevé {chosen['age_jours']} j après la borne (réserve)",
+                    "ENOC_APRES_BORNE": f"relevé postérieur de {chosen['age_jours']} j à la fin de période (réserve, ≤ {c.get('final_post_days', 0)} j)",
                     "BILAN_PRECEDENT_APRES": f"stock final du bilan précédent, relevé {chosen['age_jours']} j après la borne (continuité, période effective décalée)"}[chosen["tier"]]
         chosen["motif_selection"] = (
             f"{chosen['source_libelle']} (priorité {chosen['rang_priorite']}) — {tier_txt} ; valeur {chosen['mode_valeur']}"
@@ -297,6 +311,39 @@ def _previous_final_stocks(site_ids, start, c: dict) -> dict:
             "source_context": {"type": "bilan_precedent", "bilan_id": b.pk, "source_origine": b.source_stock_final,
                                "periode": [_iso(b.observation_start), _iso(b.observation_end)]},
         }
+    return out
+
+
+def _fms_observations(site_ids, start, end, c: dict) -> dict:
+    """Niveaux Fuel Sensor (FMS) utilisables comme relevés à partir de FUEL_APP_STOCK_START (décision du 08/12/2026) : seulement les
+    sites dont le capteur est déclaré fiable « Oui » (fichier « Fiabilité capteurs ») ; niveau du jour de fin (stock final, à la
+    borne) et de la veille du début (repli du stock initial). Lu dans les faits journaliers copiés de Snowflake (aucun appel
+    Snowflake ici) ; niveau absent ou contradictoire → aucun relevé (jamais 0)."""
+    if not site_ids or not _uses_app_initial(start, c):
+        return {}
+    from fuel_tracking.services import fiabilite_capteurs as FC
+    from fuel_tracking.services.stock_initial_sources import _fetch_snowflake
+
+    st = FC.statuts()
+    ok = [s for s in site_ids if (st.get(str(s).upper()) or {}).get("fuel_sensor") is True]
+    if not ok:
+        return {}
+    d_ini, d_fin = _day(start) - timedelta(days=1), _day(end)
+    vals, _err = _fetch_snowflake({(s, d) for s in ok for d in (d_ini, d_fin)})
+    out = defaultdict(list)
+    for (sid, d), v in vals.items():
+        lvl = v.get("niveau_l")
+        if lvl is None:
+            continue
+        lvl = Decimal(str(lvl))
+        out[sid].append({
+            "id": None, "site_id": sid, "tank_id": "SITE", "source_type": FMS_SOURCE, "observation_datetime": end if d == d_fin else start - timedelta(seconds=1),
+            "level_raw": f"{lvl} L (Fuel Sensor du {d:%d/%m/%Y})", "level_value": lvl, "level_unit": "L", "level_cm": None, "level_liters": lvl,
+            "conversion_method": "FUEL_SENSOR", "conversion_status": "VALID", "conversion_rule": None, "tank_model_ref": None,
+            "validation_status": "VALIDATED", "eligible_for_stock": True, "business_status": None, "reading_quality_status": "LITRE_DIRECT",
+            "confidence": "HAUTE", "estimated_liters": None, "estimation_mode": None, "estimation_detail": None, "batch_id": None,
+            "source_context": {"type": "fuel_sensor_fms", "jour": d.isoformat(), "fichier_fiabilite": (st.get(str(sid).upper()) or {}).get("fichier")},
+        })
     return out
 
 
@@ -382,6 +429,8 @@ def compute_balances(start, end, site_ids=None, persist=True) -> list[dict]:
     batch_ids = {o["batch_id"] for lst in obs_by_site.values() for o in lst if o.get("batch_id")}
     batches = dict(FuelImportBatch.objects.filter(pk__in=batch_ids).values_list("pk", "file_name"))
     previous = _previous_final_stocks(site_ids, start, c)
+    for sid, lst in _fms_observations(site_ids, start, end, c).items():
+        obs_by_site[sid].extend(lst)
     month = reference_month(start, end, c)
     if month:
         c = {**c, "reference_batches": reference_batches(month)}
@@ -520,7 +569,7 @@ def effective_parameters() -> dict:
         "FUEL_ORDER_HORIZON_DAYS": g("FUEL_ORDER_HORIZON_DAYS", 30), "FUEL_PRIORITY_TANK_SITES": list(g("FUEL_PRIORITY_TANK_SITES", []) or []),
         # Règles MVP (cahier des charges Consommation & Stock)
         "FUEL_MVP_IGNORE_VALIDATION": bool(g("FUEL_MVP_IGNORE_VALIDATION", False)), "FUEL_APP_STOCK_START": g("FUEL_APP_STOCK_START", None),
-        "FUEL_FINAL_STOCK_SOURCES": list(g("FUEL_FINAL_STOCK_SOURCES", []) or []),
+        "FUEL_FINAL_STOCK_SOURCES": list(g("FUEL_FINAL_STOCK_SOURCES", []) or []), "FUEL_FINAL_STOCK_POST_DAYS": g("FUEL_FINAL_STOCK_POST_DAYS", 5),
         "FUEL_BALANCE_FILE_MOVEMENTS": bool(g("FUEL_BALANCE_FILE_MOVEMENTS", True)),
         "FUEL_BALANCE_CLOSING_CROSSCHECK": bool(g("FUEL_BALANCE_CLOSING_CROSSCHECK", True)),
         "FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS": g("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", 0),
@@ -658,23 +707,31 @@ def _initial_observations(obs: list[dict], start, c: dict, previous: dict | None
         return closing
     if previous is not None:
         return [previous]
-    if closing:
+    # Pas de stock final au mois précédent (08/12/2026) : relevé disponible juste avant le début — Fuel Sensor fiable de la veille,
+    # relevé ENOC (≤ réserve, 14 j) ou fichier de clôture ; toujours avec réserve.
+    allowed = set(c.get("final_sources") or []) | {FMS_SOURCE}
+    alt = [o for o in obs if str(o["source_type"]).upper() in allowed and o["observation_datetime"] <= start]
+    if alt:
+        reserves.append("Stock initial : aucun stock final au bilan précédent — repli sur le dernier relevé disponible avant le début "
+                        "(Fuel Sensor fiable, relevé ENOC ≤ 14 j ou fichier de clôture).")
+    elif closing:
         reserves.append("Stock initial : aucun bilan précédent calculé par EnerTrack — repli sur le dernier stock du fichier de clôture (Closing).")
-    return closing
+    return closing + alt
 
 
 def _final_observations(obs: list[dict], end, c: dict, start=None) -> list[dict]:
     """Relevés candidats au stock FINAL :
       - période avant FUEL_APP_STOCK_START (septembre, octobre 2026) : stock final du fichier de clôture (Closing) ;
       - ensuite : sources de FUEL_FINAL_STOCK_SOURCES uniquement (ENOC : terrain, gardiennage, ravitaillement)."""
-    window = [o for o in obs if o["observation_datetime"] <= end + timedelta(days=1)]
+    app = bool(c.get("app_stock_start")) and start is not None and _uses_app_initial(start, c)
+    window = [o for o in obs if o["observation_datetime"] <= end + timedelta(days=1 + (c.get("final_post_days", 0) if app else 0))]
     if c.get("app_stock_start") and start is not None and not _uses_app_initial(start, c):
         horizon = end + timedelta(days=1 + c.get("post_days", 0))
         month_batches = c.get("closing_month_batches") or ()
         return [o for o in obs if o["source_type"] == "CLOSING" and (o["observation_datetime"] <= horizon or o.get("batch_id") in month_batches)]
     if not c.get("final_sources"):
         return window
-    allowed = set(c["final_sources"])
+    allowed = set(c["final_sources"]) | ({FMS_SOURCE} if app else set())
     return [o for o in window if str(o["source_type"]).upper() in allowed]
 
 
@@ -914,6 +971,9 @@ def _site_balance(site_id, start, end, c, obs, enoc, movements, tanks, site, pro
                     reserves.append(f"Stock {label} : volume calculé à partir des dimensions de cuve, plaque non confirmée.")
             if x["tier"] == "RESERVE":
                 reserves.append(f"Stock {label} ancien de {x['age_jours']} j (4-{c['reserve_days']} j) : estimation avec réserve.")
+            elif x["tier"] == "ENOC_APRES_BORNE":
+                reserves.append(f"Stock {label} relevé {x['age_jours']} j après la fin de période (≤ {c.get('final_post_days', 0)} j) : "
+                                f"bilan sur la période effective (jusqu'à ce relevé), avec réserve ; le mois suivant repart de ce relevé.")
             elif x["tier"] == "CLOSING_RETENU_APRES":
                 reserves.append(f"Stock {label} relevé {x['age_jours']} j après la borne mais retenu par Ops dans le fichier de clôture du mois : "
                                 f"bilan sur la période effective (jusqu'à ce relevé), avec réserve.")

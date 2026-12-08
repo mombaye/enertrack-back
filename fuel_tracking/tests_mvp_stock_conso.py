@@ -182,6 +182,65 @@ class MvpFinalStockEnocTests(MvpAppBase):
         r = self.compute()["DKR_0001"]
         self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("ENOC", 310.0))
 
+    def _fms(self, levels, fiable=True):
+        """Fuel Sensor : statut déclaré (fichier Fiabilité capteurs) + niveaux des faits journaliers {jour: litres}."""
+        from unittest import mock
+
+        p1 = mock.patch("fuel_tracking.services.fiabilite_capteurs.statuts",
+                        return_value={"DKR_0001": {"fuel_sensor": fiable, "fichier": "Fiabilite.xlsx"}})
+        p2 = mock.patch("fuel_tracking.services.stock_initial_sources._fetch_snowflake",
+                        side_effect=lambda pairs: ({k: {"niveau_l": levels[k[1]]} for k in pairs if k[1] in levels}, None))
+        for x in (p1, p2):
+            x.start()
+            self.addCleanup(x.stop)
+
+    def test_A_final_fuel_sensor_fiable_au_jour_de_fin(self):
+        self.closing_initial(500, self.start + timedelta(hours=1))
+        self.enoc_level(320, self.end - timedelta(days=2))
+        self._fms({self.end.date(): 280.0})
+        r = self.compute()["DKR_0001"]
+        self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("FMS", 280.0))
+        self.assertEqual(float(r["consommation_reelle_l"]), 220.0)
+
+    def test_A_fuel_sensor_non_fiable_ignore(self):
+        self.closing_initial(500, self.start + timedelta(hours=1))
+        self.enoc_level(320, self.end - timedelta(days=2))
+        self._fms({self.end.date(): 280.0}, fiable=False)
+        r = self.compute()["DKR_0001"]
+        self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("ENOC", 320.0))
+
+    def test_B_releve_enoc_apres_la_fin_de_periode(self):
+        self.closing_initial(500, self.start + timedelta(hours=1))
+        self.enoc_level(330, self.end - timedelta(days=10))
+        self.enoc_level(300, self.end + timedelta(days=2))                   # 2 j après : plus proche que 10 j avant
+        r = self.compute()["DKR_0001"]
+        self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("ENOC", 300.0))
+        self.assertEqual(r["stock_final_detail"]["tier"], "ENOC_APRES_BORNE")
+        self.assertEqual(r["statut_bilan"], "ESTIMATION_AVEC_RESERVE")
+        self.assertTrue(any("après la fin de période" in x for x in r["reserves"]))
+
+    def test_B_releve_trop_tardif_non_utilise(self):
+        self.closing_initial(500, self.start + timedelta(hours=1))
+        self.enoc_level(330, self.end - timedelta(days=10))
+        self.enoc_level(300, self.end + timedelta(days=7))                   # > 5 j après : jamais utilisé
+        r = self.compute()["DKR_0001"]
+        self.assertEqual(float(r["stock_final_l"]), 330.0)
+
+    def test_C_initial_sans_bilan_precedent_releve_enoc_avant_le_debut(self):
+        self.enoc_level(450, self.start - timedelta(days=5))
+        self.enoc_level(300, self.end - timedelta(hours=2))
+        r = self.compute()["DKR_0001"]
+        self.assertEqual((r["source_stock_initial"], float(r["stock_initial_l"])), ("ENOC", 450.0))
+        self.assertEqual(float(r["consommation_reelle_l"]), 150.0)
+        self.assertEqual(r["statut_bilan"], "ESTIMATION_AVEC_RESERVE")
+        self.assertTrue(any("aucun stock final au bilan précédent" in x for x in r["reserves"]))
+
+    def test_C_initial_fuel_sensor_veille_du_debut(self):
+        self.enoc_level(300, self.end - timedelta(hours=2))
+        self._fms({(self.start - timedelta(days=1)).date(): 410.0})
+        r = self.compute()["DKR_0001"]
+        self.assertEqual((r["source_stock_initial"], float(r["stock_initial_l"])), ("FMS", 410.0))
+
     def test_same_time_priority_terrain_then_gardiennage_then_refueling(self):
         self.closing_initial(500, self.start + timedelta(hours=1))
         at = self.end - timedelta(hours=2)
