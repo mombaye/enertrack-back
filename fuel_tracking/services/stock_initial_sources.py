@@ -2414,6 +2414,24 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         if figes and r["estimation_theorique"]["tm_index_fms_h"] is not None:
             r["estimation_theorique"]["tm_index_fms_h"] = None
             r["estimation_theorique"]["tm_index_fms_motif"] = " ; ".join(figes)
+        # Colonne de COMPARAISON (affichage seul, demande du 08/12/2026, proposition du Fuel Manager) : temps de marche du compteur
+        # contrôleur = différence des deux index compteur de la carte panel GE lus dans Snowflake (GENSET_REPORT.TOTAL_DG_RUNNING_HOUR)
+        # aux dates initiale et finale. N'entre PAS dans le temps de marche retenu (la colonne « compteur contrôleur » garde la somme
+        # des heures journalières DG_RUNTIME_CONTROLLER). Un index absent ou figé, ou final < initial → n.d. avec la raison.
+        _et = r["estimation_theorique"]
+        _et.update(tm_controleur_index_h=None, tm_controleur_index_initial_h=fi, tm_controleur_index_final_h=ff,
+                   tm_controleur_index_ecart_h=None)
+        if fi is None or ff is None:
+            _et["tm_controleur_index_motif"] = ("index compteur panel GE " + " et ".join(
+                x for x, v in (("initial", fi), ("final", ff)) if v is None) + " absent (Snowflake) : n.d.")
+        elif figes:
+            _et["tm_controleur_index_motif"] = " ; ".join(figes)
+        elif ff < fi:
+            _et["tm_controleur_index_motif"] = f"index compteur panel GE final ({ff:g} h) inférieur à l'initial ({fi:g} h) : n.d."
+        else:
+            _et.update(tm_controleur_index_h=round(ff - fi, 2), tm_controleur_index_motif=None)
+            if _et.get("tm_controleur_h") is not None:   # écart avec la somme journalière (index − somme), pour comparer les 2 méthodes
+                _et["tm_controleur_index_ecart_h"] = round(_et["tm_controleur_index_h"] - _et["tm_controleur_h"], 2)
         # Temps de marche GE (relevé de terrain), décision du 04/12/2026 : les relevés d'index compteur faits SUR SITE passent avant
         # l'alarme day_dg_on. Fichier de clôture d'abord ; à défaut, relevé visuel du compteur saisi dans ENOC (gardien / refueling).
         h_t, m_t, src_t = terrain_runtime(
@@ -2750,7 +2768,7 @@ TOTAL_FIELDS = {
     "stock_final_sources": ("terrain_l", "gardiennage_l", "fms_l", "retenue_l", "compteur_terrain_h", "compteur_gardiennage_h",
                             "compteur_fms_h", "compteur_retenu_h"),
     "estimation_theorique": ("prp_kva", "prp_kw", "tm_dg_on_h", "tm_rectifier_h", "tm_terrain_h", "tm_index_fms_h", "tm_controleur_h",
-                             "tm_retenu_h",
+                             "tm_controleur_index_h", "tm_retenu_h",
                              "p_rect_kw", "p_ge_kw", "p_grid_kw", "p_load_dc_kw", "p_batt_kw", "p_retenue_kw", "p5_ge_kw", "tm_ge_status1_h",
                              "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l"),
     "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l"),

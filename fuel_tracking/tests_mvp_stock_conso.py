@@ -2046,6 +2046,16 @@ class RuntimeTableTests(OutputAppFuelImportTests):
             S.enrich(rows)
         e = rows[0]["estimation_theorique"]
         self.assertEqual((e["tm_terrain_h"], e["tm_index_fms_h"]), (120.5, 130.25))
+        # colonne de comparaison (affichage seul) : index panel GE final − initial ; la colonne « compteur contrôleur » n'est pas modifiée
+        self.assertEqual((e["tm_controleur_index_h"], e["tm_controleur_index_initial_h"], e["tm_controleur_index_final_h"]),
+                         (130.25, 1000.0, 1130.25))
+        self.assertNotIn("index panel", S.TM_SOURCES[1][2])
+        with mock.patch.object(S, "_guard_readings", return_value=({}, None)), \
+                mock.patch.object(S, "_snowflake_points", return_value=({("DKR_0001", df): {"index_h": 1130.25}}, None)):
+            S.enrich(rows)
+        e = rows[0]["estimation_theorique"]
+        self.assertIsNone(e["tm_controleur_index_h"])
+        self.assertIn("index compteur panel GE initial absent", e["tm_controleur_index_motif"])
 
 
 class TotalsRowTests(MvpBase):
