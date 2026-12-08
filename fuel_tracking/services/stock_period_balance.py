@@ -178,6 +178,9 @@ def _candidate(o: dict, boundary, final: bool, c: dict) -> dict:
         # Ligne du fichier de clôture DU MOIS dont Ops a retenu un stock final relevé plus tard (ex. 28/10 dans le Closing de septembre) :
         # retenu avec réserve, bilan sur la période effective (le mois suivant repart de ce même relevé : pas de double comptage).
         tier = "CLOSING_RETENU_APRES"
+    if tier == "POSTERIEUR" and not final and o["source_type"] == APP_SOURCE:
+        # Stock initial = stock final du bilan précédent relevé après la borne : continuité exacte avec le mois précédent.
+        tier = "BILAN_PRECEDENT_APRES"
     if reason is None and tier == "TROP_ANCIEN":
         reason = f"relevé trop ancien ({age} j > {c['reserve_days']} j)"
     if reason is None and tier == "POSTERIEUR":
@@ -199,7 +202,7 @@ def _candidate(o: dict, boundary, final: bool, c: dict) -> dict:
 
 
 def _tier_rank(tier: str) -> int:
-    return {"EXACT": 0, "FRAIS": 1, "RESERVE": 2, "APRES_BORNE": 2, "FICHIER_DU_MOIS": 2, "CLOSING_RETENU": 3, "CLOSING_RETENU_APRES": 4}.get(tier, 9)
+    return {"EXACT": 0, "FRAIS": 1, "RESERVE": 2, "APRES_BORNE": 2, "FICHIER_DU_MOIS": 2, "CLOSING_RETENU": 3, "CLOSING_RETENU_APRES": 4, "BILAN_PRECEDENT_APRES": 1}.get(tier, 9)
 
 
 def _select(obs: list[dict], boundary, final: bool, tanks: list, c: dict) -> tuple[dict | None, list[dict], list[str]]:  # noqa: C901
@@ -250,7 +253,8 @@ def _select(obs: list[dict], boundary, final: bool, tanks: list, c: dict) -> tup
                     "RESERVE": f"relevé antérieur de {chosen['age_jours']} j (réserve, ≤ {c['reserve_days']} j)",
                     "APRES_BORNE": f"relevé de clôture postérieur de {chosen['age_jours']} j à la borne (réserve, ≤ {c.get('post_days', 0)} j)",
                     "CLOSING_RETENU": f"stock final retenu par Ops dans le fichier de clôture, relevé {chosen['age_jours']} j avant la borne (réserve)",
-                    "CLOSING_RETENU_APRES": f"stock final retenu par Ops dans le fichier de clôture du mois, relevé {chosen['age_jours']} j après la borne (réserve)"}[chosen["tier"]]
+                    "CLOSING_RETENU_APRES": f"stock final retenu par Ops dans le fichier de clôture du mois, relevé {chosen['age_jours']} j après la borne (réserve)",
+                    "BILAN_PRECEDENT_APRES": f"stock final du bilan précédent, relevé {chosen['age_jours']} j après la borne (continuité, période effective décalée)"}[chosen["tier"]]
         chosen["motif_selection"] = (
             f"{chosen['source_libelle']} (priorité {chosen['rang_priorite']}) — {tier_txt} ; valeur {chosen['mode_valeur']}"
             + (" (ESTIMATION, confiance faible)" if chosen["estimation"] else "")
@@ -272,8 +276,9 @@ def _previous_final_stocks(site_ids, start, c: dict) -> dict:
     if not site_ids or not _uses_app_initial(start, c):
         return {}
     out = {}
-    qs = (B.objects.filter(site_id__in=list(site_ids), observation_end__lt=start, stock_final_l__isnull=False, date_stock_final__isnull=False,
-                           date_stock_final__lte=start)
+    # Le relevé final du mois précédent est repris même s'il est daté APRÈS le début de la période (ex. stock final d'octobre
+    # relevé le 03/11, retenu par Ops) : la période effective repart de ce relevé, sans trou ni double comptage (08/12/2026).
+    qs = (B.objects.filter(site_id__in=list(site_ids), observation_end__lt=start, stock_final_l__isnull=False, date_stock_final__isnull=False)
           .order_by("site_id", "-observation_end", "-calculated_at"))
     for b in qs:
         if b.site_id in out:
