@@ -8,6 +8,8 @@ git fetch origin "$BRANCH"
 git checkout "$BRANCH"
 git pull --ff-only origin "$BRANCH"
 echo "Version déployée : $(git log --oneline -1)"
+# Build classique conservé ; la valeur explicite supprime le message « Compose now can delegate build to bake ».
+export COMPOSE_BAKE=false
 docker compose up -d --build web celery celery-interactive celery-beat
 echo "Attente du service web…"
 for i in $(seq 1 30); do
