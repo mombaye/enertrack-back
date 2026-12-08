@@ -38,8 +38,23 @@ def find_header(rows) -> tuple[int, dict] | None:
             nom = h.index("nom") if "nom" in h else None
             fab = h.index("fabricant ge") if "fabricant ge" in h else None   # Base GE VF5 : colonne fabricant à part
             batt = next((i for i, x in enumerate(h) if "batterie" in x and "capacit" in x), None)   # capacité batterie (Ah)
-            return n, {"site": h.index("site id"), "type": h.index("type de ge"), "kva": kva, "nom": nom, "fab": fab, "batt": batt}
+            # colonnes qui déclarent un GE sur le site (périmètre Suivi Carburant, 08/12/2026) : le fichier liste désormais TOUS les sites
+            tfac = h.index("typologie facturée") if "typologie facturée" in h else None
+            tsim = h.index("typo simple") if "typo simple" in h else None
+            bop = next((i for i, x in enumerate(h) if x.startswith("batch op")), None)
+            return n, {"site": h.index("site id"), "type": h.index("type de ge"), "kva": kva, "nom": nom, "fab": fab, "batt": batt,
+                       "tfac": tfac, "tsim": tsim, "bop": bop}
     return None
+
+
+GE_FIELDS = ("type_ge", "fabricant_ge", "puissance_ge_kva", "typologie_facturee", "typo_simple", "batch_operationnel")
+
+
+def declare_ge(raw: dict) -> bool:
+    """Le fichier déclare un GE sur le site : au moins une colonne GE renseignée (type, fabricant, puissance kVA, typologie
+    facturée, typo simple, batch opérationnel). Décision du 08/12/2026 : le fichier Base GE liste désormais tous les sites (pour la
+    capacité batterie) ; seuls ceux-là entrent dans le périmètre du Suivi Carburant."""
+    return any((raw or {}).get(f) not in (None, "", 0, "0") for f in GE_FIELDS)
 
 
 def process_base_ge_file(batch, file_bytes: bytes, file_name: str) -> dict:
@@ -57,7 +72,11 @@ def process_base_ge_file(batch, file_bytes: bytes, file_name: str) -> dict:
         raise ValueError("Colonnes « Site ID » et « Type de GE » introuvables : fichier Base GE non reconnu.")
     name, rows, (hi, cols) = found
     resolver = SiteResolver()
-    stats = {"onglet": name, "lignes_lues": 0, "types": 0, "sans_type": 0, "doublons": 0, "sites_inconnus": 0}
+    # filtre du périmètre seulement si le fichier a une colonne Typologie facturée / Typo simple / Batch opérationnel (sinon, fichier
+    # réduit aux sites avec GE : tous ses sites restent dans le périmètre, comme avant)
+    filtre = any(cols.get(c) is not None for c in ("tfac", "tsim", "bop"))
+    stats = {"onglet": name, "lignes_lues": 0, "types": 0, "sans_type": 0, "doublons": 0, "sites_inconnus": 0, "sites_perimetre": 0,
+             "perimetre_ge": filtre}   # True : latest_sites ne garde que les sites qui déclarent un GE (raw["declare_ge"])
     seen, out = set(), []
     get = lambda row, k: row[cols[k]] if cols.get(k) is not None and cols[k] < len(row) else None  # noqa: E731
     for k, row in enumerate(rows[hi + 1:], start=hi + 2):
@@ -77,6 +96,13 @@ def process_base_ge_file(batch, file_bytes: bytes, file_name: str) -> dict:
         if cols.get("batt") is not None:
             ah = F.parse_number(get(row, "batt"))
             raw["batterie_ah"] = ah if ah is not None and ah > 0 else None   # 0 ou vide : capacité non renseignée
+        for c, f in (("tfac", "typologie_facturee"), ("tsim", "typo_simple"), ("bop", "batch_operationnel")):
+            if cols.get(c) is not None:
+                v = " ".join(str(get(row, c) or "").split())
+                raw[f] = v if v not in ("", "0") else None
+        raw["declare_ge"] = declare_ge(raw)
+        if raw["declare_ge"] and key not in seen:
+            stats["sites_perimetre"] += 1
         msgs, status = [], Row.ValidationStatus.ACCEPTED
         if key in seen:
             msgs.append({"code": "DUPLICATE_ALREADY_IMPORTED", "message": "Site déjà présent plus haut : première occurrence conservée."})
@@ -122,17 +148,22 @@ def _latest_rows() -> tuple[dict, str | None]:
 
 
 def latest_sites() -> dict[str, str | None]:
-    """Tous les sites du dernier fichier Base GE importé (avec ou sans type de GE) → nom du site du fichier (None si absent).
-    Ces sites font partie du périmètre du Suivi Carburant (le fichier déclare un GE sur chacun) ; vide si aucun fichier."""
+    """Sites du dernier fichier Base GE importé qui DÉCLARENT un GE (voir declare_ge) → nom du site du fichier (None si absent).
+    Ces sites font partie du périmètre du Suivi Carburant ; vide si aucun fichier. Lot importé avant le 08/12/2026 (sans le
+    marquage « declare_ge ») : tous ses sites, comme avant (l'ancien fichier ne listait que les sites avec GE) — réimporter le
+    fichier pour appliquer le filtre."""
     from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
 
     b = B.objects.filter(source_type="BASE_GE").exclude(status__in=("REJECTED", "FAILED")).order_by("-received_at").first()
     if b is None:
         return {}
+    filtre = bool((b.summary or {}).get("perimetre_ge"))
     out: dict[str, str | None] = {}
     for sid_res, sid_raw, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
                                   .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
         key = (sid_res or sid_raw or "").strip().upper()
+        if filtre and not (raw or {}).get("declare_ge"):
+            continue
         if key and key not in out:
             nom = (raw or {}).get("nom")
             out[key] = str(nom).strip() if nom not in (None, "") else None

@@ -1766,6 +1766,25 @@ class BaseGeImportTests(MvpBase):
         self.assertIn("capacité batterie : Fichier Base GE (Base_GE_VF6.xlsx)", r["p_retenue_motif"])
         self.assertIn("absente du fichier Base GE", theoretical_conso({**e, "batterie_ah": None})["p_retenue_motif"])
 
+    def test_perimetre_sites_declarant_un_ge(self):
+        """Fichier Base GE listant TOUS les sites (08/12/2026) : seuls les sites où le fichier déclare un GE (type, fabricant,
+        kVA, typologie facturée, typo simple ou batch opérationnel) entrent dans le périmètre ; capacité batterie lue pour tous."""
+        from fuel_tracking.services import base_ge as BG
+        from fuel_tracking.services import conso_comparison as CC
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        data = self._xlsx([[None, "Site ID", "NOM", "Batch opérationel", "Typo simple", "Typologie facturée", "Fabricant GE", "Type de GE",
+                            "Puissance GE (KVA)", "Capacité totale batterie installee Ah"],
+                           [None, "BGE_0001", "AVEC TYPE", "2672 sites", "SOLAIRE+GE", "A_Ax_S6", "SDMO", "K22", 22, 3460],
+                           [None, "BGE_0002", "TYPO SEULE", None, None, "A_Ax_S1", None, None, None, 570],
+                           [None, "BGE_0003", "SANS GE", None, None, None, None, None, None, 760],
+                           [None, "BGE_0004", "ZERO", 0, "0", None, None, None, 0, None]])
+        b = P.process_bytes(data, "Base_GE_VF6 2.xlsx", "BASE_GE", origin="UPLOAD")
+        self.assertTrue(b.summary["perimetre_ge"])
+        self.assertEqual(b.summary["sites_perimetre"], 2)
+        self.assertEqual(CC.base_ge_sites(), {"BGE_0001", "BGE_0002"})
+        self.assertEqual(BG.latest_batteries()[0], {"BGE_0001": 3460.0, "BGE_0002": 570.0, "BGE_0003": 760.0})
+
     def test_tous_les_sites_du_fichier_affiches(self):
         """Suivi Carburant : chaque site du fichier Base GE est une ligne du tableau, même sans bilan de stock, sans calcul CPH,
         absent de Gestion des sites ou « sans GE » selon l'inventaire Snowflake ; valeurs absentes = n.d., jamais 0."""
