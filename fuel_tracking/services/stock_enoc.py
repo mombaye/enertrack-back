@@ -18,14 +18,18 @@ Une mise à jour côté ENOC met à jour le registre en traçant l'ancienne vale
 """
 from __future__ import annotations
 
+import logging
 import re
+from decimal import Decimal
 
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 
 from fuel_tracking.services import stock_import_files as F
 from fuel_tracking.services import stock_registry as R
 from fuel_tracking.services import tank_conversion as TC
+
+logger = logging.getLogger(__name__)
 
 SUPPLIER_KEYS = ("supplier", "fournisseur", "provider", "supplier_name", "delivery_company")
 TICKET_KEYS = ("ticket", "ticket_number", "ticket_fms", "efms_ticket", "fms_ticket", "ticket_efms", "num_ticket")
@@ -194,6 +198,21 @@ def _apply_qualification(fields: dict, q) -> dict:
     return fields
 
 
+# Compteur horaire GE saisi dans ENOC : au-delà, valeur impossible (faute de saisie) — écartée avec alerte, jamais tronquée
+# (une seule valeur hors format bloquait toute la projection ENOC → registre depuis le 23/11/2026).
+HOUR_METER_MAX = Decimal("1000000")
+
+
+def hour_meter_ok(v) -> Decimal | None:
+    if v is None:
+        return None
+    try:
+        d = Decimal(str(v))
+    except Exception:  # noqa: BLE001
+        return None
+    return d if d.is_finite() and 0 <= d < HOUR_METER_MAX else None
+
+
 def _movement_fields(m, mappings: dict | None = None) -> dict:
     raw = m.raw_payload or {}
     supplier = first_value(raw, SUPPLIER_KEYS)
@@ -212,6 +231,9 @@ def _movement_fields(m, mappings: dict | None = None) -> dict:
     src_status = (m.status or "").lower() or None
     when = m.operation_date or m.done_at_source or m.created_at_source
     alerts = []
+    for lbl, v in (("avant", m.hour_meter_before), ("après", m.hour_meter_after)):
+        if v is not None and hour_meter_ok(v) is None:
+            alerts.append({"code": "HOUR_METER_INVALID", "message": f"Compteur horaire GE {lbl} opération invalide dans ENOC ({v}) : ignoré."})
     if category == "INCONNU":
         alerts.append({"code": "ENOC_TYPE_UNKNOWN", "message": f"Type d'opération ENOC non classifié : « {raw_key(m)} » (valeur brute)."})
     if category == "DEMANDE_LIVRAISON":
@@ -232,7 +254,7 @@ def _movement_fields(m, mappings: dict | None = None) -> dict:
         site_id=(m.site_id or "").strip()[:64], movement_type=mtype, movement_datetime=when,
         requested_quantity_l=TC.to_decimal(requested), quantity_l=TC.to_decimal(qty),
         level_before_raw=_raw_level(m.level_before, m.level_before_unit), level_after_raw=_raw_level(m.level_after, m.level_after_unit),
-        hour_meter_before=m.hour_meter_before, hour_meter_after=m.hour_meter_after, supplier=supplier,
+        hour_meter_before=hour_meter_ok(m.hour_meter_before), hour_meter_after=hour_meter_ok(m.hour_meter_after), supplier=supplier,
         ticket_reference=str(ticket)[:128] if ticket else None, delivery_note=str(note)[:128] if note else None,
         proof_reference=proof, source_user=(m.technician_name or m.done_by or m.created_by or None),
         source_status=src_status, status=STATUS_MAP.get(src_status or "", "DECLARED"), alerts=alerts,
@@ -302,109 +324,120 @@ def sync_enoc_to_registry(since=None, user=None, only_ids=None) -> dict:
     qualified = {q.enoc_movement_id: q for q in FuelEnocQualifiedMovement.objects.filter(enoc_movement_id__in=[m.pk for m in movements])}
     with transaction.atomic():
         for m in movements:
-            site_id = resolver.resolve(m.site_id)
-            changed_any = False
-            messages = []
-            if site_id is None:
-                stats["site_inconnu"] += 1
-                messages.append({"code": "UNKNOWN_SITE", "message": f"Site ENOC « {m.site_id} » absent de Gestion des sites."})
-            fields = _apply_qualification(_movement_fields(m, mappings), qualified.get(m.pk))
-            stats["categories"][fields["source_category"]] = stats["categories"].get(fields["source_category"], 0) + 1
-            if site_id:
-                fields["site_id"] = site_id
-            mv = existing_mv.get(m.source_id)
-            row = None
-            if site_id is None:
-                if mv is None and not FuelImportRow.objects.filter(batch__source_type="ENOC", site_id_raw=(m.site_id or "")[:128],
-                                                                   row_fingerprint=F.fingerprint("enoc", m.source_id)).exists():
-                    FuelImportRow.objects.create(batch=get_batch(), sheet_name="ENOC", row_number=m.pk, raw_payload={"source_id": m.source_id, "site_id": m.site_id},
-                                                 site_id_raw=(m.site_id or "")[:128], validation_status="REJECTED", messages=messages,
-                                                 row_fingerprint=F.fingerprint("enoc", m.source_id))
-                continue
-            if mv is None:
-                row = _row(get_batch(), m, site_id, fields["alerts"])
-                mv = FuelMovement.objects.create(source_type="ENOC", source_event_id=m.source_id[:128], batch=get_batch(), import_row=row, **fields)
-                stats["mouvements_crees"] += 1
-                changed_any = True
-            else:
-                diffs = {f: (getattr(mv, f), fields[f]) for f in TRACKED_MOVEMENT_FIELDS if str(getattr(mv, f) or "") != str(fields[f] or "")
-                         and not (f.endswith("_l") and _same_num(getattr(mv, f), fields[f]))
-                         and not (f == "movement_datetime" and getattr(mv, f) == fields[f])}
-                if diffs:
-                    for f, (old, new) in diffs.items():
-                        R.log_correction("MOVEMENT", mv.pk, "SYSTEM", "Mise à jour à la source ENOC", site_id=site_id, field=f,
-                                         old=old, new=new, author_label="ENOC")
-                    if mv.status == "VALIDATED" and "quantity_l" in diffs:
-                        fields["status"] = "DECLARED"
-                        fields["validation_reason"] = "Quantité modifiée côté ENOC après validation : à revalider."
-                    elif mv.status in ("VALIDATED",):
-                        fields.pop("status")
-                    for f, v in fields.items():
-                        setattr(mv, f, v)
-                    mv.save()
-                    stats["mouvements_mis_a_jour"] += 1
-                    changed_any = True
-            for code in (a["code"] for a in fields["alerts"]):
-                stats["codes"][code] = stats["codes"].get(code, 0) + 1
-
-            # Relevés de niveau avant / après
-            for kind, value, unit, when, ok_status in (
-                ("before", m.level_before, m.level_before_unit, m.created_at_source or m.operation_date, ("validated", "done")),
-                ("after", m.level_after, m.level_after_unit, m.operation_date or m.done_at_source, ("done",)),
-            ):
-                if value is None or when is None:
-                    continue
-                event_id = f"{m.source_id}:{kind}"
-                u = unit_of(unit)
-                flags = []
-                if (m.status or "").lower() not in ok_status:
-                    flags.append(R.flag("ENOC_NOT_CLOSED", f"Opération ENOC au statut « {m.status} » : relevé à valider."))
-                extra = [] if u else [{"code": "UNKNOWN_UNIT", "message": f"Unité ENOC inconnue : {unit!r}."}]
-                inp = R.ObservationInput(
-                    source_type="ENOC", source_event_id=event_id, site_id=site_id, observation_datetime=when,
-                    level_raw=f"{value} {unit or ''}".strip(), level_value=float(value), level_unit=u, tank_id=None,
-                    hour_meter=float(m.hour_meter_before if kind == "before" else m.hour_meter_after) if (m.hour_meter_before if kind == "before" else m.hour_meter_after) is not None else None,
-                    source_user=m.technician_name or (m.created_by if kind == "before" else m.done_by),
-                    source_reference=f"ENOC {m.request_code or m.source_id} ({'avant' if kind == 'before' else 'après'} opération)",
-                    proof_reference=fields["proof_reference"], extra_messages=extra, review_flags=flags,
-                )
-                new, _msgs = R.build_observation(inp, tanks.get(site_id, []), None)
-                qm = qualified.get(m.pk)
-                status_vals = {f: getattr(qm, f) if qm else None
-                               for f in ("source_provenance", "business_status", "status_mapping_rule", "eligible_for_stock")}
-                for f, v in status_vals.items():
-                    setattr(new, f, v)
-                old = existing_obs.get(event_id)
-                if old is not None and any(getattr(old, f) != v for f, v in status_vals.items()):
-                    type(old).objects.filter(pk=old.pk).update(**status_vals)
-                if old is None:
-                    new.batch = get_batch()
-                    new.import_row = row or _row(get_batch(), m, site_id, fields["alerts"])
-                    row = new.import_row
-                    new.save()
-                    stats["releves_crees"] += 1
-                    changed_any = True
-                else:
-                    key_old = (R._f(old.level_value), old.level_unit, old.observation_datetime, R._flags(old.review_flags))
-                    key_new = (R._f(new.level_value), new.level_unit, new.observation_datetime, R._flags(new.review_flags))
-                    if key_old != key_new:
-                        R.log_correction("OBSERVATION", old.pk, "SYSTEM", "Mise à jour à la source ENOC", site_id=site_id,
-                                         field="level/unit/datetime/flags", old=key_old, new=key_new, author_label="ENOC")
-                        for f in ("level_raw", "level_value", "level_unit", "level_liters", "conversion_method", "conversion_status",
-                                  "conversion_message", "capacity_l", "hour_meter", "source_user", "proof_reference",
-                                  "observation_datetime", "review_flags", "validation_status", "validation_reason",
-                                  "volume_geometric_l", "volume_calibrated_l", "fill_pct", "conversion_rule", "tank_model_ref",
-                                  "issue_codes", "level_cm"):
-                            setattr(old, f, getattr(new, f))
-                        old.validated_by = None
-                        old.validated_at = None
-                        old.save()
-                        stats["releves_mis_a_jour"] += 1
+            had_batch = batch is not None
+            try:
+                with transaction.atomic():   # point de sauvegarde : une opération en erreur ne bloque plus les autres
+                    site_id = resolver.resolve(m.site_id)
+                    changed_any = False
+                    messages = []
+                    if site_id is None:
+                        stats["site_inconnu"] += 1
+                        messages.append({"code": "UNKNOWN_SITE", "message": f"Site ENOC « {m.site_id} » absent de Gestion des sites."})
+                    fields = _apply_qualification(_movement_fields(m, mappings), qualified.get(m.pk))
+                    stats["categories"][fields["source_category"]] = stats["categories"].get(fields["source_category"], 0) + 1
+                    if site_id:
+                        fields["site_id"] = site_id
+                    mv = existing_mv.get(m.source_id)
+                    row = None
+                    if site_id is None:
+                        if mv is None and not FuelImportRow.objects.filter(batch__source_type="ENOC", site_id_raw=(m.site_id or "")[:128],
+                                                                           row_fingerprint=F.fingerprint("enoc", m.source_id)).exists():
+                            FuelImportRow.objects.create(batch=get_batch(), sheet_name="ENOC", row_number=m.pk, raw_payload={"source_id": m.source_id, "site_id": m.site_id},
+                                                         site_id_raw=(m.site_id or "")[:128], validation_status="REJECTED", messages=messages,
+                                                         row_fingerprint=F.fingerprint("enoc", m.source_id))
+                        continue
+                    if mv is None:
+                        row = _row(get_batch(), m, site_id, fields["alerts"])
+                        mv = FuelMovement.objects.create(source_type="ENOC", source_event_id=m.source_id[:128], batch=get_batch(), import_row=row, **fields)
+                        stats["mouvements_crees"] += 1
                         changed_any = True
-            if _sync_transfer(qualified.get(m.pk), get_batch, stats):
-                changed_any = True
-            if not changed_any:
-                stats["inchanges"] += 1
+                    else:
+                        diffs = {f: (getattr(mv, f), fields[f]) for f in TRACKED_MOVEMENT_FIELDS if str(getattr(mv, f) or "") != str(fields[f] or "")
+                                 and not (f.endswith("_l") and _same_num(getattr(mv, f), fields[f]))
+                                 and not (f == "movement_datetime" and getattr(mv, f) == fields[f])}
+                        if diffs:
+                            for f, (old, new) in diffs.items():
+                                R.log_correction("MOVEMENT", mv.pk, "SYSTEM", "Mise à jour à la source ENOC", site_id=site_id, field=f,
+                                                 old=old, new=new, author_label="ENOC")
+                            if mv.status == "VALIDATED" and "quantity_l" in diffs:
+                                fields["status"] = "DECLARED"
+                                fields["validation_reason"] = "Quantité modifiée côté ENOC après validation : à revalider."
+                            elif mv.status in ("VALIDATED",):
+                                fields.pop("status")
+                            for f, v in fields.items():
+                                setattr(mv, f, v)
+                            mv.save()
+                            stats["mouvements_mis_a_jour"] += 1
+                            changed_any = True
+                    for code in (a["code"] for a in fields["alerts"]):
+                        stats["codes"][code] = stats["codes"].get(code, 0) + 1
+
+                    # Relevés de niveau avant / après
+                    for kind, value, unit, when, ok_status in (
+                        ("before", m.level_before, m.level_before_unit, m.created_at_source or m.operation_date, ("validated", "done")),
+                        ("after", m.level_after, m.level_after_unit, m.operation_date or m.done_at_source, ("done",)),
+                    ):
+                        if value is None or when is None:
+                            continue
+                        event_id = f"{m.source_id}:{kind}"
+                        u = unit_of(unit)
+                        flags = []
+                        if (m.status or "").lower() not in ok_status:
+                            flags.append(R.flag("ENOC_NOT_CLOSED", f"Opération ENOC au statut « {m.status} » : relevé à valider."))
+                        extra = [] if u else [{"code": "UNKNOWN_UNIT", "message": f"Unité ENOC inconnue : {unit!r}."}]
+                        inp = R.ObservationInput(
+                            source_type="ENOC", source_event_id=event_id, site_id=site_id, observation_datetime=when,
+                            level_raw=f"{value} {unit or ''}".strip(), level_value=float(value), level_unit=u, tank_id=None,
+                            hour_meter=float(hm) if (hm := hour_meter_ok(m.hour_meter_before if kind == "before" else m.hour_meter_after)) is not None else None,
+                            source_user=m.technician_name or (m.created_by if kind == "before" else m.done_by),
+                            source_reference=f"ENOC {m.request_code or m.source_id} ({'avant' if kind == 'before' else 'après'} opération)",
+                            proof_reference=fields["proof_reference"], extra_messages=extra, review_flags=flags,
+                        )
+                        new, _msgs = R.build_observation(inp, tanks.get(site_id, []), None)
+                        qm = qualified.get(m.pk)
+                        status_vals = {f: getattr(qm, f) if qm else None
+                                       for f in ("source_provenance", "business_status", "status_mapping_rule", "eligible_for_stock")}
+                        for f, v in status_vals.items():
+                            setattr(new, f, v)
+                        old = existing_obs.get(event_id)
+                        if old is not None and any(getattr(old, f) != v for f, v in status_vals.items()):
+                            type(old).objects.filter(pk=old.pk).update(**status_vals)
+                        if old is None:
+                            new.batch = get_batch()
+                            new.import_row = row or _row(get_batch(), m, site_id, fields["alerts"])
+                            row = new.import_row
+                            new.save()
+                            stats["releves_crees"] += 1
+                            changed_any = True
+                        else:
+                            key_old = (R._f(old.level_value), old.level_unit, old.observation_datetime, R._flags(old.review_flags))
+                            key_new = (R._f(new.level_value), new.level_unit, new.observation_datetime, R._flags(new.review_flags))
+                            if key_old != key_new:
+                                R.log_correction("OBSERVATION", old.pk, "SYSTEM", "Mise à jour à la source ENOC", site_id=site_id,
+                                                 field="level/unit/datetime/flags", old=key_old, new=key_new, author_label="ENOC")
+                                for f in ("level_raw", "level_value", "level_unit", "level_liters", "conversion_method", "conversion_status",
+                                          "conversion_message", "capacity_l", "hour_meter", "source_user", "proof_reference",
+                                          "observation_datetime", "review_flags", "validation_status", "validation_reason",
+                                          "volume_geometric_l", "volume_calibrated_l", "fill_pct", "conversion_rule", "tank_model_ref",
+                                          "issue_codes", "level_cm"):
+                                    setattr(old, f, getattr(new, f))
+                                old.validated_by = None
+                                old.validated_at = None
+                                old.save()
+                                stats["releves_mis_a_jour"] += 1
+                                changed_any = True
+                    if _sync_transfer(qualified.get(m.pk), get_batch, stats):
+                        changed_any = True
+                    if not changed_any:
+                        stats["inchanges"] += 1
+            except DatabaseError as e:
+                if not had_batch:
+                    batch = None   # lot créé dans le point de sauvegarde annulé : à recréer
+                stats["erreurs"] = stats.get("erreurs", 0) + 1
+                stats.setdefault("exemples_erreurs", [])
+                if len(stats["exemples_erreurs"]) < 10:
+                    stats["exemples_erreurs"].append({"source_id": m.source_id, "site": m.site_id, "erreur": str(e)[:200]})
+                logger.warning("Projection ENOC : opération %s ignorée (%s)", m.source_id, str(e)[:200])
         if batch is not None:
             from fuel_tracking.services.stock_import_pipeline import _decide_status, _finalize_counts
 

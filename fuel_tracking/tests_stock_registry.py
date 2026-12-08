@@ -573,6 +573,40 @@ class EnocRegistryTests(TestCase):
             level_after=Decimal("35"), level_after_unit="cm" if operation else None, quantity_added_liters=Decimal("0"),
             technician_name="Tech A", raw_payload=raw)
 
+    def test_compteur_horaire_aberrant_ne_bloque_plus_la_projection(self):
+        """08/12/2026 : un compteur GE saisi 10^12 h dans ENOC bloquait TOUTE la projection (débordement de champ) depuis le 23/11."""
+        from unittest import mock
+
+        from fuel_tracking.models import FuelStockObservation
+
+        bad = self.mk("REQ-HM")
+        FuelEnocMovement.objects.filter(pk=bad.pk).update(hour_meter_before=Decimal("123456789012345"), hour_meter_after=Decimal("1520.5"))
+        self.mk("REQ-OK")
+        st = E.sync_enoc_to_registry()
+        mv = FuelMovement.objects.get(source_event_id="REQ-HM")
+        self.assertIsNone(mv.hour_meter_before)                               # valeur impossible écartée, jamais tronquée
+        self.assertEqual(float(mv.hour_meter_after), 1520.5)
+        self.assertIn("HOUR_METER_INVALID", [a["code"] for a in mv.alerts])
+        self.assertTrue(FuelMovement.objects.filter(source_event_id="REQ-OK").exists())
+        self.assertEqual(FuelStockObservation.objects.filter(source_type="ENOC").count(), 4)
+        self.assertNotIn("erreurs", st)
+        # une erreur de base sur une opération n'empêche plus l'enregistrement des autres
+        self.mk("REQ-X")
+        self.mk("REQ-Y")
+        real = E._movement_fields
+
+        def boom(m, *a, **k):
+            if m.source_id == "REQ-X":
+                from django.db import DataError
+                raise DataError("numeric field overflow")
+            return real(m, *a, **k)
+
+        with mock.patch.object(E, "_movement_fields", side_effect=boom):
+            st = E.sync_enoc_to_registry()
+        self.assertEqual(st["erreurs"], 1)
+        self.assertTrue(FuelMovement.objects.filter(source_event_id="REQ-Y").exists())
+        self.assertFalse(FuelMovement.objects.filter(source_event_id="REQ-X").exists())
+
     def test_unknown_type_never_a_real_movement(self):
         self.mk("REQ-1")
         E.sync_enoc_to_registry()
