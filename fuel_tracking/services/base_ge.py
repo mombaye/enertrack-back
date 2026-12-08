@@ -170,6 +170,20 @@ def latest_sites() -> dict[str, str | None]:
     return out
 
 
+def latest_site_count() -> tuple[int, str] | None:
+    """(nombre de sites distincts, nom du fichier) du fichier Base GE en vigueur : TOUS ses sites, avec ou sans GE (lignes rejetées
+    exclues). None si aucun fichier Base GE n'a été importé. Sert à « Nbre de site » de la synthèse (décision du 08/12/2026)."""
+    from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
+
+    b = B.objects.filter(source_type="BASE_GE").exclude(status__in=("REJECTED", "FAILED")).order_by("-received_at").first()
+    if b is None:
+        return None
+    keys = {(r or s or "").strip().upper() for r, s in Row.objects.filter(batch=b).exclude(validation_status="REJECTED")
+            .values_list("site_id_resolved", "site_id_raw")}
+    keys.discard("")
+    return (len(keys), b.file_name) if keys else None
+
+
 def latest_types() -> tuple[dict, str | None]:
     """site → (type de GE, puissance GE kVA du fichier) du dernier fichier Base GE importé ; (valeurs, nom du fichier)."""
     rows, name = _latest_rows()

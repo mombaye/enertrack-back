@@ -203,7 +203,7 @@ def _cached_totals(d_from, d_to, p, rows):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-totaux-v20:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v21:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -216,7 +216,11 @@ def _cached_totals(d_from, d_to, p, rows):
         full = S.enriched_copy(rows, **_seuils(p))   # une seule lecture pour la ligne de totaux et la synthèse du mois
         from fuel_tracking.services.closing_kpis import analyse_synthese
 
-        out = (S.totals(full, enriched=True), {**table_kpis(full, d_from, d_to), "_analyse": analyse_synthese(full)})
+        from fuel_tracking.services.base_ge import latest_site_count
+
+        # « Nbre de site » de l'en-tête = toujours le nombre de sites du fichier Base GE en vigueur (08/12/2026) ; le tableau ne change pas
+        ref = latest_site_count()
+        out = (S.totals(full, enriched=True), {**table_kpis(full, d_from, d_to, ref), "_analyse": analyse_synthese(full)})
     except Exception:  # noqa: BLE001 — jamais bloquant : le tableau s'affiche sans la ligne de totaux
         import logging
 

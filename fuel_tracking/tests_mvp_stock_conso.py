@@ -1787,6 +1787,17 @@ class BaseGeImportTests(MvpBase):
         self.assertEqual(b.summary["sites_perimetre"], 2)
         self.assertEqual(CC.base_ge_sites(), {"BGE_0001", "BGE_0002"})
         self.assertEqual(BG.latest_batteries()[0], {"BGE_0001": 3460.0, "BGE_0002": 570.0, "BGE_0003": 760.0})
+        # « Nbre de site » de la synthèse (sans filtre) = tous les sites du fichier Base GE, avec ou sans GE
+        self.assertEqual(BG.latest_site_count(), (4, "Base_GE_VF6 2.xlsx"))
+        from datetime import date
+
+        from fuel_tracking.services.closing_kpis import computed_kpis, table_kpis
+
+        k = table_kpis([{"estimation_theorique": {"type_ge": "K22"}}], date(2026, 10, 1), date(2026, 10, 31), BG.latest_site_count())
+        self.assertEqual((k["nb_sites"]["valeur"], k["nb_sites_ge"]["valeur"]), (4, 1))
+        self.assertIn("Base GE", k["nb_sites"]["detail"]["source"])
+        self.assertEqual(computed_kpis(date(2026, 10, 1), date(2026, 10, 31))["nb_sites"]["valeur"], 4)
+        self.assertEqual(computed_kpis(date(2026, 10, 1), date(2026, 10, 31), {"BGE_0001"})["nb_sites"]["valeur"], 4)   # filtre : idem
 
     def test_tous_les_sites_du_fichier_affiches(self):
         """Suivi Carburant : chaque site du fichier Base GE est une ligne du tableau, même sans bilan de stock, sans calcul CPH,

@@ -214,6 +214,9 @@ def computed_kpis(d_from: date, d_to: date, sites: set[str] | None = None) -> di
         inv["ge_ids"] = (inv["ge_ids"] | base_ge_sites()) & base    # GE selon Snowflake ou déclaré dans le fichier Base GE
         inv["avec_ge"], inv["avec_ge_et_bilan"] = len(inv["ge_ids"]), len(inv["ge_ids"] & {b.site_id.upper() for b in rows})
     n_sites = len(base) if base is not None else (inv["sites"] if inv else len(rows))
+    from fuel_tracking.services.base_ge import latest_site_count
+
+    n_sites = (latest_site_count() or (n_sites,))[0]   # nombre de sites du fichier Base GE en vigueur (08/12/2026)
     out = {
         "nb_sites_ge": v("Nbre de site avec GE", inv["avec_ge"] if inv else len(rows)),
         "stock_initial_l": v(f"Quantité laissée dans les cuves aux dates de relevés de début ({P})", stock_ini),
@@ -365,7 +368,7 @@ TABLE_KEYS = ("nb_sites_ge", "stock_initial_l", "appoint_initial_l", "commande_m
               "autre_l", "conso_moyenne_jour_l", "stock_final_l", "appoint_final_l", "conso_releves_l", "perdue_l", "check_l", "nb_sites")
 
 
-def table_kpis(rows: list[dict], d_from: date, d_to: date) -> dict:
+def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int, str] | None = None) -> dict:
     """Synthèse du mois calculée à partir des lignes du tableau Suivi Conso (décision du 25/11/2026) : rien n'est lu dans
     l'en-tête d'un fichier. `rows` = lignes ENRICHIES (stock_initial_sources, ravitaillement, stock_final_sources,
     estimation_theorique), tous les sites du filtre. Chaque somme = total de la colonne correspondante du tableau.
@@ -426,7 +429,7 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date) -> dict:
         "conso_releves_l": v("Quantité consommée entre les dates de relevés", s_conso),
         "perdue_l": v("Quantité perdue", perdue),
         "check_l": v("CHECK", check),
-        "nb_sites": v("Nbre de site", len(rows)),
+        "nb_sites": v("Nbre de site", ref_sites[0] if ref_sites else len(rows)),
     }
     out.update(_finance(rows, d_from, d_to, livree, autre, vole, fuite))
     tab = "Tableau Suivi Conso (valeurs calculées par EnerTrack, telles qu'affichées)"
@@ -459,7 +462,10 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date) -> dict:
                     "des mouvements mais pas de consommation calculable (stock initial ou final absent).",
                     [("Stock initial (L)", s_ini), ("+ Livré (L)", livree), ("+ Autre quantité (L)", autre), ("− Stock final (L)", s_fin),
                      ("− Consommé (L)", s_conso), ("− Perdu (L)", perdue), ("= CHECK (L)", check)]),
-        "nb_sites": (f"{tab}.", "Nombre de sites du tableau (filtres de l'écran appliqués).", [("Sites", len(rows))]),
+        "nb_sites": ((f"Fichier Base GE en vigueur ({ref_sites[1]}) — tous ses sites, avec ou sans GE.",
+                      "Nombre de sites distincts du fichier Base GE (les filtres de l'écran ne s'appliquent pas à ce nombre).",
+                      [("Sites du fichier Base GE", ref_sites[0]), ("dont affichés dans le tableau (sites avec GE)", len(rows))])
+                     if ref_sites else (f"{tab}.", "Nombre de sites du tableau (filtres de l'écran appliqués).", [("Sites", len(rows))])),
     }
     perim = "Sites du tableau Suivi Conso (filtres de l'écran appliqués)."
     for key, (src, op, comps) in D.items():
