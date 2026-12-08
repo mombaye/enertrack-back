@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import date
+from datetime import date, timedelta
 
 from django.conf import settings
+from django.utils import timezone
 
 from fuel_tracking.services import fuel_target as TG
 from fuel_tracking.services import gap_explanation as GX
@@ -327,8 +328,10 @@ def _row(cph: dict | None, b, d_from: date, d_to: date, days: int, target, thres
             "rajouts_l": _f(b.rajouts_l) if b else None, "retraits_l": _f(b.retraits_l) if b else None, "vols_l": _f(b.vols_l) if b else None, "vidanges_l": _f(b.vidanges_l) if b else None,
             "final_l": _f(b.stock_final_l) if b else None, "source_final": _source_text(b.source_stock_final) if b else None,
             # dates des relevés retenus et conso moyenne L/jour (colonnes du fichier Closing : AS, CD, EQ, ER)
-            "date_initial": b.date_stock_initial.date().isoformat() if b and b.date_stock_initial else None,
-            "date_final": b.date_stock_final.date().isoformat() if b and b.date_stock_final else None,
+            "date_initial": _date_releve(b, "initial"),
+            "date_final": _date_releve(b, "final"),
+            # date affichée sans relevé de stock ce jour-là (n.d.) : période lue jusqu'à la Date de Relevé Finale du mois (08/12/2026)
+            "date_final_sans_releve": bool(b and b.date_stock_final is None and _date_releve(b, "final")),
             "jours": _days(b), "conso_moyenne_jour_l": _f(var / _days(b), 2) if var is not None and _days(b) else None,
             "variation_l": var, "statut": statut, "statut_moteur": b.statut_bilan if b else None, "cause": cause,
             "score": b.score_confiance if b else None, "reserves": (b.reserves or []) if b else [], "alertes": alerts, "alertes_comparaison": cmp_alerts, "bilan_id": b.pk if b else None,
@@ -495,6 +498,26 @@ def _kpis(rows: list[dict]) -> dict:
                    "reference_closing": cnt(REFERENCE)},
         "couverture_cph_pct": round(len(cpc) / n * 100, 1) if n else None,
     }
+
+
+def _date_releve(b, which: str) -> str | None:
+    """Date de Relevé Initiale / Finale affichée. Date du relevé retenu ; à partir de FUEL_APP_STOCK_START, sans relevé : bornes de
+    la période lue par le bilan (Date de Relevé Finale du mois = date initiale + même nombre de jours qu'au mois précédent, sinon
+    fin de période ; initiale = veille du début), décision du 08/12/2026. Le stock reste n.d. : seule la date est affichée."""
+    if b is None:
+        return None
+    d = b.date_stock_initial if which == "initial" else b.date_stock_final
+    if d is not None:
+        return timezone.localtime(d).date().isoformat() if timezone.is_aware(d) else d.date().isoformat()
+    from fuel_tracking.services import stock_period_balance as SB
+
+    if not SB._uses_app_initial(b.observation_start, SB.cfg()):
+        return None
+    e = b.periode_effective_fin if which == "final" else b.periode_effective_debut
+    if e is None:
+        return None
+    day = timezone.localtime(e).date() if timezone.is_aware(e) else e.date()
+    return (day - timedelta(days=1) if which == "initial" else day).isoformat()
 
 
 def _has_filter(params) -> bool:

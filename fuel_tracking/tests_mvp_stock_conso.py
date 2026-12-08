@@ -6,7 +6,7 @@ Règles MVP du bilan stock / consommation (cahier des charges « Suivi Carburant
   3. plus de rapprochement Closing / ENOC ; la conso Closing reste une mesure de contrôle ;
   4-5. formule, contrôles et score inchangés.
 """
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
@@ -121,13 +121,22 @@ class MvpStockOriginTests(MvpBase):
         self.assertEqual((r["statut_bilan"], r["cause_principale"]), ("NON_CALCULABLE", "DONNEES_STOCK_INCOMPLETES"))
 
     # Étape 1 — à partir de FUEL_APP_STOCK_START : stock initial = stock final du bilan précédent
+    def _target(self):
+        """Jour de la Date de Relevé Finale : date finale du bilan précédent + même nombre de jours (décision du 08/12/2026)."""
+        from fuel_tracking.models import FuelStockBalance as FB
+
+        b = FB.objects.filter(site_id="DKR_0001", stock_final_l__isnull=False).order_by("-observation_end").first()
+        d0, d1 = timezone.localtime(b.date_stock_initial).date(), timezone.localtime(b.date_stock_final).date()
+        return timezone.make_aware(datetime.combine(d1 + (d1 - d0), time(12)))
+
+
     def test_app_period_initial_is_previous_balance_final(self):
         prev_start, prev_end = self.start - timedelta(days=19), self.start - timedelta(seconds=1)
         self.closing_initial(800, prev_start + timedelta(hours=1))
         self.closing_initial(500, prev_end - timedelta(hours=2))
         self.compute(start=prev_start, end=prev_end)                          # bilan précédent (historique) : stock final Closing 500 L
         self.closing_initial(999, self.start + timedelta(hours=1))           # Closing de la période : ignoré, l'application prend le relais
-        self.enoc_level(300, self.end - timedelta(hours=1))
+        self.enoc_level(300, self._target())                               # relevé du jour de la Date de Relevé Finale
         with override_settings(FUEL_APP_STOCK_START=self.start.date().isoformat()):
             r = self.compute()["DKR_0001"]
         self.assertEqual((r["source_stock_initial"], float(r["stock_initial_l"])), ("APP", 500.0))
@@ -145,7 +154,7 @@ class MvpStockOriginTests(MvpBase):
         self.compute(start=prev_start, end=prev_end)
         late = self.start + timedelta(days=2, hours=10)
         FB.objects.filter(site_id="DKR_0001", stock_final_l__isnull=False).update(date_stock_final=late)
-        self.enoc_level(300, self.end - timedelta(hours=1))
+        self.enoc_level(300, self._target())
         with override_settings(FUEL_APP_STOCK_START=self.start.date().isoformat()):
             r = self.compute()["DKR_0001"]
         self.assertEqual((r["source_stock_initial"], float(r["stock_initial_l"])), ("APP", 500.0))
@@ -204,27 +213,28 @@ class MvpFinalStockEnocTests(MvpAppBase):
 
     def test_A_fuel_sensor_non_fiable_ignore(self):
         self.closing_initial(500, self.start + timedelta(hours=1))
-        self.enoc_level(320, self.end - timedelta(days=2))
+        self.enoc_level(320, self.end - timedelta(hours=2))
         self._fms({self.end.date(): 280.0}, fiable=False)
         r = self.compute()["DKR_0001"]
         self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("ENOC", 320.0))
 
-    def test_B_releve_enoc_apres_la_fin_de_periode(self):
+    def test_date_finale_sans_releve_ce_jour_stock_final_nd(self):
+        """08/12/2026 : stock final = relevé du JOUR de la Date de Relevé Finale seulement ; sinon n.d., mais la période est lue
+        jusqu'à cette date (mouvements comptés)."""
         self.closing_initial(500, self.start + timedelta(hours=1))
-        self.enoc_level(330, self.end - timedelta(days=10))
-        self.enoc_level(300, self.end + timedelta(days=2))                   # 2 j après : plus proche que 10 j avant
+        self.enoc_level(330, self.end - timedelta(days=2))                   # pas le bon jour : jamais utilisé
+        self.enoc_level(300, self.end + timedelta(days=2))
         r = self.compute()["DKR_0001"]
-        self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("ENOC", 300.0))
-        self.assertEqual(r["stock_final_detail"]["tier"], "ENOC_APRES_BORNE")
-        self.assertEqual(r["statut_bilan"], "ESTIMATION_AVEC_RESERVE")
-        self.assertTrue(any("après la fin de période" in x for x in r["reserves"]))
+        self.assertIsNone(r["stock_final_l"])
+        self.assertIsNone(r["consommation_reelle_l"])
+        self.assertEqual(r["periode_effective_fin"], self.end)               # sans dates au mois précédent : fin de période
+        self.assertTrue(any("aucun relevé ce jour-là" in m for m in r["motifs"]))
+        # tableau : la Date de Relevé Finale s'affiche même sans relevé (stock n.d.)
+        from fuel_tracking.services.conso_comparison import _date_releve
 
-    def test_B_releve_trop_tardif_non_utilise(self):
-        self.closing_initial(500, self.start + timedelta(hours=1))
-        self.enoc_level(330, self.end - timedelta(days=10))
-        self.enoc_level(300, self.end + timedelta(days=7))                   # > 5 j après : jamais utilisé
-        r = self.compute()["DKR_0001"]
-        self.assertEqual(float(r["stock_final_l"]), 330.0)
+        b = FuelStockBalance.objects.get(site_id="DKR_0001", observation_start=self.start)
+        self.assertEqual(_date_releve(b, "final"), timezone.localtime(self.end).date().isoformat())
+        self.assertEqual(_date_releve(b, "initial"), timezone.localtime(self.start + timedelta(hours=1)).date().isoformat())
 
     def test_C_initial_sans_bilan_precedent_releve_enoc_avant_le_debut(self):
         self.enoc_level(450, self.start - timedelta(days=5))

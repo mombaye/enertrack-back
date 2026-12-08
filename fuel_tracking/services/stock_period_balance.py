@@ -309,12 +309,31 @@ def _previous_final_stocks(site_ids, start, c: dict) -> dict:
             "estimated_liters": b.stock_final_l if estimated else None, "estimation_mode": (mode if mode in ESTIMATE_MODES else ESTIMATE_MODES[0]) if estimated else None,
             "estimation_detail": None, "batch_id": None,
             "source_context": {"type": "bilan_precedent", "bilan_id": b.pk, "source_origine": b.source_stock_final,
+                               "releve_initial_precedent": _iso(b.date_stock_initial) if b.date_stock_initial else None,
                                "periode": [_iso(b.observation_start), _iso(b.observation_end)]},
         }
     return out
 
 
-def _fms_observations(site_ids, start, end, c: dict) -> dict:
+def target_final_day(start, end, previous: dict | None) -> date:
+    """Date de Relevé Finale du mois (décision du 08/12/2026, à partir de FUEL_APP_STOCK_START), pour CHAQUE site :
+    date initiale du mois (= date finale du mois précédent) + même nombre de jours qu'au mois précédent (date finale − date
+    initiale du bilan précédent). Sans dates au mois précédent : dernier jour de la période."""
+    ctx = (previous or {}).get("source_context") or {}
+    ini_iso, fin_dt = ctx.get("releve_initial_precedent"), (previous or {}).get("observation_datetime")
+    d_ini_prev = _day(datetime.fromisoformat(ini_iso)) if ini_iso else None
+    d_fin_prev = _day(fin_dt) if fin_dt else None
+    if d_ini_prev and d_fin_prev and d_fin_prev > d_ini_prev:
+        return d_fin_prev + (d_fin_prev - d_ini_prev)
+    return _day(end)
+
+
+def _day_end(end, d: date):
+    """Fin du jour `d` (même heure et fuseau que la borne de fin de période)."""
+    return end + timedelta(days=(d - _day(end)).days)
+
+
+def _fms_observations(site_ids, start, end, c: dict, previous: dict | None = None) -> dict:
     """Niveaux Fuel Sensor (FMS) utilisables comme relevés à partir de FUEL_APP_STOCK_START (décision du 08/12/2026) : seulement les
     sites dont le capteur est déclaré fiable « Oui » (fichier « Fiabilité capteurs ») ; niveau du jour de fin (stock final, à la
     borne) et de la veille du début (repli du stock initial). Lu dans les faits journaliers copiés de Snowflake (aucun appel
@@ -328,8 +347,9 @@ def _fms_observations(site_ids, start, end, c: dict) -> dict:
     ok = [s for s in site_ids if (st.get(str(s).upper()) or {}).get("fuel_sensor") is True]
     if not ok:
         return {}
-    d_ini, d_fin = _day(start) - timedelta(days=1), _day(end)
-    vals, _err = _fetch_snowflake({(s, d) for s in ok for d in (d_ini, d_fin)})
+    d_ini = _day(start) - timedelta(days=1)
+    fins = {s: target_final_day(start, end, (previous or {}).get(s)) for s in ok}   # jour de la Date de Relevé Finale du site
+    vals, _err = _fetch_snowflake({(s, d) for s in ok for d in (d_ini, fins[s])})
     out = defaultdict(list)
     for (sid, d), v in vals.items():
         lvl = v.get("niveau_l")
@@ -337,7 +357,8 @@ def _fms_observations(site_ids, start, end, c: dict) -> dict:
             continue
         lvl = Decimal(str(lvl))
         out[sid].append({
-            "id": None, "site_id": sid, "tank_id": "SITE", "source_type": FMS_SOURCE, "observation_datetime": end if d == d_fin else start - timedelta(seconds=1),
+            "id": None, "site_id": sid, "tank_id": "SITE", "source_type": FMS_SOURCE,
+            "observation_datetime": _day_end(end, d) if d == fins[sid] else start - timedelta(seconds=1),
             "level_raw": f"{lvl} L (Fuel Sensor du {d:%d/%m/%Y})", "level_value": lvl, "level_unit": "L", "level_cm": None, "level_liters": lvl,
             "conversion_method": "FUEL_SENSOR", "conversion_status": "VALID", "conversion_rule": None, "tank_model_ref": None,
             "validation_status": "VALIDATED", "eligible_for_stock": True, "business_status": None, "reading_quality_status": "LITRE_DIRECT",
@@ -429,7 +450,7 @@ def compute_balances(start, end, site_ids=None, persist=True) -> list[dict]:
     batch_ids = {o["batch_id"] for lst in obs_by_site.values() for o in lst if o.get("batch_id")}
     batches = dict(FuelImportBatch.objects.filter(pk__in=batch_ids).values_list("pk", "file_name"))
     previous = _previous_final_stocks(site_ids, start, c)
-    for sid, lst in _fms_observations(site_ids, start, end, c).items():
+    for sid, lst in _fms_observations(site_ids, start, end, c, previous).items():
         obs_by_site[sid].extend(lst)
     month = reference_month(start, end, c)
     if month:
@@ -939,7 +960,18 @@ def _site_balance(site_id, start, end, c, obs, enoc, movements, tanks, site, pro
     # par Ops est accepté quel que soit son âge s'il est relevé dans le mois (décision du 17/11/2026), avec réserve.
     any_age = bool(c.get("app_stock_start")) and not _uses_app_initial(start, c)
     c_fin = {**c, "closing_final_any_age": _day(start) + timedelta(days=1) if any_age else None}
-    fin, fin_cands, a2 = _select(_final_observations(obs, end, c_fin, start), end, True, tanks, c_fin)
+    target = None
+    if _uses_app_initial(start, c):
+        # Décision du 08/12/2026 : Date de Relevé Finale = date initiale + même nombre de jours qu'au mois précédent (sinon fin de
+        # période) ; stock final = relevé (Fuel Sensor fiable, ENOC) de CE jour, sinon n.d. — jamais un autre jour.
+        target = _day_end(end, target_final_day(start, end, previous))
+        same_day = [o for o in _final_observations(obs, target, c_fin, start) if _day(o["observation_datetime"]) == _day(target)]
+        fin, fin_cands, a2 = _select(same_day, target, True, tanks, c_fin)
+        infos.append(f"Date de Relevé Finale du mois : {_day(target):%d/%m/%Y} ("
+                     + ("date initiale + même nombre de jours qu'au mois précédent" if _day(target) != _day(end) else "fin de période")
+                     + ") ; stock final = relevé de ce jour" + ("." if fin else " : aucun relevé ce jour-là (n.d.)."))
+    else:
+        fin, fin_cands, a2 = _select(_final_observations(obs, end, c_fin, start), end, True, tanks, c_fin)
     line = _month_file_line(obs, c_fin) if any_age else None
     if line:
         # Décision du 18/11/2026 : les dates sont celles du fichier (Date de Relevé Initiale / Finale), jamais recalées sur le mois ;
@@ -993,8 +1025,8 @@ def _site_balance(site_id, start, end, c, obs, enoc, movements, tanks, site, pro
                              f"(source d'origine : {ctx.get('source_origine') or 'inconnue'}).")
 
     t0 = datetime.fromisoformat(ini["date"]) if ini else start
-    t1 = datetime.fromisoformat(fin["date"]) if fin else end
-    comps, counted, excluded, after_final, st, defect_kinds = _movements(site_id, enoc, movements, t0, t1, end, c, unbalanced)
+    t1 = datetime.fromisoformat(fin["date"]) if fin else (target or end)   # sans relevé : données lues jusqu'à la date finale du mois
+    comps, counted, excluded, after_final, st, defect_kinds = _movements(site_id, enoc, movements, t0, t1, target or end, c, unbalanced)
     if st["unbalanced"]:
         cause = cause or "TRANSFERT_DESEQUILIBRE"
         motifs.append(f"Transfert(s) déséquilibré(s) : {', '.join(sorted(set(st['unbalanced']))[:3])}.")
