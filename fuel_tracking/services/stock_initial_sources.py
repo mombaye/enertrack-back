@@ -324,7 +324,10 @@ def missing_fact_days(days) -> list:
     """Jours sans AUCUN fait journalier Snowflake en base (tous sites confondus)."""
     from fuel_tracking.models import FuelSiteDailyFacts as F
 
-    days = {d for d in days if d}
+    from django.utils import timezone
+
+    today = timezone.localdate()
+    days = {d for d in days if d and d < today}   # jour futur ou en cours : aucun fait possible, jamais redemandé (09/12/2026)
     if not days:
         return []
     have = set(F.objects.filter(date__in=days).values_list("date", flat=True).distinct())
@@ -736,6 +739,16 @@ def _file_final_date(r: dict, details: dict) -> str | None:
     return d.isoformat() if d else None
 
 
+def _app_month(r: dict) -> bool:
+    """Vrai si la période affichée commence à partir de FUEL_APP_STOCK_START (novembre 2026 et après : aucun fichier de clôture,
+    dates et stocks du bilan calculé par EnerTrack)."""
+    from fuel_tracking.services import stock_period_balance as SB
+
+    debut = _day((r.get("periode") or {}).get("debut"))
+    start = SB.cfg().get("app_stock_start")
+    return bool(debut and start and debut >= start)
+
+
 def _date_finale(r: dict, details: dict) -> dict:
     """{"date_finale_fichier", "date_finale_source"} de la colonne « Date de Relevé Finale » : FICHIER (ligne du fichier de
     clôture), RELEVE (relevé de stock retenu par le bilan) ou CALCULEE (aucun relevé ce jour-là : date initiale + même nombre de
@@ -743,12 +756,8 @@ def _date_finale(r: dict, details: dict) -> dict:
     d = _file_final_date(r, details)
     if d:
         return {"date_finale_fichier": d, "date_finale_source": "FICHIER"}
-    from fuel_tracking.services import stock_period_balance as SB
-
-    debut = _day((r.get("periode") or {}).get("debut"))
     st = r.get("stock") or {}
-    start = SB.cfg().get("app_stock_start")
-    if debut and start and debut >= start and st.get("date_final"):
+    if _app_month(r) and st.get("date_final"):
         return {"date_finale_fichier": str(st["date_final"])[:10], "date_finale_source": "CALCULEE" if st.get("date_final_sans_releve") else "RELEVE"}
     return {"date_finale_fichier": None, "date_finale_source": None}
 
@@ -817,6 +826,7 @@ RAV_PERTES_ENOC = ("vole_l", "fuite_l")
 RAV_PERTES_CALCUL = ("vole_retenu_l", "vidange_retenu_l")
 RAV_PERTES_LIBELLE = {"vole_retenu_l": "qté volée", "vidange_retenu_l": "qté vidangée / fuite"}
 PERTES_SRC_CLOSING, PERTES_SRC_ENOC = "Fichier de closing", "ENOC (période personnalisée)"
+PERTES_SRC_ENOC_APP = "ENOC (aucun fichier de clôture pour ce mois)"
 
 
 def ravitaillement_closing(rows: list[dict], lines: dict) -> None:
@@ -828,7 +838,12 @@ def ravitaillement_closing(rows: list[dict], lines: dict) -> None:
         rv = r.setdefault("ravitaillement", {})
         for out_key, file_key in CLOSING_LOSS_KEYS.items():
             rv[out_key] = _f(line.get(file_key))
-        src = (RAV_PERTES_ENOC, PERTES_SRC_ENOC) if _custom(r) else (tuple(CLOSING_LOSS_KEYS), PERTES_SRC_CLOSING)
+        if _custom(r):
+            src = (RAV_PERTES_ENOC, PERTES_SRC_ENOC)
+        elif not line and _app_month(r):   # novembre et après : pas de fichier de clôture → vols / vidanges déclarés dans ENOC
+            src = (RAV_PERTES_ENOC, PERTES_SRC_ENOC_APP)
+        else:
+            src = (tuple(CLOSING_LOSS_KEYS), PERTES_SRC_CLOSING)
         rv["vole_retenu_l"], rv["vidange_retenu_l"] = rv.get(src[0][0]), rv.get(src[0][1])
         rv["pertes_source"] = src[1]
 
@@ -2394,6 +2409,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         # Bloc « DONNÉES DE STOCK FINAL », à la Date de Relevé Finale de la ligne du fichier (seule date retenue ; absente → n.d.)
         line = (lines.get(r["site_id"]) or {}).get("fin") or {}
         df = _day((line.get("periode") or [None, None])[1])   # Date de Relevé Finale du fichier (absente → n.d.)
+        if df is None and _app_month(r):   # novembre et après : Date de Relevé Finale du bilan (relevé ou date calculée), 09/12/2026
+            df = _day(r["stock"].get("date_final"))
         gf = enoc_reading(guards.get((r["site_id"], df)), refuels.get((r["site_id"], df))) if df else {}
         pf = sf.get((r["site_id"], df), {}) if df else {}
         # quantité de terrain : colonne du fichier (Output App Fuel « relevé de terrain », Closing « Qtité laissée à la date du relevé »)

@@ -1091,6 +1091,26 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertEqual((rv["vole_retenu_l"], rv["vidange_retenu_l"], rv["vole_closing_l"]), (rv["vole_l"], rv["fuite_l"], None))
         self.assertIsNone(rows[0]["estimation_theorique"]["tm_terrain_h"])   # aucun compteur de terrain hors dates de clôture
 
+    def test_mois_sans_fichier_de_cloture_bloc_final_et_pertes_enoc(self):
+        """Novembre et après (09/12/2026) : aucune ligne de fichier de clôture → bloc stock final à la Date de Relevé Finale du
+        bilan (valeurs ENOC / FMS de ce jour) et volé / vidangé lus dans ENOC ; jamais de faits demandés pour un jour futur."""
+        from datetime import date
+
+        from fuel_tracking.models import FuelStockObservation as Obs
+        from fuel_tracking.services import stock_initial_sources as S
+
+        rows = self._rows()
+        Obs.objects.filter(source_type="CLOSING").delete()                  # pas de fichier de clôture ce mois-là
+        rows[0]["stock"]["date_initial"], rows[0]["stock"]["date_final"] = "2026-09-30", "2026-10-13"
+        docs = [{"site_id": "DKR_0001", "date_releve": "2026-10-13T09:00:00", "tanks": [{"level_liters": 610, "level_cm": 55}]}]
+        with override_settings(FUEL_APP_STOCK_START="2026-10-01"):
+            self._enrich(rows, docs, sf={("DKR_0001", date(2026, 10, 13)): {"niveau_l": 600.0, "index_h": 1520.0}})
+        f, rv = rows[0]["stock_final_sources"], rows[0]["ravitaillement"]
+        self.assertEqual((f["date"], f["gardiennage_l"], f["fms_l"]), ("2026-10-13", 610.0, 600.0))
+        self.assertEqual(rv["pertes_source"], S.PERTES_SRC_ENOC_APP)
+        self.assertEqual((rv["vole_retenu_l"], rv["vidange_retenu_l"]), (rv["vole_l"], rv["fuite_l"]))
+        self.assertEqual(S.missing_fact_days({timezone.localdate(), timezone.localdate() + timedelta(days=2)}), [])
+
     def test_month_rows_with_bilan_are_not_marked(self):
         from datetime import date
 
