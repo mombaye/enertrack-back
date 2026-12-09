@@ -228,6 +228,13 @@ class EstimationBatchViewSet(
                 "count_nc": batch.count_nc,
                 "count_hors_scope": batch.count_hors_scope,
             },
+            "repartition_etapes": batch.repartition_etapes,
+            "calibrage": {
+                "k": batch.k_reseau, "k_nb_sites": batch.k_nb_sites, "k_origine": batch.k_origine,
+                "s": batch.s_saison, "s_nb_sites": batch.s_nb_sites, "s_origine": batch.s_origine,
+                "version_algo": batch.version_algo, "version_moteur": batch.version_moteur,
+                "fms_erreur": batch.fms_erreur,
+            },
         })
 
 
@@ -240,7 +247,7 @@ class EstimationResultViewSet(
     list   GET /estimation/results/
     detail GET /estimation/results/{id}/
 
-    Filtres : ?batch= ?source= ?site= ?fiabilite_grid=
+    Filtres : ?batch= ?source= ?site= ?fiabilite_grid= ?etape= ?confiance= ?indicateur=
     """
     serializer_class   = EstimationResultSerializer
     permission_classes = [IsAuthenticated]
@@ -261,6 +268,12 @@ class EstimationResultViewSet(
         if fiabilite_grid: qs = qs.filter(fiabilite_grid=fiabilite_grid.upper())
         if year:           qs = qs.filter(batch__year=int(year))
         if month:          qs = qs.filter(batch__month=int(month))
+        etape      = self.request.query_params.get("etape")
+        confiance  = self.request.query_params.get("confiance")
+        indicateur = self.request.query_params.get("indicateur")
+        if etape:          qs = qs.filter(etape=etape)
+        if confiance:      qs = qs.filter(confiance=confiance.upper())
+        if indicateur:     qs = qs.filter(indicateurs__contains=[indicateur.upper()])
 
         return qs
 

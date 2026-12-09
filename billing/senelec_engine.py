@@ -124,12 +124,15 @@ def normalize_police(raw: str | None) -> str | None:
     return s or None
 
 
-def get_params(ref_date: date | None = None) -> dict:
+def get_params(ref_date: date | None = None, extra_defaults: dict | None = None) -> dict:
     """
-    Paramètres en vigueur à ``ref_date`` : valeurs par défaut, remplacées par
-    les lignes GridParameter valides à cette date (la plus récente l'emporte).
+    Paramètres en vigueur à ``ref_date`` : valeurs par défaut (plus celles d'un
+    module appelant, ``extra_defaults``), remplacées par les lignes GridParameter
+    valides à cette date (la plus récente l'emporte).
     """
     params = dict(DEFAULT_PARAMS)
+    if extra_defaults:
+        params.update(extra_defaults)
     ref = ref_date or date.today()
     try:
         from django.db.models import Q

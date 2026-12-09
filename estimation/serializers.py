@@ -13,11 +13,17 @@ class EstimationBatchSerializer(serializers.ModelSerializer):
             "id", "year", "month", "label", "status",
             "created_by", "created_at", "finished_at", "celery_task_id",
             "total", "count_acm", "count_grid", "count_histo",
-            "count_nc", "count_hors_scope",
+            "count_nc", "count_hors_scope", "count_senelec", "count_target", "count_theorique",
+            # Algorithme v1.0 (dossier v1.1)
+            "version_algo", "version_moteur", "k_reseau", "k_nb_sites", "k_origine",
+            "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes",
         ]
         read_only_fields = ["id", "created_at", "finished_at", "celery_task_id",
                             "total", "count_acm", "count_grid", "count_histo",
-                            "count_nc", "count_hors_scope"]
+                            "count_nc", "count_hors_scope", "count_senelec", "count_target", "count_theorique",
+                            "version_algo", "version_moteur", "k_reseau", "k_nb_sites", "k_origine",
+                            "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes",
+                            ]
 
 
 class EstimationResultSerializer(serializers.ModelSerializer):
@@ -29,6 +35,9 @@ class EstimationResultSerializer(serializers.ModelSerializer):
         fields = [
             "id", "batch", "site_id", "site_name", "numero_compte_contrat",
             "source_utilisee",
+            # Algorithme v1.0 : étape, confiance, indicateurs, calibrage (ES-05, ES-10)
+            "etape", "confiance", "indicateurs", "mesure_brute_kwh", "mesure_jours", "histo_kwh",
+            "k_utilise", "s_utilise", "part_k2",
             # FMS
             "acm_disponible", "acm_conso_kwh", "acm_nb_points",
             "grid_disponible", "grid_conso_kwh", "grid_conso_kvah",

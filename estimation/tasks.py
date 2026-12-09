@@ -1,46 +1,56 @@
 # estimation/tasks.py
-# Pipeline d'estimation mensuelle
+# Pipeline d'estimation mensuelle de la provision grid — algorithme v1.0
+# (dossier « EnerTrack — Améliorations v1.1 », exigences ES-01 à ES-10).
 #
-# SOURCES D'ESTIMATION (ordre de priorité — aligné fichier client Janvier 2026) :
-#   1. gFMS (ACM)         — act_energy_p, si données présentes
-#   2. gFMS (Grid)        — Grid_Energy_Conso_per_day_kWh, si |FMS - Sénélec| < 500 kWh
-#   3. Estimation SENELEC — conso facturée mois courant ramenée à nb_j
-#   4. Estimation Target  — GridTargetRule.target_kwh_per_day × nb_j
-#   5. Historique M-1     — MonthlySynthesis mois précédent
-#   6. Estimation Théorique — Site.analysis_load × 24 × nb_j / 1000
-#   7. NC                 — aucune source disponible
+# Décision : estimation.algo_v1 (fonctions pures). Ce module rassemble les
+# entrées (mesures FMS Snowflake en lecture seule, factures SENELEC, cibles,
+# charges), calibre K et S une fois par batch, puis chiffre chaque site avec le
+# moteur tarifaire unique billing.senelec_engine.
 #
-# CORRECTIONS :
-#   [FIX A] get_conso_grid_cached retourne 3 valeurs (pas 6) — déballage corrigé
-#   [FIX B] target_conso_kwh calculé depuis GridTargetRule (source TARGET)
-#   [FIX C] Source SENELEC ajoutée (conso facturée mois courant)
-#   [FIX D] Source THEORIQUE ajoutée (analysis_load × 24h × nb_j / 1000)
-#   [FIX E] Seuil fiabilité 0.95 → 0.90 (conforme CDC)
-#   [FIX F] Sites hors scope créent un EstimationResult (count_hors_scope correct)
+# Correspondance avec l'ancien champ source_utilisee (lu par financial/prediction) :
+#   étape 1, 3 → GRID · 2a, 2b → HISTO · 4 → TARGET / THEORIQUE · 0 → HORS_SCOPE · NC → NC
+# Supprimé : source « SENELEC » (facture du mois provisionné — circulaire),
+# règle des 500 kWh, ACM comme source d'estimation (il ne sert qu'à corroborer).
 
 import calendar
 import logging
-from datetime import date
+from collections import defaultdict
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from celery import shared_task, chord, group
+from django.core.cache import cache
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Count, F
 from django.utils import timezone
 
+from . import algo_v1
 from .models import EstimationBatch, EstimationResult
-from certification.services.efms import EfmsConnectionError, EfmsQueryError
-from certification.services.snowflake_efms import SnowflakeEfmsService as EfmsService
 
 logger = logging.getLogger(__name__)
 
-D0    = Decimal("0")
-# [FIX E] Seuil fiabilité aligné sur CDC : 0.90 (pas 0.95)
-THRESHOLD_FMS   = Decimal("0.90")
-MIN_POINTS_FIABLE = 10
+D0 = Decimal("0")
+CACHE_TTL = 6 * 3600
 
-# Seuil ±500 kWh entre FMS et Sénélec pour valider la source Grid
-SEUIL_ECART_FMS_SENELEC = Decimal("500")
+COMPTEUR_PAR_SOURCE = {
+    EstimationResult.Source.ACM: "count_acm",
+    EstimationResult.Source.GRID: "count_grid",
+    EstimationResult.Source.SENELEC: "count_senelec",
+    EstimationResult.Source.TARGET: "count_target",
+    EstimationResult.Source.HISTO: "count_histo",
+    EstimationResult.Source.THEORIQUE: "count_theorique",
+    EstimationResult.Source.NC: "count_nc",
+    EstimationResult.Source.HORS_SCOPE: "count_hors_scope",
+}
+
+SOURCE_PAR_ETAPE = {
+    "0": EstimationResult.Source.HORS_SCOPE,
+    "1": EstimationResult.Source.GRID,
+    "3": EstimationResult.Source.GRID,
+    "2a": EstimationResult.Source.HISTO,
+    "2b": EstimationResult.Source.HISTO,
+    "NC": EstimationResult.Source.NC,
+}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -64,97 +74,70 @@ def _periode_mois(year: int, month: int) -> tuple[date, date]:
     return date(year, month, 1), date(year, month, nb)
 
 
-def _check_fiabilite_grid(
-    grid_kwh,
-    grid_kvah,
-    grid_estimated_kwh,
-) -> tuple[str, Decimal | None]:
+def _params(ref_date: date) -> dict:
+    from billing.senelec_engine import get_params
+    return get_params(ref_date, extra_defaults=algo_v1.DEFAULT_PARAMS_ESTIMATION)
+
+
+def _cache_key(batch_id: int) -> str:
+    return f"estimation:v1:mesures:{batch_id}"
+
+
+def _jours_facture(inv) -> int | None:
+    if inv.get("nb_jour_facturation"):
+        return inv["nb_jour_facturation"]
+    if inv.get("date_debut_periode") and inv.get("date_fin_periode"):
+        return (inv["date_fin_periode"] - inv["date_debut_periode"]).days + 1
+    return None
+
+
+def _factures_site(site, avant: date) -> list[dict]:
     """
-    Applique les règles de fiabilité Grid.
-    Si kVAh absent → CORRECT par défaut (pas de preuve du contraire).
+    Factures SENELEC du site antérieures au mois estimé (début de période
+    avant le 1er du mois), hors factures annulées, plus récente d'abord,
+    sans doublon de numéro. Jamais la facture du mois estimé (pas de circularité).
     """
-    if not grid_kvah or grid_kvah == D0:
-        if grid_kwh and grid_kwh > D0:
-            return EstimationResult.FiabiliteGrid.CORRECT, None
-        return EstimationResult.FiabiliteGrid.MISSING, None
+    from billing.models import SonatelInvoice
 
-    if not grid_estimated_kwh or grid_estimated_kwh == D0:
-        return EstimationResult.FiabiliteGrid.MISSING, None
-
-    ratio = _safe_div(grid_kwh, grid_kvah)
-    if ratio is None or ratio < Decimal("0.8") or ratio > Decimal("1.1"):
-        return EstimationResult.FiabiliteGrid.NOT_CORRECT, ratio
-
-    ecart = abs(grid_kvah - Decimal(str(grid_estimated_kwh))) / grid_kvah
-    if ecart > Decimal("0.1"):
-        return EstimationResult.FiabiliteGrid.NOT_CORRECT, ratio
-
-    return EstimationResult.FiabiliteGrid.CORRECT, ratio
-
-
-def _fetch_histo(site, year: int, month: int) -> tuple[Decimal | None, int]:
-    """
-    M-1 exact en priorité, moyenne 3 mois en fallback.
-    Exclut le mois courant.
-    """
-    from billing.models import MonthlySynthesis
-
-    qs = (
-        MonthlySynthesis.objects
-        .filter(source__site=site)
-        .exclude(conso__isnull=True)
-        .exclude(conso=D0)
-        .exclude(year=year, month=month)
-        .order_by("-year", "-month")
-        .values("conso", "days_covered")
+    rows = (
+        SonatelInvoice.objects
+        .filter(site=site, date_debut_periode__lt=avant)
+        .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
+        .order_by("-date_fin_periode", "-date_debut_periode")
+        .values("numero_facture", "conso_facturee", "nb_jour_facturation", "date_debut_periode",
+                "date_fin_periode", "type_de_tarif", "ancien_index_k1", "nouvel_index_k1",
+                "ancien_index_k2", "nouvel_index_k2", "puissance_souscrite", "puissance_max_relevee",
+                "puissance_transfo")
     )
-
-    m1 = qs[:1]
-    if m1:
-        row = m1[0]
-        days = row["days_covered"]
-        if days and days > 0:
-            conso_30j = Decimal(str(row["conso"])) * 30 / Decimal(str(days))
-            if conso_30j > D0:
-                return conso_30j, 1
-
-    consos_30j = []
-    for row in qs[:3]:
-        days = row["days_covered"]
-        if days and days > 0:
-            consos_30j.append(Decimal(str(row["conso"])) * 30 / Decimal(str(days)))
-
-    if not consos_30j:
-        return None, 0
-
-    avg = sum(consos_30j) / Decimal(str(len(consos_30j)))
-    return avg, len(consos_30j)
+    vus, out = set(), []
+    for r in rows:
+        if r["numero_facture"] in vus:
+            continue
+        vus.add(r["numero_facture"])
+        out.append(r)
+    return out
 
 
-def _fetch_senelec_conso(site, year: int, month: int) -> Decimal | None:
-    """
-    [FIX C] Source SENELEC : conso facturée du mois courant ramenée à nb_j.
-    = Consommation facturée / days_covered × nb_j_mois
-    Conforme au calcul client : col T "Consommation facturée ramenée à 30 jours".
-    """
-    from billing.models import MonthlySynthesis
-    nb_j = _nb_jours_mois(year, month)
-
-    row = (
-        MonthlySynthesis.objects
-        .filter(source__site=site, year=year, month=month)
-        .exclude(conso__isnull=True)
-        .exclude(conso=D0)
-        .values("conso", "days_covered")
-        .first()
-    )
-    if not row:
+def _mois_facture(inv) -> tuple[int, int] | None:
+    """Mois d'attribution d'une facture : celui du milieu de sa période."""
+    d1, d2 = inv.get("date_debut_periode"), inv.get("date_fin_periode")
+    if not d1 or not d2:
         return None
-    days = row["days_covered"]
-    if not days or days <= 0:
-        return None
-    conso_mois = Decimal(str(row["conso"])) * nb_j / Decimal(str(days))
-    return conso_mois if conso_mois > D0 else None
+    m = d1 + (d2 - d1) / 2
+    return m.year, m.month
+
+
+def _part_k2(factures: list[dict], params: dict) -> Decimal:
+    """ES-09 : part K2 de la dernière facture qui en porte une, sinon 17 %."""
+    for f in factures:
+        try:
+            k1 = Decimal(str(f["nouvel_index_k1"])) - Decimal(str(f["ancien_index_k1"]))
+            k2 = Decimal(str(f["nouvel_index_k2"])) - Decimal(str(f["ancien_index_k2"]))
+        except (TypeError, InvalidOperation):
+            continue
+        if k1 > D0 and k2 >= D0 and k1 + k2 > D0:
+            return (k2 / (k1 + k2)).quantize(Decimal("0.0001"))
+    return Decimal(str(params["PART_K2_DEFAUT"]))
 
 
 def _fetch_target_conso(site, nb_j: int) -> Decimal | None:
@@ -192,21 +175,22 @@ def _fetch_theorique_conso(site, nb_j: int) -> Decimal | None:
     return val if val > D0 else None
 
 
-def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_date: date) -> dict:
+def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_date: date,
+                                part_k2: Decimal | None = None) -> dict:
     """
-    Calcule le montant HTVA estimé à partir d'une consommation kWh, par le
-    moteur tarifaire unique partagé avec la certification (TR-03).
+    Montant HTVA estimé d'une consommation, par le moteur tarifaire unique (ES-08).
 
-    Périmètre inchangé par rapport à la version précédente (lot 2 à venir) :
-    toute l'énergie d'un client spécial en K1, pas de cos φ (non mesuré),
-    pas de majoration transformateur, PS et Pmax de la dernière facture.
+    Client spécial : E × (1 − s) en K1 et E × s en K2 (s = part K2, ES-09),
+    majoration transformateur si la dernière facture porte une puissance
+    transfo (H1 = 24 h × jours), cos φ non appliqué (non mesuré), PS et Pmax
+    de la dernière facture. Client général BT : tranches proratisées.
     """
     from billing import senelec_engine as engine
     from billing.models import ContractSiteLink, SonatelInvoice
 
     link = ContractSiteLink.objects.filter(site=site).first()
     if not link:
-        return {"error": "Aucun lien contrat-site trouvé"}
+        return {"error": "Aucun lien contrat-site trouvé", "unknown_tariff": True}
 
     inv = (
         SonatelInvoice.objects
@@ -216,23 +200,26 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
         .first()
     )
     if not inv:
-        return {"error": "Aucune facture de référence"}
+        return {"error": "Aucune facture de référence", "unknown_tariff": True}
 
     police = engine.normalize_police(inv.type_de_tarif)
     if not police:
-        return {"error": f"Police non reconnue : {inv.type_de_tarif}"}
+        return {"error": f"Police non reconnue : {inv.type_de_tarif}", "unknown_tariff": True}
 
     params = engine.get_params(ref_date)
-    if engine.segment(police, params) is None:
-        return {"error": f"Type de tarif non pris en charge : {police}"}
+    segment = engine.segment(police, params)
+    if segment is None:
+        return {"error": f"Type de tarif non pris en charge : {police}", "unknown_tariff": True}
     tarif = engine.charger_tarif(police, ref_date)
     if not tarif:
-        return {"error": f"Tarif introuvable pour {police} à {ref_date}"}
+        return {"error": f"Tarif introuvable pour {police} à {ref_date}", "unknown_tariff": True}
 
     conso = engine.d(conso_kwh)
+    s = engine.d(part_k2) if part_k2 is not None else Decimal(str(algo_v1.DEFAULT_PARAMS_ESTIMATION["PART_K2_DEFAUT"]))
     qte = engine.Quantites(
         police=police, nb_jours=nb_jours,
-        conso_k1=conso, conso_bt=conso,
+        conso_k1=conso * (1 - s), conso_k2=conso * s, conso_bt=conso,
+        puissance_transfo=inv.puissance_transfo, h1=None,
         ps=engine.d(inv.puissance_souscrite), pmax=engine.d(inv.puissance_max_relevee),
     )
     res = engine.calculer_htva(qte, tarif, params)
@@ -247,13 +234,168 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
         "montant_abonnement": q(montant_abonnement),
         "montant_redevance":  q(res.montant_redevance),
         "montant_tco":        q(res.montant_tco),
+        "segment":            segment,
         "error":              None,
     }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# CALIBRAGE MENSUEL K ET S (ES-06, ES-07)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _paires_calibrage_k(sites, debut: date) -> dict:
+    """
+    Facture N−1 de chaque site : la dernière facture non nulle terminée avant
+    le mois estimé, et pas plus de 62 jours avant. {site_id: (d1, d2, conso, jours)}.
+    """
+    from billing.models import SonatelInvoice
+
+    rows = (
+        SonatelInvoice.objects
+        .filter(site__in=sites, date_fin_periode__lt=debut, date_fin_periode__gte=debut - timedelta(days=62),
+                conso_facturee__gt=0)
+        .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
+        .order_by("site_id", "-date_fin_periode")
+        .values("site__site_id", "date_debut_periode", "date_fin_periode", "conso_facturee", "nb_jour_facturation")
+    )
+    out = {}
+    for r in rows:
+        sid = r["site__site_id"]
+        if sid in out or not r["date_debut_periode"]:
+            continue
+        jours = _jours_facture(r)
+        if jours:
+            out[sid] = (r["date_debut_periode"], r["date_fin_periode"], Decimal(str(r["conso_facturee"])), jours)
+    return out
+
+
+def calibrer_k_mois(paires_k: dict, mesures: dict, params: dict) -> tuple[Decimal, int, str]:
+    """K sur la période exacte de chaque facture N−1 (mesure FMS ramenée aux jours facturés)."""
+    couples = []
+    for sid, (d1, d2, conso, jours) in paires_k.items():
+        m = mesures.get((sid, d1, d2)) or {}
+        fms, _ = algo_v1.mesure_mensuelle(m.get("grid_kwh"), m.get("grid_jours"), jours, params)
+        if fms is not None:
+            couples.append((conso, fms))
+    return algo_v1.calibrer_k(couples, params)
+
+
+def calibrer_s_mois(sites, year: int, month: int, params: dict) -> tuple[Decimal, int, str]:
+    """S sur l'année N−1 : mois M face aux 3 mois précédents, sites ayant les 4 factures."""
+    from billing.models import SonatelInvoice
+
+    n1 = year - 1
+    cibles = [(n1, month)]
+    y, m = n1, month
+    for _ in range(3):
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+        cibles.append((y, m))
+    debut = date(cibles[-1][0], cibles[-1][1], 1) - timedelta(days=31)
+    fin = date(n1, month, _nb_jours_mois(n1, month)) + timedelta(days=31)
+    journalier = defaultdict(dict)
+    for r in (SonatelInvoice.objects
+              .filter(site__in=sites, date_debut_periode__gte=debut, date_fin_periode__lte=fin, conso_facturee__gt=0)
+              .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
+              .values("site_id", "conso_facturee", "nb_jour_facturation", "date_debut_periode", "date_fin_periode")):
+        mf, jours = _mois_facture(r), _jours_facture(r)
+        if mf in cibles and jours:
+            journalier[r["site_id"]][mf] = Decimal(str(r["conso_facturee"])) / Decimal(jours)
+    donnees = [(j[cibles[0]], [j.get(c) for c in cibles[1:]]) for j in journalier.values() if cibles[0] in j]
+    return algo_v1.calibrer_s(donnees, params)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # TÂCHE 1 — Estimation d'UN site
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _mesure_site(batch, site, debut: date, fin: date) -> tuple[dict, str | None]:
+    """Mesures FMS du site pour le mois : cache du batch, sinon lecture ponctuelle."""
+    data = cache.get(_cache_key(batch.id))
+    if data is not None and not data.get("erreur"):
+        return data["mesures"].get(site.site_id) or {}, None
+    try:
+        from .services.fms_v1 import lire_mesures
+        return lire_mesures([(site.site_id, debut, fin)]).get((site.site_id, debut, fin)) or {}, None
+    except Exception as e:   # Snowflake indisponible : le site passe sur l'historique
+        return {}, f"FMS indisponible : {e}"
+
+
+def estimer_site(result: EstimationResult) -> EstimationResult:
+    """Applique la cascade v1.0 à un résultat et le chiffre (sans sauvegarde)."""
+    batch, site = result.batch, result.site
+    year, month = batch.year, batch.month
+    nb_j = _nb_jours_mois(year, month)
+    debut, fin = _periode_mois(year, month)
+    params = _params(debut)
+    k = batch.k_reseau if batch.k_reseau is not None else Decimal("1.00")
+    s = batch.s_saison if batch.s_saison is not None else Decimal("1.00")
+
+    mesure, err_fms = _mesure_site(batch, site, debut, fin)
+    factures = _factures_site(site, debut)
+    cible = _fetch_target_conso(site, nb_j)
+    entree = algo_v1.EntreeSite(
+        nb_jours=nb_j,
+        mesure_delta_kwh=mesure.get("grid_kwh"), mesure_jours=mesure.get("grid_jours") or 0,
+        acm_delta_kwh=mesure.get("acm_kwh"), acm_jours=mesure.get("acm_jours") or 0,
+        factures=[(f["conso_facturee"], _jours_facture(f)) for f in factures],
+        cible_kwh=cible,
+        charge_w=site.analysis_load,
+    )
+    sortie = algo_v1.estimer(entree, k, s, params)
+
+    result.nb_jours_mois = nb_j
+    result.etape = sortie.etape
+    result.confiance = sortie.confiance
+    result.k_utilise = k if sortie.etape in ("1", "3") else None
+    result.s_utilise = s if sortie.etape in ("2a", "2b") else None
+    result.mesure_brute_kwh = mesure.get("grid_kwh")
+    result.mesure_jours = mesure.get("grid_jours")
+    result.grid_disponible = sortie.mesure_kwh is not None
+    result.grid_conso_kwh = sortie.mesure_kwh
+    result.grid_nb_points = mesure.get("grid_jours")
+    result.acm_disponible = sortie.acm_kwh is not None
+    result.acm_conso_kwh = sortie.acm_kwh
+    result.fiabilite_grid = EstimationResult.FiabiliteGrid.NA
+    result.histo_disponible = sortie.histo_kwh is not None
+    result.histo_kwh = sortie.histo_kwh
+    result.histo_nb_mois = sortie.histo_nb or None
+    result.histo_conso_30j = (sortie.histo_kwh * 30 / Decimal(nb_j)) if sortie.histo_kwh is not None else None
+    result.target_conso_kwh = cible
+    result.theorique_conso_kwh = (_fetch_theorique_conso(site, nb_j))
+    result.conso_estimee_kwh = sortie.kwh
+    if sortie.etape == "4":
+        result.source_utilisee = (EstimationResult.Source.TARGET if sortie.source_theorique == "TARGET"
+                                  else EstimationResult.Source.THEORIQUE)
+    else:
+        result.source_utilisee = SOURCE_PAR_ETAPE.get(sortie.etape, EstimationResult.Source.NC)
+    flags = list(sortie.indicateurs)
+    erreurs = [err_fms] if err_fms else []
+    if sortie.etape == "NC":
+        erreurs.append("Aucune source disponible (mesure FMS, historique facturé, cible, charge)")
+
+    result.montant_estime = result.montant_nrj = result.montant_abonnement = None
+    result.montant_redevance = result.montant_tco = None
+    result.part_k2 = None
+    if sortie.kwh is not None and sortie.kwh > D0:
+        part_k2 = _part_k2(factures, params)
+        m = _compute_montant_from_conso(site, sortie.kwh, nb_j, debut, part_k2=part_k2)
+        if m.get("error"):
+            erreurs.append(f"Montant : {m['error']}")
+            if m.get("unknown_tariff"):
+                flags.append("UNKNOWN_TARIFF")
+        else:
+            result.montant_estime = m["montant_estime"]
+            result.montant_nrj = m["montant_nrj"]
+            result.montant_abonnement = m["montant_abonnement"]
+            result.montant_redevance = m["montant_redevance"]
+            result.montant_tco = m["montant_tco"]
+            if m.get("segment") == "SPECIAL":
+                result.part_k2 = part_k2
+                flags.append("COSPHI_NOT_MEASURED")
+    result.indicateurs = flags
+    result.error_message = " · ".join(erreurs) or None
+    return result
+
 
 @shared_task(
     bind=True,
@@ -268,165 +410,15 @@ def estimate_single_site(self, result_id: int) -> dict:
         logger.error(f"[estimation] EstimationResult #{result_id} introuvable.")
         return {"result_id": result_id, "status": "ERROR"}
 
-    batch    = result.batch
-    site     = result.site
-    year     = batch.year
-    month    = batch.month
-    nb_j     = _nb_jours_mois(year, month)
-    debut, fin = _periode_mois(year, month)
-    ref_date = debut
-
-    result.nb_jours_mois = nb_j
-
     try:
-        efms = EfmsService()
-
-        # ── Source 1 : ACM ────────────────────────────────────────────────────
-        acm_p, acm_30j = efms.get_conso_acm_cached(batch.id, site.site_id, debut, fin)
-
-        if acm_p is None and acm_30j is None:
-            try:
-                acm_p, acm_30j = efms.get_conso_acm(site.site_id, debut, fin)
-            except (EfmsConnectionError, EfmsQueryError) as e:
-                result.error_message = f"ACM erreur: {e}"
-                logger.warning("[estimation] %s ACM: %s", site.site_id, e)
-
-        if acm_p is not None and acm_p > D0:
-            result.acm_disponible    = True
-            result.acm_conso_kwh     = acm_p
-            result.source_utilisee   = EstimationResult.Source.ACM
-            result.conso_estimee_kwh = acm_p
-            result.fiabilite_grid    = EstimationResult.FiabiliteGrid.NA
-            logger.info("[estimation] %s → ACM %.1f kWh", site.site_id, float(acm_p))
-
-        else:
-            # ── Source 2 : Grid FMS ───────────────────────────────────────────
-            # [FIX A] get_conso_grid_cached retourne 3 valeurs
-            grid_p, grid_30j, _ = efms.get_conso_grid_cached(batch.id, site.site_id, debut, fin)
-            kvah = kvarh = est_kwh = None
-
-            if grid_p is None:
-                try:
-                    grid_p, _ = efms.get_conso_periode(site.site_id, debut, fin)
-                except (EfmsConnectionError, EfmsQueryError) as e:
-                    result.error_message = (result.error_message or "") + f" Grid erreur: {e}"
-                    logger.warning("[estimation] %s Grid: %s", site.site_id, e)
-
-            if grid_p is not None and grid_p > D0:
-                result.grid_disponible = True
-                result.grid_conso_kwh  = grid_p
-
-                # Fiabilité Grid
-                fiabilite, ratio = _check_fiabilite_grid(
-                    grid_kwh=grid_p,
-                    grid_kvah=kvah,
-                    grid_estimated_kwh=est_kwh,
-                )
-                result.fiabilite_grid  = fiabilite
-                result.fiabilite_ratio = ratio
-
-                # [FIX E] Vérification ±500 kWh Grid vs Sénélec facturé
-                # Si l'écart est > 500 kWh → FMS non fiable pour ce mois
-                senelec_mois = _fetch_senelec_conso(site, year, month)
-                if (
-                    fiabilite == EstimationResult.FiabiliteGrid.CORRECT
-                    and senelec_mois is not None
-                    and abs(grid_p - senelec_mois) > SEUIL_ECART_FMS_SENELEC
-                ):
-                    fiabilite = EstimationResult.FiabiliteGrid.NOT_CORRECT
-                    result.fiabilite_grid = fiabilite
-                    logger.info(
-                        "[estimation] %s Grid écart FMS/Sénélec %.0f kWh > 500 → NOT_CORRECT",
-                        site.site_id, float(abs(grid_p - senelec_mois)),
-                    )
-
-                if fiabilite == EstimationResult.FiabiliteGrid.CORRECT:
-                    result.source_utilisee   = EstimationResult.Source.GRID
-                    result.conso_estimee_kwh = grid_p
-                    logger.info("[estimation] %s → Grid %.1f kWh", site.site_id, float(grid_p))
-
-            # ── Source 3 : Estimation SENELEC (conso facturée mois courant) ───
-            if result.conso_estimee_kwh is None:
-                senelec_conso = senelec_mois if grid_p else _fetch_senelec_conso(site, year, month)
-                if senelec_conso is not None and senelec_conso > D0:
-                    result.source_utilisee   = EstimationResult.Source.SENELEC
-                    result.conso_estimee_kwh = senelec_conso
-                    logger.info("[estimation] %s → SENELEC %.1f kWh", site.site_id, float(senelec_conso))
-
-            # ── Source 4 : Estimation Target (GridTargetRule) ─────────────────
-            # [FIX B] target_conso_kwh calculé et utilisé comme source de fallback
-            if result.conso_estimee_kwh is None:
-                target_conso = _fetch_target_conso(site, nb_j)
-                if target_conso is not None and target_conso > D0:
-                    result.target_conso_kwh  = target_conso
-                    result.source_utilisee   = EstimationResult.Source.TARGET
-                    result.conso_estimee_kwh = target_conso
-                    logger.info("[estimation] %s → TARGET %.1f kWh", site.site_id, float(target_conso))
-            else:
-                # Calculer quand même target_conso_kwh pour info même si non utilisé
-                result.target_conso_kwh = _fetch_target_conso(site, nb_j)
-
-            # ── Source 5 : Historique Sénélec M-1 ─────────────────────────────
-            if result.conso_estimee_kwh is None:
-                histo_30j, histo_nb = _fetch_histo(site, year, month)
-                if histo_30j is not None and histo_30j > D0:
-                    conso_mois = histo_30j * Decimal(str(nb_j)) / Decimal("30")
-                    result.histo_disponible  = True
-                    result.histo_conso_30j   = histo_30j
-                    result.histo_nb_mois     = histo_nb
-                    result.source_utilisee   = EstimationResult.Source.HISTO
-                    result.conso_estimee_kwh = conso_mois
-                    logger.info("[estimation] %s → HISTO %.1f kWh (%dm)", site.site_id, float(conso_mois), histo_nb)
-
-            # ── Source 6 : Estimation Théorique ──────────────────────────────
-            # [FIX D] analysis_load × 24h × nb_j / 1000
-            if result.conso_estimee_kwh is None:
-                theorique = _fetch_theorique_conso(site, nb_j)
-                if theorique is not None and theorique > D0:
-                    result.source_utilisee   = EstimationResult.Source.THEORIQUE
-                    result.conso_estimee_kwh = theorique
-                    logger.info("[estimation] %s → THEORIQUE %.1f kWh", site.site_id, float(theorique))
-                else:
-                    result.source_utilisee = EstimationResult.Source.NC
-                    if not result.error_message:
-                        result.error_message = "Aucune source disponible (ACM, Grid, SENELEC, Target, Histo, Théorique)"
-                    logger.info("[estimation] %s → NC", site.site_id)
-
-        # ── Calcul montant HTVA ───────────────────────────────────────────────
-        if result.conso_estimee_kwh is not None and result.conso_estimee_kwh > D0:
-            montant_data = _compute_montant_from_conso(
-                site=site,
-                conso_kwh=result.conso_estimee_kwh,
-                nb_jours=nb_j,
-                ref_date=ref_date,
-            )
-            if montant_data.get("error"):
-                result.error_message = (result.error_message or "") + f" Montant: {montant_data['error']}"
-            else:
-                result.montant_estime     = montant_data["montant_estime"]
-                result.montant_nrj        = montant_data["montant_nrj"]
-                result.montant_abonnement = montant_data["montant_abonnement"]
-                result.montant_redevance  = montant_data["montant_redevance"]
-                result.montant_tco        = montant_data["montant_tco"]
-
+        estimer_site(result)
         result.save()
-
-        counter_map = {
-            EstimationResult.Source.ACM:        "count_acm",
-            EstimationResult.Source.GRID:       "count_grid",
-            EstimationResult.Source.SENELEC:    "count_senelec",
-            EstimationResult.Source.TARGET:     "count_target",
-            EstimationResult.Source.HISTO:      "count_histo",
-            EstimationResult.Source.THEORIQUE:  "count_theorique",
-            EstimationResult.Source.NC:         "count_nc",
-            EstimationResult.Source.HORS_SCOPE: "count_hors_scope",
-        }
-        counter = counter_map.get(result.source_utilisee)
-        if counter:
-            EstimationBatch.objects.filter(pk=batch.id).update(**{counter: F(counter) + 1})
-
-        return {"result_id": result_id, "source": result.source_utilisee}
-
+        counter = COMPTEUR_PAR_SOURCE.get(result.source_utilisee)
+        if counter:   # progression visible pendant le calcul (recalculée à la finalisation)
+            EstimationBatch.objects.filter(pk=result.batch_id).update(**{counter: F(counter) + 1})
+        logger.info("[estimation] %s → étape %s (%s) %s kWh %s", result.site.site_id, result.etape,
+                    result.confiance or "-", result.conso_estimee_kwh, result.indicateurs)
+        return {"result_id": result_id, "source": result.source_utilisee, "etape": result.etape}
     except Exception as exc:
         logger.exception(f"[estimation] Erreur inattendue result #{result_id}: {exc}")
         raise self.retry(exc=exc)
@@ -444,27 +436,63 @@ def finalize_estimation_batch(results: list, batch_id: int) -> dict:
         return {"error": "batch_not_found"}
 
     batch.refresh_counters()
+    batch.repartition_etapes = {
+        (r["etape"] or "NC"): r["n"]
+        for r in batch.results.values("etape").annotate(n=Count("id"))
+    }
     batch.status      = EstimationBatch.Status.DONE
     batch.finished_at = timezone.now()
     batch.save(update_fields=[
-        "status",
-        "finished_at",
-        "total",
-        "count_acm",
-        "count_grid",
-        "count_senelec",
-        "count_target",
-        "count_theorique",
-        "count_histo",
-        "count_nc",
-        "count_hors_scope",
+        "status", "finished_at", "total", "count_acm", "count_grid", "count_senelec", "count_target",
+        "count_theorique", "count_histo", "count_nc", "count_hors_scope", "repartition_etapes",
     ])
+    cache.delete(_cache_key(batch_id))
     return {"batch_id": batch_id, "status": "DONE", "total": batch.total}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # TÂCHE 3 — Orchestrateur
 # ─────────────────────────────────────────────────────────────────────────────
+
+def preparer_batch(batch: EstimationBatch, sites) -> None:
+    """
+    Lit les mesures FMS du mois et des périodes N−1 (une passe groupée,
+    lecture seule), calibre K et S, met les mesures en cache pour les tâches
+    par site. En cas d'échec Snowflake : K = 1,00, mesures absentes (les sites
+    passent sur l'historique), erreur consignée sur le batch.
+    """
+    from billing.senelec_engine import ENGINE_VERSION
+
+    year, month = batch.year, batch.month
+    debut, fin = _periode_mois(year, month)
+    params = _params(debut)
+    paires_k = _paires_calibrage_k(sites, debut)
+    demandes = [(s.site_id, debut, fin) for s in sites]
+    demandes += [(sid, d1, d2) for sid, (d1, d2, _, _) in paires_k.items()]
+
+    mesures, erreur = {}, ""
+    try:
+        from .services.fms_v1 import lire_mesures
+        mesures = lire_mesures(demandes)
+    except Exception as e:
+        erreur = f"Lecture FMS en échec : {e}"
+        logger.warning("[estimation] batch #%s %s", batch.id, erreur)
+
+    k, k_n, k_orig = calibrer_k_mois(paires_k, mesures, params)
+    s, s_n, s_orig = calibrer_s_mois(sites, year, month, params)
+    batch.k_reseau, batch.k_nb_sites, batch.k_origine = k, k_n, k_orig
+    batch.s_saison, batch.s_nb_sites, batch.s_origine = s, s_n, s_orig
+    batch.version_algo, batch.version_moteur = algo_v1.ALGO_VERSION, ENGINE_VERSION
+    batch.fms_erreur = erreur
+    batch.save(update_fields=["k_reseau", "k_nb_sites", "k_origine", "s_saison", "s_nb_sites", "s_origine",
+                              "version_algo", "version_moteur", "fms_erreur"])
+    cache.set(_cache_key(batch.id), {
+        "erreur": erreur,
+        "mesures": {sid: v for (sid, d1, d2), v in mesures.items() if d1 == debut and d2 == fin},
+    }, timeout=CACHE_TTL)
+    logger.info("[estimation] batch #%s : K=%s (%s, %d sites) S=%s (%s, %d sites)",
+                batch.id, k, k_orig, k_n, s, s_orig, s_n)
+
 
 @shared_task(name="estimation.launch_estimation_batch")
 def launch_estimation_batch(batch_id: int) -> None:
@@ -476,9 +504,6 @@ def launch_estimation_batch(batch_id: int) -> None:
     batch.status = EstimationBatch.Status.RUNNING
     batch.save(update_fields=["status"])
 
-    year, month = batch.year, batch.month
-    debut, fin  = _periode_mois(year, month)
-
     try:
         from billing.models import ContractSiteLink
 
@@ -487,7 +512,7 @@ def launch_estimation_batch(batch_id: int) -> None:
             site__grid_fee=True,
         ).select_related("site")
 
-        # [FIX F] Sites hors scope → EstimationResult HORS_SCOPE
+        # Sites hors périmètre → étape 0, indicateur OUT_OF_SCOPE (jamais absents du résultat)
         hors_scope_links = ContractSiteLink.objects.filter(
             site__invoice_payment__iexact="Aktivco",
             site__grid_fee=False,
@@ -495,9 +520,9 @@ def launch_estimation_batch(batch_id: int) -> None:
 
         result_ids = []
         hors_scope = 0
+        sites = []
 
         with transaction.atomic():
-            # Sites IN SCOPE
             for link in active_links:
                 site = link.site
                 result, created = EstimationResult.objects.get_or_create(
@@ -513,38 +538,33 @@ def launch_estimation_batch(batch_id: int) -> None:
                     result.conso_estimee_kwh = None
                     result.montant_estime    = None
                     result.error_message     = None
-                    result.acm_disponible    = False
-                    result.grid_disponible   = False
-                    result.histo_disponible  = False
+                    result.etape = result.confiance = None
+                    result.indicateurs = []
                     result.save()
                 result_ids.append(result.id)
+                sites.append(site)
 
-            # [FIX F] Sites HORS SCOPE
             for link in hors_scope_links:
-                site = link.site
                 EstimationResult.objects.update_or_create(
                     batch=batch,
-                    site=site,
+                    site=link.site,
                     defaults={
                         "numero_compte_contrat": link.numero_compte_contrat,
                         "source_utilisee":       EstimationResult.Source.HORS_SCOPE,
+                        "etape":                 "0",
+                        "confiance":             None,
+                        "indicateurs":           ["OUT_OF_SCOPE"],
                         "conso_estimee_kwh":     Decimal("0"),
                         "montant_estime":        Decimal("0"),
-                        "error_message":         "Site hors scope (grid_fee=False)",
+                        "error_message":         "Site hors périmètre (grid_fee=False)",
                     },
                 )
                 hors_scope += 1
 
         EstimationBatch.objects.filter(pk=batch_id).update(
             total=len(result_ids) + hors_scope,
-            count_acm=0,
-            count_grid=0,
-            count_senelec=0,
-            count_target=0,
-            count_theorique=0,
-            count_histo=0,
-            count_nc=0,
-            count_hors_scope=hors_scope,
+            count_acm=0, count_grid=0, count_senelec=0, count_target=0,
+            count_theorique=0, count_histo=0, count_nc=0, count_hors_scope=hors_scope,
         )
 
         if not result_ids:
@@ -553,27 +573,15 @@ def launch_estimation_batch(batch_id: int) -> None:
             batch.save(update_fields=["status", "finished_at"])
             return
 
-        site_ids = list(
-            EstimationResult.objects.filter(id__in=result_ids)
-            .values_list("site__site_id", flat=True)
-        )
+        preparer_batch(batch, sites)
 
-        try:
-            efms = EfmsService()
-            efms.prefetch_batch(
-                cert_batch_id=batch_id,
-                groups=[(site_ids, debut, fin)],
-            )
-        except Exception as e:
-            logger.warning("[estimation] Prefetch FMS échoué (%s) — fallback ponctuel", e)
-
-        all_tasks = [estimate_single_site.s(rid) for rid in result_ids]
         chord(
-            group(all_tasks),
+            group([estimate_single_site.s(rid) for rid in result_ids]),
             finalize_estimation_batch.s(batch_id),
         ).apply_async()
 
-        logger.info("[estimation] Batch #%d lancé — %d sites IN SCOPE + %d HORS SCOPE.", batch_id, len(result_ids), hors_scope)
+        logger.info("[estimation] Batch #%d lancé — %d sites en périmètre + %d hors périmètre.",
+                    batch_id, len(result_ids), hors_scope)
 
     except Exception as exc:
         logger.exception(f"[estimation] Erreur critique batch #{batch_id}: {exc}")

@@ -1,29 +1,46 @@
-"""Estimation : chiffrage par le moteur tarifaire unique (dossier v1.1, TR-03)."""
+"""Estimation : chiffrage par le moteur tarifaire unique (TR-03, ES-08, ES-09) et pipeline v1.0."""
 from datetime import date
 from decimal import Decimal as D
+from unittest import mock
 
+from django.core.cache import cache
 from django.test import TestCase
 
 from billing.models import ContractSiteLink, ImportBatch, SonatelInvoice, TariffRate
 from core.models import Site
-from estimation.tasks import _compute_montant_from_conso
+from estimation.models import EstimationBatch, EstimationResult
+from estimation.tasks import _compute_montant_from_conso, estimer_site, finalize_estimation_batch, preparer_batch
+
+JUILLET = (date(2026, 7, 1), date(2026, 7, 31))
 
 
-class MontantEstimeTests(TestCase):
+class Base(TestCase):
     def setUp(self):
-        self.site = Site.objects.create(site_id="DKR_0001", name="S1")
+        cache.clear()
+        self.site = Site.objects.create(site_id="DKR_0001", name="S1", analysis_load=1500)
         ContractSiteLink.objects.create(numero_compte_contrat="C1", site=self.site)
         self.batch = ImportBatch.objects.create(source_filename="t.xlsx")
         for cat, k1, k2, k3, pf in [("PGP", "140.74", "232.23", None, "2868"),
+                                    ("MTLU", "91.93", "151.72", None, "9881"),
                                     ("PMP", "165.00", "191.01", "210.81", "0")]:
             TariffRate.objects.create(category=cat, energie_k1=D(k1), energie_k2=D(k2),
                                       energie_k3=D(k3) if k3 else None, prime_fixe=D(pf),
                                       date_debut=date(2000, 1, 1), date_fin=date(9999, 12, 31))
 
-    def facture(self, police, **kw):
-        SonatelInvoice.objects.create(batch=self.batch, numero_compte_contrat="C1", numero_facture="F" + police,
-                                      site=self.site, type_de_tarif=police, date_debut_periode=date(2026, 6, 1), **kw)
+    def facture(self, police="PGP", n=None, d1=date(2026, 6, 1), d2=date(2026, 6, 30), conso="3000", k=(None, None),
+                **kw):
+        k1, k2 = k
+        idx = {}
+        if k1 is not None:
+            idx = dict(ancien_index_k1=D("0"), nouvel_index_k1=D(str(k1)), ancien_index_k2=D("0"),
+                       nouvel_index_k2=D(str(k2)))
+        return SonatelInvoice.objects.create(
+            batch=self.batch, numero_compte_contrat="C1", numero_facture=n or f"F{police}{d1}", site=self.site,
+            type_de_tarif=police, date_debut_periode=d1, date_fin_periode=d2,
+            nb_jour_facturation=(d2 - d1).days + 1, conso_facturee=D(conso), **idx, **kw)
 
+
+class MontantEstimeTests(Base):
     def test_bt_tranches_proratisees_et_redevance(self):
         self.facture("PMP")
         r = _compute_montant_from_conso(self.site, D("12129"), 64, date(2026, 7, 1))
@@ -31,14 +48,81 @@ class MontantEstimeTests(TestCase):
         self.assertAlmostEqual(float(r["montant_nrj"]), 2543625, delta=2)   # arrondis SENELEC par poste
         self.assertAlmostEqual(float(r["montant_redevance"]), 3044, delta=1)
 
-    def test_client_special_k1_prime_fixe_tco(self):
+    def test_client_special_part_k2_par_defaut(self):
         self.facture("PGP", puissance_souscrite=D("17"), puissance_max_relevee=D("10"))
         r = _compute_montant_from_conso(self.site, D("1000"), 31, date(2026, 7, 1))
-        nrj = 1000 * 140.74 + 2868 * 17 * 31 / 30
+        nrj = 830 * 140.74 + 170 * 232.23 + 2868 * 17 * 31 / 30
         self.assertAlmostEqual(float(r["montant_nrj"]), nrj, delta=0.01)
         self.assertAlmostEqual(float(r["montant_tco"]), nrj * 0.025, delta=0.01)
+
+    def test_part_k2_lue_et_majoration_transfo(self):
+        self.facture("MTLU", puissance_souscrite=D("34"), puissance_transfo=D("50"))
+        r = _compute_montant_from_conso(self.site, D("1000"), 31, date(2026, 7, 1), part_k2=D("0.22"))
+        ma = round(0.022 * 1000 + 0.19 * 24 * 31)        # H1 = 24 h × 31 j
+        ma_k1 = round(ma * 0.78)
+        attendu = (780 + ma_k1) * 91.93 + (220 + ma - ma_k1) * 151.72 + 9881 * 34 * 31 / 30
+        self.assertAlmostEqual(float(r["montant_nrj"]), attendu, delta=0.05)
 
     def test_tarif_introuvable(self):
         self.facture("MTG")
         r = _compute_montant_from_conso(self.site, D("1"), 31, date(2026, 7, 1))
         self.assertIn("Tarif introuvable", r["error"])
+        self.assertTrue(r["unknown_tariff"])
+
+
+class PipelineV1Tests(Base):
+    def setUp(self):
+        super().setUp()
+        self.eb = EstimationBatch.objects.create(year=2026, month=7)
+
+    def run_site(self, mesures=None, erreur=None):
+        lire = mock.patch("estimation.services.fms_v1.lire_mesures",
+                          side_effect=erreur) if erreur else \
+            mock.patch("estimation.services.fms_v1.lire_mesures", return_value=mesures or {})
+        with lire:
+            preparer_batch(self.eb, [self.site])
+            self.eb.refresh_from_db()
+            r = EstimationResult.objects.create(batch=self.eb, site=self.site)
+            estimer_site(r)
+            r.save()
+        return r
+
+    def test_etape_1_mesure_x_k_et_chiffrage(self):
+        self.facture("PGP", conso="3000", k=(2490, 510), puissance_souscrite=D("17"))
+        r = self.run_site({("DKR_0001", *JUILLET): {"grid_kwh": D("2900"), "grid_jours": 29}})
+        self.assertEqual((r.etape, r.confiance), ("1", "A"))
+        self.assertEqual(r.source_utilisee, EstimationResult.Source.GRID)
+        self.assertEqual(self.eb.k_origine, "DEFAUT")              # < 100 sites : K = 1,00
+        self.assertAlmostEqual(float(r.conso_estimee_kwh), 3100, places=3)   # 2 900 × 31 / 29
+        self.assertEqual(r.part_k2, D("0.1700"))                    # 510 / 3 000
+        self.assertIn("COSPHI_NOT_MEASURED", r.indicateurs)
+        self.assertIsNotNone(r.montant_estime)
+
+    def test_facture_du_mois_estime_jamais_utilisee(self):
+        self.facture("PGP", n="JUIL", d1=date(2026, 7, 1), d2=date(2026, 7, 31), conso="9999")
+        r = self.run_site()
+        self.assertNotEqual(r.source_utilisee, EstimationResult.Source.HISTO)
+        self.assertEqual(r.etape, "4")                               # charge 1 500 W × 24 × 31
+        self.assertEqual(r.conso_estimee_kwh, D("1116"))
+
+    def test_fms_indisponible_historique_et_erreur_tracee(self):
+        self.facture("PGP", conso="3000")
+        r = self.run_site(erreur=RuntimeError("Snowflake injoignable"))
+        self.assertIn("Snowflake injoignable", self.eb.fms_erreur)
+        self.assertEqual(r.etape, "2b")
+        self.assertAlmostEqual(float(r.conso_estimee_kwh), 3100, places=3)   # 100 kWh/j × 31
+        self.assertIn("FMS indisponible", r.error_message)
+
+    def test_tarif_inconnu_signale(self):
+        self.facture("ZZZ", conso="3000")
+        r = self.run_site()
+        self.assertIn("UNKNOWN_TARIFF", r.indicateurs)
+        self.assertIsNone(r.montant_estime)
+
+    def test_finalisation_repartition_par_etape(self):
+        self.facture("PGP", conso="3000")
+        self.run_site()
+        finalize_estimation_batch([], self.eb.id)
+        self.eb.refresh_from_db()
+        self.assertEqual(self.eb.repartition_etapes, {"2b": 1})
+        self.assertEqual(self.eb.count_histo, 1)

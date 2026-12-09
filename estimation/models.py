@@ -42,6 +42,21 @@ class EstimationBatch(models.Model):
     count_target = models.IntegerField(default=0)
     count_theorique = models.IntegerField(default=0)
 
+    # ── Algorithme v1.0 (dossier Améliorations v1.1) : calibrage et traçabilité ──
+    version_algo   = models.CharField(max_length=16, blank=True, default="")
+    version_moteur = models.CharField(max_length=16, blank=True, default="")
+    k_reseau       = models.DecimalField(max_digits=8, decimal_places=6, null=True, blank=True,
+                                         help_text="K = médiane facture N−1 / mesure FMS (ES-06)")
+    k_nb_sites     = models.IntegerField(null=True, blank=True)
+    k_origine      = models.CharField(max_length=8, blank=True, default="", help_text="CALCULE / FORCE / DEFAUT")
+    s_saison       = models.DecimalField(max_digits=8, decimal_places=6, null=True, blank=True,
+                                         help_text="Coefficient saisonnier S (ES-07)")
+    s_nb_sites     = models.IntegerField(null=True, blank=True)
+    s_origine      = models.CharField(max_length=8, blank=True, default="")
+    fms_erreur     = models.TextField(blank=True, default="",
+                                      help_text="Lecture FMS en échec : les sites passent sur l'historique")
+    repartition_etapes = models.JSONField(default=dict, blank=True)
+
 
     class Meta:
         unique_together = ("year", "month")
@@ -175,6 +190,21 @@ class EstimationResult(models.Model):
     # ── Champs réservés pour Target / Théorique (null pour l'instant) ─────────
     target_conso_kwh      = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
     theorique_conso_kwh   = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+
+    # ── Algorithme v1.0 : étape de la cascade, confiance, indicateurs (ES-05, ES-10) ──
+    etape        = models.CharField(max_length=4, null=True, blank=True, db_index=True,
+                                    help_text="0, 1, 2a, 2b, 3, 4 ou NC")
+    confiance    = models.CharField(max_length=1, null=True, blank=True, help_text="A, B ou C")
+    indicateurs  = models.JSONField(default=list, blank=True)
+    mesure_brute_kwh = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True,
+                                           help_text="Énergie FMS relevée sur la fenêtre (avant mise au mois)")
+    mesure_jours = models.IntegerField(null=True, blank=True, help_text="Jours couverts par la fenêtre FMS")
+    histo_kwh    = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True,
+                                       help_text="Historique H = moyenne journalière 3 factures × D × S (ES-04)")
+    k_utilise    = models.DecimalField(max_digits=8, decimal_places=6, null=True, blank=True)
+    s_utilise    = models.DecimalField(max_digits=8, decimal_places=6, null=True, blank=True)
+    part_k2      = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True,
+                                       help_text="Part de pointe K2 retenue (ES-09)")
 
     # ── Erreur / raison NC ────────────────────────────────────────────────────
     error_message         = models.TextField(null=True, blank=True)
