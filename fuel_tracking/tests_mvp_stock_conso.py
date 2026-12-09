@@ -162,6 +162,23 @@ class MvpStockOriginTests(MvpBase):
         self.assertEqual(r["stock_initial_detail"]["tier"], "BILAN_PRECEDENT_APRES")
         self.assertEqual(float(r["consommation_reelle_l"]), 200.0)
 
+    def test_app_period_initial_previous_final_ancien(self):
+        """Stock final d'octobre relevé le 15/10 (17 j avant le début) : reste la Date de Relevé Initiale de novembre (08/12/2026)."""
+        from fuel_tracking.models import FuelStockBalance as FB
+
+        prev_start, prev_end = self.start - timedelta(days=19), self.start - timedelta(seconds=1)
+        self.closing_initial(800, prev_start + timedelta(hours=1))
+        self.closing_initial(500, prev_end - timedelta(hours=2))
+        self.compute(start=prev_start, end=prev_end)
+        old = self.start - timedelta(days=17)
+        FB.objects.filter(site_id="DKR_0001", stock_final_l__isnull=False).update(date_stock_final=old)
+        self.enoc_level(300, self._target())
+        with override_settings(FUEL_APP_STOCK_START=self.start.date().isoformat()):
+            r = self.compute()["DKR_0001"]
+        self.assertEqual((r["source_stock_initial"], float(r["stock_initial_l"]), r["date_stock_initial"]), ("APP", 500.0, old))
+        self.assertEqual(r["stock_initial_detail"]["tier"], "BILAN_PRECEDENT")
+        self.assertEqual(float(r["consommation_reelle_l"]), 200.0)
+
     def test_app_period_without_previous_balance_falls_back_on_closing_with_reserve(self):
         self.closing_initial(600, self.start - timedelta(hours=6))
         self.enoc_level(300, self.end - timedelta(hours=1))

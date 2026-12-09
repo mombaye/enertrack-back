@@ -191,6 +191,10 @@ def _candidate(o: dict, boundary, final: bool, c: dict) -> dict:
     if tier == "POSTERIEUR" and not final and o["source_type"] == APP_SOURCE:
         # Stock initial = stock final du bilan précédent relevé après la borne : continuité exacte avec le mois précédent.
         tier = "BILAN_PRECEDENT_APRES"
+    if tier == "TROP_ANCIEN" and not final and o["source_type"] == APP_SOURCE:
+        # Date de Relevé Initiale du mois = Date de Relevé Finale du mois précédent, quel que soit son âge (08/12/2026) : le mois
+        # précédent s'arrête à ce relevé, le mois repart de lui (ex. octobre 20/09 → 15/10, novembre 15/10 → 09/11).
+        tier = "BILAN_PRECEDENT"
     if reason is None and tier == "TROP_ANCIEN":
         reason = f"relevé trop ancien ({age} j > {c['reserve_days']} j)"
     if reason is None and tier == "POSTERIEUR":
@@ -212,7 +216,7 @@ def _candidate(o: dict, boundary, final: bool, c: dict) -> dict:
 
 
 def _tier_rank(tier: str) -> int:
-    return {"EXACT": 0, "FRAIS": 1, "RESERVE": 2, "APRES_BORNE": 2, "FICHIER_DU_MOIS": 2, "CLOSING_RETENU": 3, "CLOSING_RETENU_APRES": 4, "BILAN_PRECEDENT_APRES": 1, "ENOC_APRES_BORNE": 2}.get(tier, 9)
+    return {"EXACT": 0, "FRAIS": 1, "RESERVE": 2, "APRES_BORNE": 2, "FICHIER_DU_MOIS": 2, "CLOSING_RETENU": 3, "CLOSING_RETENU_APRES": 4, "BILAN_PRECEDENT_APRES": 1, "BILAN_PRECEDENT": 1, "ENOC_APRES_BORNE": 2}.get(tier, 9)
 
 
 def _select(obs: list[dict], boundary, final: bool, tanks: list, c: dict) -> tuple[dict | None, list[dict], list[str]]:  # noqa: C901
@@ -268,6 +272,7 @@ def _select(obs: list[dict], boundary, final: bool, tanks: list, c: dict) -> tup
                     "CLOSING_RETENU": f"stock final retenu par Ops dans le fichier de clôture, relevé {chosen['age_jours']} j avant la borne (réserve)",
                     "CLOSING_RETENU_APRES": f"stock final retenu par Ops dans le fichier de clôture du mois, relevé {chosen['age_jours']} j après la borne (réserve)",
                     "ENOC_APRES_BORNE": f"relevé postérieur de {chosen['age_jours']} j à la fin de période (réserve, ≤ {c.get('final_post_days', 0)} j)",
+                    "BILAN_PRECEDENT": f"stock final du bilan précédent, relevé {chosen['age_jours']} j avant le début (continuité avec le mois précédent)",
                     "BILAN_PRECEDENT_APRES": f"stock final du bilan précédent, relevé {chosen['age_jours']} j après la borne (continuité, période effective décalée)"}[chosen["tier"]]
         chosen["motif_selection"] = (
             f"{chosen['source_libelle']} (priorité {chosen['rang_priorite']}) — {tier_txt} ; valeur {chosen['mode_valeur']}"
