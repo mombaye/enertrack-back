@@ -2733,6 +2733,44 @@ class TheoreticalConsoTests(SimpleTestCase):
         self.assertIsNone(_fuel_sensor_conso({}, d0, date(2026, 10, 4))["conso_fuel_sensor_l"])
 
 
+class DonneesFixesMoisSansFichierTests(TestCase):
+    """09/12/2026 : novembre et après (aucun fichier de clôture), les données FIXES lues dans le fichier de clôture (type de GE,
+    capacité batterie, load AC, target) sont celles du dernier fichier importé (octobre) ; jamais les valeurs de période."""
+
+    def _obs(self, jour, periode, **ctx):
+        Obs.objects.create(site_id="DKR_0001", tank_id="SITE", source_type="CLOSING", source_event_id=f"CL:{jour}",
+                           observation_datetime=timezone.make_aware(datetime.combine(jour, time())), level_raw="300 L", level_value=300,
+                           level_unit="L", level_liters=300, validation_status="VALIDATED",
+                           source_context={"type": "closing_periode", "periode": periode, "stock_initial_l": 500, "stock_final_l": 300,
+                                           "vole_l": 12, **ctx})
+
+    def _row(self, debut):
+        return {"site_id": "DKR_0001", "periode": {"debut": debut}, "stock": {"date_initial": "2026-10-31", "date_final": "2026-11-30"}}
+
+    def test_novembre_reprend_les_donnees_fixes_d_octobre(self):
+        from fuel_tracking.services import stock_initial_sources as S
+
+        self._obs(date(2026, 9, 30), ["2026-08-31", "2026-09-30"], type_ge="J200", batterie_ah=100, target_mensuel_l=111)
+        self._obs(date(2026, 10, 31), ["2026-09-30", "2026-10-31"], fabricant_ge="SDMO", type_ge="J220K", batterie_ah=200,
+                  load_ac_closing_w=1500, target_mensuel_l=222)
+        with override_settings(FUEL_APP_STOCK_START="2026-11-01"):
+            lines = S._file_line_values([self._row("2026-11-01")])
+        x = lines["DKR_0001"]
+        self.assertEqual((x["ini"], x["fin"]), ({}, {}))                      # aucune valeur de période (stock, dates, pertes)
+        fx = x["fixe"]
+        self.assertEqual((fx["type_ge"], fx["batterie_ah"], fx["load_ac_closing_w"], fx["target_mensuel_l"], fx["periode_ge"]),
+                         ("J220K", 200, 1500, 222, ["2026-09-30", "2026-10-31"]))
+        self.assertNotIn("vole_l", fx)
+        self.assertNotIn("stock_final_l", fx)
+        fab, typ, src = S.closing_genset_types(lines)["DKR_0001"]
+        self.assertEqual((fab, typ), ("SDMO", "J220K"))
+        self.assertIn("donnée fixe reprise", src)
+        self.assertEqual(S.fixed_line(lines, "DKR_0001")["target_mensuel_l"], 222)
+        # mois avec fichier de clôture (avant FUEL_APP_STOCK_START) : jamais de reprise d'un autre mois
+        with override_settings(FUEL_APP_STOCK_START="2026-12-01"):
+            self.assertNotIn("fixe", S._file_line_values([self._row("2026-11-01")])["DKR_0001"])
+
+
 class SyncDailyFactsPerimeterTests(TestCase):
     """Synchro des faits journaliers : même périmètre que le tableau Suivi Conso (décision du 24/11/2026) — sites avec GE
     dans l'inventaire + sites avec stock dans les fichiers de clôture (DG_COUNT à 0 dans SITE_ESCO_CURRENT)."""

@@ -929,7 +929,36 @@ def _file_line_values(rows) -> dict:
             or next((c for (a, b), c in sorted(cand.items()) if d1 and b == d1), None) \
             or next((c for (a, b), c in sorted(cand.items()) if d0 and a == d0), None)
         out[r["site_id"]] = {"ini": line or {}, "fin": line or {}, "n1": n1}
+        if not line and _app_month(r):
+            fx = _fixed_from_last_line(cand, d0 or d1)
+            if fx:
+                out[r["site_id"]]["fixe"] = fx
     return out
+
+
+# Données FIXES d'un site lues dans le fichier de clôture (type de GE, capacité batterie, load AC, target mensuel) : novembre et
+# après, aucun fichier de clôture → mêmes valeurs que le dernier fichier importé (octobre), décision de l'utilisateur du 09/12/2026.
+# Jamais les valeurs de période (stocks, compteurs, dates, ravitaillement, pertes).
+FIXED_LINE_KEYS = ("fabricant_ge", "type_ge", "batterie_ah", "load_ac_closing_w", "load_dc_closing_w", "target_mensuel_l", "target_source",
+                   "fichier")
+
+
+def _fixed_from_last_line(cand: dict, avant: str) -> dict | None:
+    """Données fixes de la dernière ligne de fichier de clôture du site qui se termine au plus tard à `avant` (AAAA-MM-JJ, sinon la
+    dernière ligne) ; {"periode_ge": période de cette ligne, "fixe_reprise": True, ...} ; aucune donnée fixe : None."""
+    for (a, b), c in sorted(cand.items(), key=lambda kv: kv[0][1], reverse=True):
+        if avant and b and b > avant:
+            continue
+        fx = {k: c.get(k) for k in FIXED_LINE_KEYS if c.get(k) is not None}
+        if any(k in fx for k in ("type_ge", "batterie_ah", "load_ac_closing_w", "target_mensuel_l")):
+            return {**fx, "periode_ge": [a, b], "fixe_reprise": True}
+    return None
+
+
+def fixed_line(lines: dict, site: str) -> dict:
+    """Ligne du fichier de clôture de la période pour les données fixes ; mois sans fichier : données fixes du dernier fichier."""
+    x = lines.get(site) or {}
+    return x.get("fin") or x.get("fixe") or {}
 
 
 MOIS_FR = ("JANVIER", "FÉVRIER", "MARS", "AVRIL", "MAI", "JUIN", "JUILLET", "AOÛT", "SEPTEMBRE", "OCTOBRE", "NOVEMBRE", "DÉCEMBRE")
@@ -1145,7 +1174,7 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
     jm = month_days(m) if m else None
     am = r.get("analyse_mensuelle") or {}
     est = am.get("estimation_mois_l")
-    fin = (lines.get(r["site_id"]) or {}).get("fin") or {}
+    fin = fixed_line(lines, r["site_id"])   # mois sans fichier de clôture : target du dernier fichier (donnée fixe)
     v_sf = (sf or {}).get(r["site_id"].upper())
     tc = ((calc or {}).get("sites") or {}).get(r["site_id"].upper())
     from fuel_tracking.services.fuel_targets_calc import M_KPI, M_NEW
@@ -1166,7 +1195,9 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
                if tgt is not None else None)
         motif = None if tgt is not None else (tc.get("motif") or "target non calculé") + f" — {calc.get('fichier')}"
     elif fin.get("target_mensuel_l") is not None:
-        tgt, src, motif = float(fin["target_mensuel_l"]), f"{fin.get('target_source') or 'Fichier de clôture'} — {fin.get('fichier') or 'Closing'}", None
+        tgt, src, motif = float(fin["target_mensuel_l"]), (f"{fin.get('target_source') or 'Fichier de clôture'} — {fin.get('fichier') or 'Closing'}"
+                                                             + (f" (donnée fixe reprise, ligne {fin['periode_ge'][0]} → {fin['periode_ge'][1]})"
+                                                                if fin.get("fixe_reprise") else "")), None
     else:
         tgt, src = None, None
         motif = (f"target fuel absent de Snowflake pour {m:%Y-%m} et du fichier de clôture du mois" if m else "mois de la période n.d.") \
@@ -1336,10 +1367,13 @@ def closing_genset_types(lines: dict) -> dict:
     out = {}
     for sid, line in lines.items():
         c = line.get("fin") or {}
+        if not ge_label(c.get("type_ge")):
+            c = line.get("fixe") or {}   # mois sans fichier de clôture : type du dernier fichier importé (09/12/2026)
         if ge_label(c.get("type_ge")):
             per = [str(x or "?")[:10] for x in (list(c.get("periode_ge") or c.get("periode") or []) + [None, None])[:2]]
             out[sid.upper()] = (c.get("fabricant_ge"), ge_label(c["type_ge"]),
-                                f"Fichier de clôture ({c.get('fichier') or 'Closing'}, {per[0]} → {per[1]})")
+                                f"Fichier de clôture ({c.get('fichier') or 'Closing'}, {per[0]} → {per[1]})"
+                                + (" — donnée fixe reprise du dernier fichier" if c.get("fixe_reprise") else ""))
     return out
 
 
@@ -2527,11 +2561,13 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         # formule du Closing (recharge batterie) : capacité batterie du fichier Base GE (décision du Fuel Manager du 07/12/2026),
         # à défaut celle de la ligne du fichier de clôture ; load AC de la ligne du fichier de clôture
         _ah_base = _batt_base.get(r["site_id"].upper())
-        _ah_clo = _f(li.get("batterie_ah") if li.get("batterie_ah") is not None else lf.get("batterie_ah"))
+        _fx = (lines.get(r["site_id"]) or {}).get("fixe") or {}   # mois sans fichier de clôture : dernier fichier (09/12/2026)
+        _ah_clo = _f(next((x.get("batterie_ah") for x in (li, lf, _fx) if x.get("batterie_ah") is not None), None))
         e["batterie_ah"] = _ah_base if _ah_base is not None else _ah_clo
         e["batterie_ah_source"] = (f"Fichier Base GE ({_batt_file})" if _ah_base is not None else
-                                   "fichier de clôture" if _ah_clo is not None else None)
-        e["load_ac_closing_w"] = _f(li.get("load_ac_closing_w") if li.get("load_ac_closing_w") is not None else lf.get("load_ac_closing_w"))
+                                   ("fichier de clôture" + (" (donnée fixe reprise du dernier fichier)" if li.get("batterie_ah") is None
+                                                             and lf.get("batterie_ah") is None else "")) if _ah_clo is not None else None)
+        e["load_ac_closing_w"] = _f(next((x.get("load_ac_closing_w") for x in (li, lf, _fx) if x.get("load_ac_closing_w") is not None), None))
         e.update(retained_runtime(e))
         e.pop("_kwh_jours", None)   # valeurs journalières de contrôle, hors API
         e.update(theoretical_conso(e))
