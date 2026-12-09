@@ -193,11 +193,16 @@ def _fetch_theorique_conso(site, nb_j: int) -> Decimal | None:
 
 
 def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_date: date) -> dict:
-    """Calcule le montant HTVA estimé à partir d'une consommation kWh."""
-    from billing.models import ContractSiteLink, TariffRate, SonatelInvoice
-    from certification.services.billing_check import (
-        _normalize_police, _d, _REDEVANCE, _LCTR, _q
-    )
+    """
+    Calcule le montant HTVA estimé à partir d'une consommation kWh, par le
+    moteur tarifaire unique partagé avec la certification (TR-03).
+
+    Périmètre inchangé par rapport à la version précédente (lot 2 à venir) :
+    toute l'énergie d'un client spécial en K1, pas de cos φ (non mesuré),
+    pas de majoration transformateur, PS et Pmax de la dernière facture.
+    """
+    from billing import senelec_engine as engine
+    from billing.models import ContractSiteLink, SonatelInvoice
 
     link = ContractSiteLink.objects.filter(site=site).first()
     if not link:
@@ -213,65 +218,35 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
     if not inv:
         return {"error": "Aucune facture de référence"}
 
-    police = _normalize_police(inv.type_de_tarif)
+    police = engine.normalize_police(inv.type_de_tarif)
     if not police:
         return {"error": f"Police non reconnue : {inv.type_de_tarif}"}
 
-    tr = (
-        TariffRate.objects
-        .filter(category__iexact=police, date_debut__lte=ref_date, date_fin__gte=ref_date)
-        .order_by("-date_debut")
-        .first()
-    )
-    if not tr:
+    params = engine.get_params(ref_date)
+    if engine.segment(police, params) is None:
+        return {"error": f"Type de tarif non pris en charge : {police}"}
+    tarif = engine.charger_tarif(police, ref_date)
+    if not tarif:
         return {"error": f"Tarif introuvable pour {police} à {ref_date}"}
 
-    nb_j                 = Decimal(str(nb_jours))
-    tarif_k1             = _d(tr.energie_k1)
-    tarif_k2             = _d(tr.energie_k2)
-    tarif_k3             = _d(getattr(tr, "energie_k3", None) or tr.energie_k2)
-    prime_fixe_mensuelle = _d(tr.prime_fixe)
-    ps                   = _d(inv.puissance_souscrite)
-    pmax                 = _d(inv.puissance_max_relevee)
+    conso = engine.d(conso_kwh)
+    qte = engine.Quantites(
+        police=police, nb_jours=nb_jours,
+        conso_k1=conso, conso_bt=conso,
+        ps=engine.d(inv.puissance_souscrite), pmax=engine.d(inv.puissance_max_relevee),
+    )
+    res = engine.calculer_htva(qte, tarif, params)
+    if not res.ok:
+        return {"error": res.erreur}
 
-    LCTR_POLICES = {"DPP", "PMP", "PPP", "DMP"}
-    BT_POLICES   = {"PGP", "PFP", "PMP", "DGP", "DPP", "PPP", "DMP"}
-
-    if police in LCTR_POLICES and police in _LCTR:
-        t1, t2 = _LCTR[police]
-        conso_lctr1 = min(conso_kwh, t1)
-        conso_lctr2 = min(max(D0, conso_kwh - conso_lctr1), t2)
-        conso_lctr3 = max(D0, conso_kwh - conso_lctr1 - conso_lctr2)
-        montant_k1 = conso_lctr1 * tarif_k1
-        montant_k2 = conso_lctr2 * tarif_k2
-        montant_k3 = conso_lctr3 * tarif_k3
-    else:
-        montant_k1 = conso_kwh * tarif_k1
-        montant_k2 = D0
-        montant_k3 = D0
-
-    prime_fixe  = prime_fixe_mensuelle * ps * nb_j / Decimal("30")
-    delta_p     = max(D0, pmax - ps)
-    penalite_pf = Decimal("1.5") * prime_fixe_mensuelle * delta_p * nb_j / Decimal("30")
-    montant_nrj = montant_k1 + montant_k2 + montant_k3 + prime_fixe + penalite_pf
-
-    montant_tco = D0
-    if police in BT_POLICES:
-        montant_tco = Decimal("0.025") * montant_nrj
-
-    montant_redevance = D0
-    if police in _REDEVANCE:
-        montant_redevance = _REDEVANCE[police] / Decimal("30") * nb_j
-
-    montant_abonnement = prime_fixe + montant_redevance + montant_tco
-    montant_htva       = montant_nrj + montant_tco + montant_redevance
-
+    q = engine.q3
+    montant_abonnement = res.prime_fixe + res.montant_redevance + res.montant_tco
     return {
-        "montant_estime":     _q(montant_htva),
-        "montant_nrj":        _q(montant_nrj),
-        "montant_abonnement": _q(montant_abonnement),
-        "montant_redevance":  _q(montant_redevance),
-        "montant_tco":        _q(montant_tco),
+        "montant_estime":     res.htva,
+        "montant_nrj":        q(res.montant_nrj),
+        "montant_abonnement": q(montant_abonnement),
+        "montant_redevance":  q(res.montant_redevance),
+        "montant_tco":        q(res.montant_tco),
         "error":              None,
     }
 

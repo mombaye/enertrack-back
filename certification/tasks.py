@@ -36,14 +36,29 @@ logger = logging.getLogger(__name__)
 
 D0 = Decimal("0")
 
-# ─── Seuils certification ────────────────────────────────────────────────────
-THRESHOLD_FMS    = Decimal("0.95")
-THRESHOLD_HISTO  = Decimal("0.95")
+# ─── Seuils (dossier v1.1, CE-09 / TR-02) ────────────────────────────────────
+# Lus dans les paramètres datés (billing.GridParameter) à la date de la période :
+#   SEUIL_CERTIF_MESURE      |mesure / facturé − 1| ≤ 5 %  → certifiée
+#   SEUIL_ANALYSE_MESURE     écart ≤ 50 % → analyses à faire ; au-delà → mesure à vérifier
+#   SEUIL_INCOHERENCE_RATIOS |ratio période − ratio 30 j| maximal
 
-# ─── Seuils alerte mesure ────────────────────────────────────────────────────
-SEUIL_ALERTE_BAS  = Decimal("0.50")   # ratio < 50% → alerte
-SEUIL_ALERTE_HAUT = Decimal("1.50")   # ratio > 150% → alerte
-SEUIL_INCOHERENCE = Decimal("0.50")   # ✅ v5 — écart max toléré entre ratio_p et ratio_30j
+
+def _seuils_mesure(invoice) -> tuple[Decimal, Decimal, Decimal]:
+    from billing.senelec_engine import get_params
+    p = get_params(invoice.date_debut_periode or invoice.date_comptable_facture)
+    return (Decimal(str(p["SEUIL_CERTIF_MESURE"])),
+            Decimal(str(p["SEUIL_ANALYSE_MESURE"])),
+            Decimal(str(p["SEUIL_INCOHERENCE_RATIOS"])))
+
+
+def _ecart(ratio) -> Decimal | None:
+    """Écart de mesure borné des deux côtés : |ratio − 1| (CE-09)."""
+    return None if ratio is None else abs(ratio - Decimal("1"))
+
+
+def _dans_tolerance(ratio, seuil) -> bool:
+    e = _ecart(ratio)
+    return e is not None and e <= seuil
 
 
 def _safe_div(a, b) -> Decimal | None:
@@ -169,12 +184,12 @@ def _apply_certification_rules(result: CertificationResult) -> None:
     DÉCISIONS DÉSORMAIS ORTHOGONALES :
 
     • flag_mesure_alert (booléen) : alerte sur la mesure FMS / historique
-        - ratio < 50% ou > 150% (alerte bidirectionnelle v4.1)
+        - |ratio − 1| > Seuil_Mesure (50 %) des deux côtés
         - |ratio_periode - ratio_30j| > 50pts (incohérence interne v5)
 
-    • status : calculé indépendamment via les seuils 95% sur les ratios
-        - CERTIFIED_FMS    : ratio FMS période OU 30j > 95%
-        - CERTIFIED_SENELEC: ratio histo 3M > 95%
+    • status : écart borné des deux côtés (dossier v1.1, CE-09)
+        - CERTIFIED_FMS    : |ratio FMS période − 1| OU |ratio 30j − 1| ≤ Seuil_Certif (5 %)
+        - CERTIFIED_SENELEC: |ratio histo 3M − 1| ≤ Seuil_Certif
         - MESURE_A_VERIFIER: aucune certif + flag_mesure_alert=True
         - NEEDS_REVIEW     : aucune certif + pas d'alerte
 
@@ -197,6 +212,8 @@ def _apply_certification_rules(result: CertificationResult) -> None:
         result.ratio_acm_periode = _safe_div(result.estim_conso_acm_periode, fact_p)
         result.ratio_acm_30j     = _safe_div(result.estim_conso_acm_30j,     fact_30)
 
+    seuil_certif, seuil_analyse, seuil_incoherence = _seuils_mesure(result.invoice)
+
     # ── 1. CALCUL DU FLAG_MESURE_ALERT (indépendant du statut) ───────────────
     flag_mesure = False
     triggers    = []
@@ -205,12 +222,10 @@ def _apply_certification_rules(result: CertificationResult) -> None:
         nonlocal flag_mesure
         if ratio is None:
             return
-        if ratio < SEUIL_ALERTE_BAS:
+        if _ecart(ratio) > seuil_analyse:
             flag_mesure = True
-            triggers.append(f"{label}<50% ({ratio:.3f})")
-        elif ratio > SEUIL_ALERTE_HAUT:
-            flag_mesure = True
-            triggers.append(f"{label}>150% ({ratio:.3f})")
+            sens = "<" if ratio < Decimal("1") else ">"
+            triggers.append(f"{label} écart{sens}{seuil_analyse:.0%} ({ratio:.3f})")
 
     # Alertes bidirectionnelles classiques (v4.1)
     if result.fms_available:
@@ -228,7 +243,7 @@ def _apply_certification_rules(result: CertificationResult) -> None:
         and result.ratio_fms_periode is not None
         and result.ratio_fms_30j is not None):
         ecart_fms = abs(result.ratio_fms_periode - result.ratio_fms_30j)
-        if ecart_fms > SEUIL_INCOHERENCE:
+        if ecart_fms > seuil_incoherence:
             flag_mesure = True
             triggers.append(f"incoherence_FMS_p_vs_30j ({ecart_fms:.2f})")
 
@@ -247,22 +262,21 @@ def _apply_certification_rules(result: CertificationResult) -> None:
     # Cohérence 1 : FMS (Grid primaire ou ACM fallback)
     if result.fms_available:
         fms_ok = (
-            (result.ratio_fms_periode is not None and result.ratio_fms_periode > THRESHOLD_FMS)
-            or
-            (result.ratio_fms_30j is not None and result.ratio_fms_30j > THRESHOLD_FMS)
+            _dans_tolerance(result.ratio_fms_periode, seuil_certif)
+            or _dans_tolerance(result.ratio_fms_30j, seuil_certif)
         )
         if fms_ok:
             result.status = CertificationResult.Status.CERTIFIED_FMS
             if result.acm_available:
                 result.certified_by_rule = (
                     CertificationResult.CertifiedByRule.ACM_PERIODE
-                    if result.ratio_acm_periode is not None and result.ratio_acm_periode > THRESHOLD_FMS
+                    if _dans_tolerance(result.ratio_acm_periode, seuil_certif)
                     else CertificationResult.CertifiedByRule.ACM_30J
                 )
             else:
                 result.certified_by_rule = (
                     CertificationResult.CertifiedByRule.FMS_PERIODE
-                    if result.ratio_fms_periode is not None and result.ratio_fms_periode > THRESHOLD_FMS
+                    if _dans_tolerance(result.ratio_fms_periode, seuil_certif)
                     else CertificationResult.CertifiedByRule.FMS_30J
                 )
             log_suffix = "  ⚠ AVEC ALERTE MESURE" if flag_mesure else ""
@@ -275,7 +289,7 @@ def _apply_certification_rules(result: CertificationResult) -> None:
             return
 
     # Cohérence 2 : Historique
-    if result.ratio_histo_3mois is not None and result.ratio_histo_3mois > THRESHOLD_HISTO:
+    if _dans_tolerance(result.ratio_histo_3mois, seuil_certif):
         result.status            = CertificationResult.Status.CERTIFIED_SENELEC
         result.certified_by_rule = CertificationResult.CertifiedByRule.HISTO_3MOIS
         log_suffix = "  ⚠ AVEC ALERTE MESURE" if flag_mesure else ""

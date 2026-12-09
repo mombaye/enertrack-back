@@ -169,6 +169,9 @@ def site_monitoring(cert_batch, only_missing=False) -> dict:
         if d and (last.get(sid) is None or d > last[sid]):
             last[sid] = d
 
+    from billing.senelec_engine import get_params
+    seuil_jours = int(get_params(ref)["JOURS_DERNIERE_FACTURE_ANCIENNE"])   # CE-19, paramètre daté
+
     rows = []
     for s in sites:
         d = last.get(s["id"])
@@ -179,7 +182,7 @@ def site_monitoring(cert_batch, only_missing=False) -> dict:
         rows.append({
             "site_id": s["site_id"], "site_name": s["name"], "has_facture_echeance": has,
             "last_invoice_date": d, "jours_depuis_derniere": jours,
-            "alerte_derniere_ancienne": jours is not None and jours > 60,
+            "alerte_derniere_ancienne": jours is not None and jours > seuil_jours,
         })
     rows.sort(key=lambda r: (r["has_facture_echeance"], -(r["jours_depuis_derniere"] or 10**6), r["site_id"]))
     avec = len(with_invoice & monitored_ids)
@@ -189,6 +192,7 @@ def site_monitoring(cert_batch, only_missing=False) -> dict:
         "nb_sites_avec_facture": avec,
         "nb_sites_sans_facture": len(monitored_ids) - avec,
         "nb_derniere_facture_ancienne": sum(1 for r in rows if r["alerte_derniere_ancienne"]),
+        "seuil_jours_derniere_facture": seuil_jours,
         "sites": rows,
     }
 

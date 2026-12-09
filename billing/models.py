@@ -478,3 +478,31 @@ class PreInvoice(models.Model):
                 name="uniq_preinv_batch_contract_gran_start",
             )
         ]
+
+class GridParameter(models.Model):
+    """
+    Paramètre daté et versionné du module GRID (exigences TR-02, CE-06).
+
+    Seuils, barèmes et tables du moteur tarifaire SENELEC : aucune valeur ne
+    doit rester codée en dur. Une nouvelle valeur se saisit comme une nouvelle
+    ligne datée ; l'ancienne n'est jamais modifiée, pour qu'un calcul passé se
+    rejoue à l'identique. ``date_fin`` vide = toujours en vigueur.
+    """
+    cle = models.CharField(max_length=64, db_index=True)
+    valeur = models.JSONField(help_text="Nombre, liste ou dictionnaire selon la clé")
+    date_debut = models.DateField(db_index=True)
+    date_fin = models.DateField(null=True, blank=True, db_index=True)
+    source = models.CharField(max_length=255, blank=True, default="",
+                              help_text="Origine de la valeur (décision, grille CRSE, mesure sur factures…)")
+    commentaire = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.CharField(max_length=150, blank=True, default="")
+
+    class Meta:
+        ordering = ["cle", "-date_debut"]
+        constraints = [
+            models.UniqueConstraint(fields=["cle", "date_debut"], name="uniq_grid_param_cle_debut"),
+        ]
+
+    def __str__(self):
+        return f"{self.cle} ({self.date_debut}→{self.date_fin or '…'})"
