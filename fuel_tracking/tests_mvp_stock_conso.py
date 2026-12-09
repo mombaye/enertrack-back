@@ -1147,40 +1147,28 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertEqual((rv["vole_retenu_l"], rv["vidange_retenu_l"]), (rv["vole_l"], rv["fuite_l"]))
         self.assertEqual(S.missing_fact_days({timezone.localdate(), timezone.localdate() + timedelta(days=2)}), [])
 
-    def test_mois_app_stock_initial_retenu_repris_du_bilan(self):
-        """09/12/2026 : novembre et après, le bilan reprend le stock final du mois précédent (source « APP ») ; la colonne
-        « Qtité laissée retenue » retient cette valeur en premier (sinon n.d. sur ~850 sites), les autres sources restent affichées."""
-        from datetime import date
-
-        from fuel_tracking.models import FuelStockObservation as Obs
+    def test_mois_sans_fichier_stock_initial_meme_principe_qu_octobre(self):
+        """09/12/2026 : novembre, « Qtité laissée retenue » du stock initial = même process qu'octobre (Fuel Sensor fiable → ENOC →
+        relevé de terrain du fichier de clôture à la Date de Relevé Initiale) ; jamais le stock du bilan précédent. Le relevé de
+        terrain est celui de la ligne d'octobre qui se termine ce jour-là (400 L le 31/10)."""
         from fuel_tracking.services import stock_initial_sources as S
 
-        docs = [{"site_id": "DKR_0001", "date_releve": "2026-09-30T17:00:00", "tanks": [{"level_liters": 950, "level_cm": 82}]}]
-        sf = {("DKR_0001", date(2026, 9, 30)): {"niveau_l": 700.0, "index_h": 1500.0}}
         rows = self._rows()
-        Obs.objects.filter(source_type="CLOSING").delete()
-        rows[0]["stock"].update(date_initial="2026-09-30", date_final="2026-10-13", source_initial="APP", initial_l=812.5)
-        with override_settings(FUEL_APP_STOCK_START="2026-10-01"):
-            self._enrich(rows, docs, sf=sf)
-        x = rows[0]["stock_initial_sources"]
-        self.assertEqual((x["retenue_l"], x["source"], x["gardiennage_l"], x["fms_l"]), (812.5, S.SRC_BILAN_PRECEDENT, 950.0, 700.0))
-        self.assertIn("30/09/2026", x["bilan_motif"])
-        self.assertIsNone(x["enoc_ecarte_motif"])
-        # bilan sans stock initial : ordre habituel (Fuel Sensor fiable → ENOC → terrain), jamais 0
-        rows = self._rows()
-        Obs.objects.filter(source_type="CLOSING").delete()
-        rows[0]["stock"].update(date_initial="2026-09-30", date_final="2026-10-13", source_initial=None, initial_l=None)
-        with override_settings(FUEL_APP_STOCK_START="2026-10-01"):
-            self._enrich(rows, docs, sf=sf)
-        x = rows[0]["stock_initial_sources"]
-        self.assertNotEqual(x["source"], S.SRC_BILAN_PRECEDENT)
-        self.assertIsNone(x["bilan_motif"])
-        # mois avec fichier de clôture (avant FUEL_APP_STOCK_START) : jamais repris du bilan
-        rows = self._rows()
-        rows[0]["stock"].update(source_initial="APP", initial_l=812.5)
+        rows[0]["periode"]["debut"] = "2026-11-01"
+        rows[0]["stock"].update(date_initial="2026-10-31", date_final="2026-11-30", source_initial="APP", initial_l=812.5)
         with override_settings(FUEL_APP_STOCK_START="2026-11-01"):
-            self._enrich(rows, docs, sf=sf)
-        self.assertNotEqual(rows[0]["stock_initial_sources"]["source"], S.SRC_BILAN_PRECEDENT)
+            self._enrich(rows, [], sf={})
+        x = rows[0]["stock_initial_sources"]
+        self.assertEqual((x["date"], x["terrain_l"], x["retenue_l"], x["source"]), ("2026-10-31", 400.0, 400.0, S.SRC_TERRAIN))
+        # relevé ENOC le jour de la date initiale : prioritaire sur le terrain, comme en octobre
+        rows = self._rows()
+        rows[0]["periode"]["debut"] = "2026-11-01"
+        rows[0]["stock"].update(date_initial="2026-10-31", date_final="2026-11-30", source_initial=None, initial_l=None)
+        docs = [{"site_id": "DKR_0001", "date_releve": "2026-10-31T17:00:00", "tanks": [{"level_liters": 380, "level_cm": 40}]}]
+        with override_settings(FUEL_APP_STOCK_START="2026-11-01"):
+            self._enrich(rows, docs, sf={})
+        x = rows[0]["stock_initial_sources"]
+        self.assertEqual((x["terrain_l"], x["retenue_l"], x["source"]), (400.0, 380.0, S.SRC_GUARD))
 
     def test_mois_sans_fichier_de_cloture_releve_societe_de_gardiennage(self):
         """09/12/2026 : sans relevé ENOC ce jour-là, la colonne « Société de gardiennage » lit le fichier Loliforce / SCSS

@@ -73,7 +73,6 @@ SRC_INDEX_FMS = "Index Compteur FMS (Snowflake)"
 # L'Index Compteur FMS vient de la carte panel GE, pas du Fuel Sensor : aucune condition Fuel Sensor (décision du 05/12/2026).
 FMS_FIABILITE_SEUIL_PCT = 80.0
 SRC_GUARD_FILE = "Sociétés de gardiennage"   # fichiers Loliforce / SCSS importés dans Configuration (novembre et après, 09/12/2026)
-SRC_BILAN_PRECEDENT = "Stock final du bilan précédent (EnerTrack)"   # novembre et après (règle du 08/12/2026, colonne 09/12/2026)
 SRC_REFUEL = "Refueling ENOC"   # niveau / compteur avant ou après un refueling (Carte Total, Truck)
 
 
@@ -933,6 +932,11 @@ def _file_line_values(rows) -> dict:
             fx = _fixed_from_last_line(cand, d0 or d1)
             if fx:
                 out[r["site_id"]]["fixe"] = fx
+            # même principe qu'en octobre (09/12/2026) : relevé de terrain du fichier de clôture fait à la Date de Relevé
+            # Initiale = relevé final de la ligne du mois précédent qui se termine ce jour-là
+            prec = next((c for (a, b), c in sorted(cand.items()) if d0 and b == d0), None)
+            if prec:
+                out[r["site_id"]]["prec"] = prec
     return out
 
 
@@ -2386,6 +2390,11 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         terrain = (_f(li0.get("_niveau_initial_l")) if li0.get("_niveau_initial_l") is not None
                    else (r["stock"].get("initial_l") if (r["stock"].get("source_initial") or "").lower() == "closing"
                          and str(d or "") == str(_day(r["stock"].get("date_initial")) or "") else None))
+        lp = (lines.get(r["site_id"]) or {}).get("prec") or {}   # mois sans fichier : ligne du mois précédent finie à la date initiale
+        if terrain is None and lp:
+            terrain = _f(lp.get("stock_terrain_final_l") if lp.get("stock_terrain_final_l") is not None
+                         else (lp.get("_niveau_final_l") if lp.get("_niveau_final_l") is not None
+                               else (lp.get("stock_final_l") if "stock_initial_l" in lp else None)))
         if _custom(r):
             terrain = None   # période personnalisée : aucun relevé de terrain (le fichier n'en a qu'aux dates de clôture)
         app_m = _app_month(r)
@@ -2395,17 +2404,12 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         fms, idx = p.get("niveau_l"), p.get("index_h")
         idx_ok = idx if p.get("index_fige") is not True else None   # index figé (lost-comm) : affiché, jamais retenu
         ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None, statuts)   # niveau seulement (décision du 05/12/2026)
-        # Mois app (novembre et après) : le bilan reprend le stock final du mois précédent (règle du 08/12/2026, source « APP ») ;
-        # la colonne retient cette même valeur en premier, sinon le tableau restait n.d. alors que le bilan avait un stock initial.
-        st = r.get("stock") or {}
-        bilan_i = (_f(st.get("initial_l")) if app_m and not _custom(r) and str(st.get("source_initial") or "").upper() == "APP" else None)
-        # ordre : stock final du bilan précédent (mois app) → Fuel Sensor FMS (si fiable) → relevé ENOC (gardien / refueling) →
-        # relevé de terrain (absent en période personnalisée)
+        # ordre : Fuel Sensor FMS (si fiable) → relevé ENOC (gardien / refueling) → relevé de terrain (absent en période personnalisée)
         enoc_i, enoc_motif_i = enoc_litres_retenables(g, terrain)
-        retenue, src = _first_of((bilan_i, SRC_BILAN_PRECEDENT), (fms if ok_i else None, SRC_FMS), (enoc_i, g.get("source")),
-                                 (terrain, SRC_TERRAIN))
+        retenue, src = _first_of((fms if ok_i else None, SRC_FMS), (enoc_i, g.get("source")), (terrain, SRC_TERRAIN))
         line = (lines.get(r["site_id"]) or {}).get("ini") or {}
-        cpt_terrain = _f(line.get("compteur_terrain_initial_h"))
+        cpt_terrain = _f(line.get("compteur_terrain_initial_h") if line.get("compteur_terrain_initial_h") is not None
+                         else lp.get("compteur_terrain_final_h"))
         # ordre : Index Compteur FMS (panel GE, sans condition Fuel Sensor : décision du 05/12/2026 ; jamais figé) → Société de
         # gardiennage → relevé de terrain du fichier de clôture
         cpt, csrc = _first_of((idx_ok, SRC_INDEX_FMS), (g.get("compteur"), g.get("source_compteur")),
@@ -2415,13 +2419,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             "retenue_l": retenue, "source": src, "compteur_terrain_h": cpt_terrain, "compteur_gardiennage_h": g.get("compteur"), "compteur_fms_h": idx,
             "compteur_fms_dernier_ts": p.get("index_dernier_ts"), "compteur_fms_fige": p.get("index_fige"),
             "compteur_fms_motif": p.get("index_fige_motif"),
-            "compteur_retenu_h": cpt, "source_compteur": csrc, "releve_enoc": _releve_detail(g),
-            "enoc_ecarte_motif": enoc_motif_i if src not in (SRC_FMS, SRC_BILAN_PRECEDENT) else None,
-            "fms_ecarte_motif": None if src == SRC_BILAN_PRECEDENT else ecart_i,
-            "bilan_motif": (f"stock final du mois précédent repris par le bilan (relevé du {_day(st.get('date_initial')).strftime('%d/%m/%Y')}) : "
-                            "les autres sources sont affichées pour information") if src == SRC_BILAN_PRECEDENT and _day(st.get("date_initial"))
-                           else ("stock final du mois précédent repris par le bilan : les autres sources sont affichées pour information"
-                                 if src == SRC_BILAN_PRECEDENT else None),
+            "compteur_retenu_h": cpt, "source_compteur": csrc, "releve_enoc": _releve_detail(g), "fms_ecarte_motif": ecart_i,
+            "enoc_ecarte_motif": enoc_motif_i if src != SRC_FMS else None,
             **_fiab_fields(fiab, r["site_id"], d),
         }
         # Bloc « ESTIMATION CONSOMMATION FUEL THÉORIQUE » : fabricant / type de GE (Snowflake, sinon ENOC)
