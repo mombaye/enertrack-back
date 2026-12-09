@@ -214,3 +214,22 @@ class BillingCheckTests(TestCase):
         montant, err = compute_montant_htva(self.invoice(type_de_tarif="ZZZ"))
         self.assertIsNone(montant)
         self.assertIn("non pris en charge", err)
+
+
+class GridParameterApiTests(TestCase):
+    def test_liste_en_lecture_seule(self):
+        from datetime import date, timedelta
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+        from billing.models import GridParameter
+        GridParameter.objects.create(cle="ZZ_TEST_ANCIEN", valeur=1, date_debut=date(2020, 1, 1), date_fin=date(2020, 12, 31))
+        GridParameter.objects.create(cle="ZZ_TEST_ANCIEN", valeur=2, date_debut=date(2021, 1, 1))
+        c = APIClient()
+        c.force_authenticate(get_user_model().objects.create_user(username="p", password="x"))
+        rows = [r for r in c.get("/api/sonatel-billing/grid-parameters/").json() if r["cle"] == "ZZ_TEST_ANCIEN"]
+        self.assertEqual([(r["valeur"], r["en_vigueur"]) for r in rows], [(2, True), (1, False)])
+        rows = [r for r in c.get("/api/sonatel-billing/grid-parameters/?en_vigueur=1").json() if r["cle"] == "ZZ_TEST_ANCIEN"]
+        self.assertEqual(len(rows), 1)
+        tarif = next(r for r in c.get("/api/sonatel-billing/grid-parameters/").json() if r["cle"] == "BAREME_COSPHI")
+        self.assertEqual(tarif["categorie"], "Tarifs SENELEC")
+        self.assertEqual(c.post("/api/sonatel-billing/grid-parameters/", {}).status_code, 405)

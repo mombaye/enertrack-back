@@ -16,6 +16,7 @@ from .views import (
 )
 
 from billing.views_compute import SonatelBillingComputeView
+from billing.views_grid_parameters import GridParameterListView
 
 #from billing.views_consumptions import ConsumptionLineViewSet
 #from billing.views_preinvoices import PreInvoiceViewSet
@@ -42,5 +43,6 @@ urlpatterns = [
     path("billing/impacted-sites/", ImpactedSitesAPIView.as_view(), name="impacted-sites"),
     path("sonatel-billing/fnp/", FNPSitesAPIView.as_view(), name="sb-fnp"),
     path("sonatel-billing/sites-search/", BillingSiteSearchAPIView.as_view(), name="sb-sites-search"),
+    path("sonatel-billing/grid-parameters/", GridParameterListView.as_view(), name="sb-grid-parameters"),
     path("billing/grid-site-list/", GridSiteListAPIView.as_view(), name="billing-grid-site-list"),
 ]
