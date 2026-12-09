@@ -235,6 +235,12 @@ class MvpFinalStockEnocTests(MvpAppBase):
         b = FuelStockBalance.objects.get(site_id="DKR_0001", observation_start=self.start)
         self.assertEqual(_date_releve(b, "final"), timezone.localtime(self.end).date().isoformat())
         self.assertEqual(_date_releve(b, "initial"), timezone.localtime(self.start + timedelta(hours=1)).date().isoformat())
+        # colonne « Date de Relevé Finale » du tableau : date calculée (aucun relevé ce jour-là)
+        from fuel_tracking.services.stock_initial_sources import _date_finale
+
+        row = {"site_id": "DKR_0001", "periode": {"debut": self.start.date().isoformat()},
+               "stock": {"bilan_id": b.pk, "date_final": _date_releve(b, "final"), "date_final_sans_releve": True}}
+        self.assertEqual(_date_finale(row, {}), {"date_finale_fichier": _date_releve(b, "final"), "date_finale_source": "CALCULEE"})
 
     def test_C_initial_sans_bilan_precedent_releve_enoc_avant_le_debut(self):
         self.enoc_level(450, self.start - timedelta(days=5))

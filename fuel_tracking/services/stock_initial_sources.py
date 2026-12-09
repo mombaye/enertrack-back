@@ -736,6 +736,23 @@ def _file_final_date(r: dict, details: dict) -> str | None:
     return d.isoformat() if d else None
 
 
+def _date_finale(r: dict, details: dict) -> dict:
+    """{"date_finale_fichier", "date_finale_source"} de la colonne « Date de Relevé Finale » : FICHIER (ligne du fichier de
+    clôture), RELEVE (relevé de stock retenu par le bilan) ou CALCULEE (aucun relevé ce jour-là : date initiale + même nombre de
+    jours qu'au mois précédent, sinon fin de période) — ces deux dernières seulement à partir de FUEL_APP_STOCK_START."""
+    d = _file_final_date(r, details)
+    if d:
+        return {"date_finale_fichier": d, "date_finale_source": "FICHIER"}
+    from fuel_tracking.services import stock_period_balance as SB
+
+    debut = _day((r.get("periode") or {}).get("debut"))
+    st = r.get("stock") or {}
+    start = SB.cfg().get("app_stock_start")
+    if debut and start and debut >= start and st.get("date_final"):
+        return {"date_finale_fichier": str(st["date_final"])[:10], "date_finale_source": "CALCULEE" if st.get("date_final_sans_releve") else "RELEVE"}
+    return {"date_finale_fichier": None, "date_finale_source": None}
+
+
 def ravitaillement(rows: list[dict]) -> None:
     """Ajoute à chaque ligne le bloc « ravitaillement » : 6 totaux lus dans ENOC sur la plage de dates du fichier du site."""
     from django.utils import timezone
@@ -787,8 +804,9 @@ def ravitaillement(rows: list[dict]) -> None:
         r["ravitaillement"] = {**({k: round(t[k], 3) for k in RAV_KEYS} if t else dict.fromkeys(RAV_KEYS)),
                                "nb_mouvements_enoc": t["n"] if t else None, "source": "ENOC" if t else None,
                                "debut": d0.isoformat() if d0 else None, "fin": d1.isoformat() if d1 else None,
-                               # « Date de Relevé Finale » telle qu'écrite dans la ligne du fichier de clôture (contrôle) ; vide si absente
-                               "date_finale_fichier": _file_final_date(r, details)}
+                               # « Date de Relevé Finale » : ligne du fichier de clôture (mois avec fichier) ; à partir de
+                               # FUEL_APP_STOCK_START, date du bilan (relevé, sinon date initiale + même nombre de jours, 08/12/2026)
+                               **_date_finale(r, details)}
     return counted
 
 
