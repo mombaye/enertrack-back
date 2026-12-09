@@ -61,7 +61,8 @@ def current_rule_version() -> str:
 D0 = Decimal("0")
 FMS_SOURCE = "FMS"  # niveau Fuel Sensor du jour de la borne (faits journaliers Snowflake), capteur déclaré fiable « Oui » (08/12/2026)
 SOURCE_RANK = {"FMS": 1, "CLOSING": 1, "LOLIFORCE": 2, "SCSS": 2, "ENOC": 3}
-SOURCE_LABEL = {"CLOSING": "Closing mensuel validé", "LOLIFORCE": "Gardiennage Loliforce validé", "SCSS": "Gardiennage SCSS validé",
+GUARD_SOURCES = ("LOLIFORCE", "SCSS")   # fichiers des sociétés de gardiennage importés dans Configuration (09/12/2026)
+SOURCE_LABEL = {"CLOSING": "Closing mensuel validé", "LOLIFORCE": "Sociétés de gardiennage (Loliforce)", "SCSS": "Sociétés de gardiennage (SCSS)",
                 "ENOC": "Relevé ENOC qualifié", "APP": "Stock final du bilan précédent (EnerTrack)",
                 "ENOC_TERRAIN": "Relevé terrain ENOC", "ENOC_GARDIENNAGE": "Relevé gardiennage ENOC",
                 FMS_SOURCE: "Fuel Sensor FMS (Snowflake, capteur déclaré fiable)"}
@@ -735,7 +736,7 @@ def _initial_observations(obs: list[dict], start, c: dict, previous: dict | None
         return [previous]
     # Pas de stock final au mois précédent (08/12/2026) : relevé disponible juste avant le début — Fuel Sensor fiable de la veille,
     # relevé ENOC (≤ réserve, 14 j) ou fichier de clôture ; toujours avec réserve.
-    allowed = set(c.get("final_sources") or []) | {FMS_SOURCE}
+    allowed = set(c.get("final_sources") or []) | {FMS_SOURCE} | set(GUARD_SOURCES)
     alt = [o for o in obs if str(o["source_type"]).upper() in allowed and o["observation_datetime"] <= start]
     if alt:
         reserves.append("Stock initial : aucun stock final au bilan précédent — repli sur le dernier relevé disponible avant le début "
@@ -757,7 +758,8 @@ def _final_observations(obs: list[dict], end, c: dict, start=None) -> list[dict]
         return [o for o in obs if o["source_type"] == "CLOSING" and (o["observation_datetime"] <= horizon or o.get("batch_id") in month_batches)]
     if not c.get("final_sources"):
         return window
-    allowed = set(c["final_sources"]) | ({FMS_SOURCE} if app else set())
+    # novembre et après : relevés des sociétés de gardiennage (fichiers Loliforce / SCSS importés) acceptés aussi (09/12/2026)
+    allowed = set(c["final_sources"]) | ({FMS_SOURCE, *GUARD_SOURCES} if app else set())
     return [o for o in window if str(o["source_type"]).upper() in allowed]
 
 
@@ -985,7 +987,7 @@ def _site_balance(site_id, start, end, c, obs, enoc, movements, tanks, site, pro
         ini_cands, fin_cands, a1, a2 = [ini], [fin], [], []
         infos.append(f"Période du bilan = dates exactes du fichier de clôture : du {ini['date'][:10]} au {fin['date'][:10]}.")
     alerts += a1 + a2
-    official = set(c.get("final_sources") or []) | ({APP_SOURCE, "CLOSING"} if c.get("app_stock_start") else set())
+    official = set(c.get("final_sources") or []) | ({APP_SOURCE, "CLOSING", *GUARD_SOURCES} if c.get("app_stock_start") else set())
     if ini and fin and datetime.fromisoformat(fin["date"]) <= datetime.fromisoformat(ini["date"]):
         motifs.append("Le relevé final retenu n'est pas postérieur au relevé initial : bilan impossible.")
         fin, cause = None, "RELEVES_INCOHERENTS"

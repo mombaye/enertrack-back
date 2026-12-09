@@ -269,6 +269,25 @@ def recompute_after_closing_withdrawal(self, batch_id: int, months: list[str]):
         raise
 
 
+@shared_task(bind=True, name="fuel_tracking.recompute_after_guard_import", soft_time_limit=110 * 60, time_limit=120 * 60)
+def recompute_after_guard_import(self, batch_id: int):
+    """Rubrique Configuration : après l'import d'un fichier des sociétés de gardiennage (Loliforce / SCSS), recalcule les
+    bilans des mois sans fichier de clôture touchés par ses relevés (avancement enregistré sur le lot, visible à l'écran)."""
+    from fuel_tracking.models import FuelImportBatch
+    from fuel_tracking.services.closing_upload import _month_range, parse_month, recompute_months
+    from fuel_tracking.services.stock_import_pipeline import guard_months_to_recompute
+
+    batch = FuelImportBatch.objects.filter(pk=batch_id).first()
+    months = guard_months_to_recompute(batch) if batch else []
+    if not months:
+        return None
+    try:
+        return recompute_months([_month_range(parse_month(m)) for m in months], track=[batch])
+    except Exception:
+        logger.exception("[fuel_tracking] Échec du recalcul après import gardiennage du lot %s", batch_id)
+        raise
+
+
 @shared_task(bind=True, name="fuel_tracking.auto_compute_stock_balances", soft_time_limit=170 * 60, time_limit=180 * 60)
 @_exclusive("auto_compute_stock_balances", 3 * 3600)
 def auto_compute_stock_balances(self):

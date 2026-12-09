@@ -288,3 +288,28 @@ def relaunch(batch, reason: str, user=None):
     log_correction("BATCH", batch.pk, "RELAUNCH", reason, user=user, author_label=None if user else "système")
     return process_bytes(data, batch.file_name, batch.source_type, origin=batch.origin, user=user, relaunch_of=batch,
                          relaunch_reason=reason, src_path=None)
+
+
+def guard_months_to_recompute(batch) -> list[str]:
+    """Mois (AAAA-MM) dont le bilan peut changer après l'import d'un fichier des sociétés de gardiennage : mois de chaque relevé
+    ET mois précédent (un relevé du début de mois peut être la Date de Relevé Finale du bilan précédent), seulement à partir de
+    FUEL_APP_STOCK_START (mois sans fichier de clôture) et avant le mois en cours."""
+    from datetime import date
+
+    from django.utils import timezone
+
+    from fuel_tracking.models import FuelStockObservation as Obs
+    from fuel_tracking.services import stock_period_balance as SB
+
+    start = SB.cfg().get("app_stock_start")
+    if batch is None or batch.source_type not in SB.GUARD_SOURCES or not start:
+        return []
+    today = timezone.localdate()
+    cur = date(today.year, today.month, 1)
+    first = date(start.year, start.month, 1)
+    out = set()
+    for d in Obs.objects.filter(batch=batch).dates("observation_datetime", "month"):
+        m = date(d.year, d.month, 1)
+        prev = date(m.year - 1, 12, 1) if m.month == 1 else date(m.year, m.month - 1, 1)
+        out |= {x for x in (m, prev) if first <= x < cur}
+    return sorted(x.strftime("%Y-%m") for x in out)

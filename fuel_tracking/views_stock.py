@@ -590,6 +590,17 @@ class ImportBatchListView(APIView):
             batch = P.process_bytes(f.read(), f.name, source_type, origin="UPLOAD", user=request.user)
         except OSError as e:
             return Response({"detail": f"Répertoire d'import indisponible ({e.__class__.__name__}) : vérifier le montage FUEL_IMPORT_ROOT."}, status=503)
+        if source_type in ("LOLIFORCE", "SCSS") and batch.status in (batch.Status.ACCEPTED, batch.Status.VALIDATION_REQUIRED):
+            # sociétés de gardiennage : bilans des mois sans fichier de clôture recalculés en tâche de fond (09/12/2026)
+            from fuel_tracking.services.closing_upload import _set_progress
+            from fuel_tracking.services.stock_import_pipeline import guard_months_to_recompute
+            from fuel_tracking.tasks import recompute_after_guard_import
+
+            months = guard_months_to_recompute(batch)
+            if months:
+                _set_progress([batch], {"statut": "EN_ATTENTE", "mois_a_recalculer": months})
+                recompute_after_guard_import.delay(batch.pk)
+                batch.refresh_from_db()
         return Response(_batch(batch), status=201)
 
 

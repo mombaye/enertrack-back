@@ -193,13 +193,49 @@ class MvpFinalStockEnocTests(MvpAppBase):
     # À partir de novembre : stock final = relevé ENOC le plus récent (validation non requise)
     def test_final_is_latest_enoc_reading(self):
         self.closing_initial(500, self.start + timedelta(hours=1))
-        self.obs(250, self.end - timedelta(hours=1))                         # gardiennage fichier : ignoré
+        self.obs(250, self.end - timedelta(hours=6))                         # gardiennage fichier, plus tôt le même jour : écarté
         self.enoc_level(350, self.end - timedelta(days=2))
         self.enoc_level(320, self.end - timedelta(hours=3))
         r = self.compute()["DKR_0001"]
         self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("ENOC", 320.0))
         self.assertEqual(float(r["consommation_reelle_l"]), 180.0)
         self.assertFalse(any("source moins fiable" in x for x in r["reserves"]))  # ENOC est la source officielle du stock final
+
+    def test_final_societe_de_gardiennage_seule_ce_jour(self):
+        """09/12/2026 : novembre et après, le relevé du fichier Loliforce / SCSS importé (Configuration) compte pour le stock
+        final ; source affichée « Sociétés de gardiennage »."""
+        self.closing_initial(500, self.start + timedelta(hours=1))
+        self.enoc_level(350, self.end - timedelta(days=2))
+        self.obs(260, self.end - timedelta(hours=1), source="SCSS")
+        r = self.compute()["DKR_0001"]
+        self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("SCSS", 260.0))
+        self.assertEqual(float(r["consommation_reelle_l"]), 240.0)
+        self.assertFalse(any("source moins fiable" in x for x in r["reserves"]))
+        self.assertEqual(SB.SOURCE_LABEL["SCSS"], "Sociétés de gardiennage (SCSS)")
+
+    def test_mois_a_recalculer_apres_import_gardiennage(self):
+        """Relevés d'octobre, novembre et décembre (mois en cours) : novembre seul (octobre = fichier de clôture, décembre en cours) ;
+        un relevé de décembre peut être la Date de Relevé Finale du bilan de novembre."""
+        from unittest import mock
+
+        from fuel_tracking.models import FuelImportBatch
+        from fuel_tracking.services.stock_import_pipeline import guard_months_to_recompute
+
+        b = FuelImportBatch.objects.create(source_type="LOLIFORCE", file_name="Loliforce.xlsx", file_hash="g" * 64, file_size=1)
+        for i, d in enumerate((datetime(2026, 10, 20), datetime(2026, 12, 3))):
+            self.obs(300, timezone.make_aware(d), batch=b, source_event_id=f"g-{i}")
+        with override_settings(FUEL_APP_STOCK_START="2026-11-01"), \
+                mock.patch("django.utils.timezone.localdate", return_value=date(2026, 12, 9)):
+            self.assertEqual(guard_months_to_recompute(b), ["2026-11"])
+            b.source_type = "CLOSING"
+            self.assertEqual(guard_months_to_recompute(b), [])
+
+    def test_final_enoc_plus_tardif_le_meme_jour_prime_sur_gardiennage(self):
+        self.closing_initial(500, self.start + timedelta(hours=1))
+        self.obs(260, self.end - timedelta(hours=8))
+        self.enoc_level(320, self.end - timedelta(hours=2))
+        r = self.compute()["DKR_0001"]
+        self.assertEqual((r["source_stock_final"], float(r["stock_final_l"])), ("ENOC", 320.0))
 
     def test_final_most_recent_even_if_another_source_same_day_is_older(self):
         self.closing_initial(500, self.start + timedelta(hours=1))
@@ -1110,6 +1146,32 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertEqual(rv["pertes_source"], S.PERTES_SRC_ENOC_APP)
         self.assertEqual((rv["vole_retenu_l"], rv["vidange_retenu_l"]), (rv["vole_l"], rv["fuite_l"]))
         self.assertEqual(S.missing_fact_days({timezone.localdate(), timezone.localdate() + timedelta(days=2)}), [])
+
+    def test_mois_sans_fichier_de_cloture_releve_societe_de_gardiennage(self):
+        """09/12/2026 : sans relevé ENOC ce jour-là, la colonne « Société de gardiennage » lit le fichier Loliforce / SCSS
+        importé ; source affichée « Sociétés de gardiennage ». Avant novembre (fichier de clôture) : jamais lu."""
+        from datetime import date
+
+        from fuel_tracking.models import FuelStockObservation as Obs
+        from fuel_tracking.services import stock_initial_sources as S
+
+        rows = self._rows()
+        Obs.objects.filter(source_type="CLOSING").delete()
+        rows[0]["stock"]["date_initial"], rows[0]["stock"]["date_final"] = "2026-09-30", "2026-10-13"
+        Obs.objects.create(source_type="LOLIFORCE", source_event_id="F:test", site_id="DKR_0001", tank_id="1",
+                           observation_datetime=timezone.make_aware(datetime(2026, 10, 13)), level_raw="12 cm", level_value=12,
+                           level_unit="CM", level_liters=590, hour_meter=1515.5, conversion_method="TANK_CURVE",
+                           conversion_status="VALID", validation_status="PENDING", source_reference="Loliforce.xlsx · KOLDA · ligne 9")
+        with override_settings(FUEL_APP_STOCK_START="2026-10-01"):
+            self._enrich(rows, [], sf={})
+        f = rows[0]["stock_final_sources"]
+        self.assertEqual((f["gardiennage_l"], f["compteur_gardiennage_h"]), (590.0, 1515.5))
+        self.assertEqual((f["retenue_l"], f["source"], f["source_compteur"]), (590.0, S.SRC_GUARD_FILE, S.SRC_GUARD_FILE))
+        rows = self._rows()
+        rows[0]["stock"]["date_final"] = "2026-10-13"
+        with override_settings(FUEL_APP_STOCK_START="2026-11-01"):   # mois avec fichier de clôture : fichier gardiennage non lu
+            self._enrich(rows, [], sf={})
+        self.assertNotEqual(rows[0]["stock_final_sources"].get("source"), S.SRC_GUARD_FILE)
 
     def test_month_rows_with_bilan_are_not_marked(self):
         from datetime import date
