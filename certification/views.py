@@ -93,6 +93,12 @@ class CertificationBatchViewSet(
         from .services.suivi import kpis
         return Response(kpis(self.get_object()))
 
+    @action(detail=True, methods=["get"], url_path="controles")
+    def controles(self, request, pk=None):
+        """Synthèse des contrôles v1.1 (C01…C27) de la campagne : comptes par contrôle et anomalies."""
+        from .services.controles_synthese import synthese_controles
+        return Response(synthese_controles(self.get_object()))
+
     @action(detail=True, methods=["get"], url_path="sites")
     def sites(self, request, pk=None):
         """Monitoring des sites sur l'échéance : monitorés, avec / sans facture, dernière facture (§2.4)."""

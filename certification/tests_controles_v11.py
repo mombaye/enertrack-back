@@ -80,3 +80,30 @@ class ControlesV11Tests(Base):
         vide.grid = {"periode": None, "30j": None, "last_month_date": None}   # préchargé, sans donnée
         r = self.certify(self.invoice(**SPECIAL), vide)
         self.assertEqual(ctrl(r, "C27")["resultat"], "NON_EVALUABLE")
+
+
+class SyntheseControlesTests(Base):
+    def test_synthese_campagne(self):
+        from certification.services.controles_synthese import synthese_controles
+        ContractSiteLink.objects.create(numero_compte_contrat="C1", site=self.site, puissance_contractuelle=D("17"))
+        self.certify(self.invoice(**SPECIAL))
+        self.certify(self.invoice(n="F2", contrat="C2", type_de_tarif="PGP",
+                                  date_debut_periode=date(2026, 10, 2), date_fin_periode=date(2026, 10, 31)))
+        self.result(self.invoice(n="F3", contrat="C3", date_debut_periode=date(2026, 10, 3),
+                                 date_fin_periode=date(2026, 10, 30)))  # jamais certifiée : sans contrôles
+        s = synthese_controles(self.cert)
+        self.assertEqual((s["nb_resultats"], s["nb_controles"], s["nb_non_controles"]), (3, 2, 1))
+        self.assertEqual(s["nb_avec_anomalie"], 1)
+        c03 = next(l for l in s["par_code"] if l["code"] == "C03")
+        self.assertEqual((c03["ok"], c03["ko"]), (1, 1))
+        self.assertTrue(all(a["numero_facture"] == "F2" for a in s["anomalies"]))
+        self.assertFalse(s["anomalies_tronquees"])
+
+    def test_endpoint(self):
+        from django.contrib.auth import get_user_model
+        from rest_framework.test import APIClient
+        client = APIClient()
+        client.force_authenticate(get_user_model().objects.create_user(username="u", password="x"))
+        resp = client.get(f"/api/certification/batches/{self.cert.id}/controles/")
+        self.assertEqual(resp.status_code, 200, resp.content[:200])
+        self.assertEqual(resp.json()["nb_resultats"], 0)
