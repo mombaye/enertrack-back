@@ -16,13 +16,14 @@ class EstimationBatchSerializer(serializers.ModelSerializer):
             "count_nc", "count_hors_scope", "count_senelec", "count_target", "count_theorique",
             # Algorithme v1.0 (dossier v1.1)
             "version_algo", "version_moteur", "k_reseau", "k_nb_sites", "k_origine",
-            "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes",
+            "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes", "f_facteurs",
         ]
         read_only_fields = ["id", "created_at", "finished_at", "celery_task_id",
                             "total", "count_acm", "count_grid", "count_histo",
                             "count_nc", "count_hors_scope", "count_senelec", "count_target", "count_theorique",
                             "version_algo", "version_moteur", "k_reseau", "k_nb_sites", "k_origine",
                             "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes",
+                            "f_facteurs",
                             ]
 
 
@@ -38,6 +39,8 @@ class EstimationResultSerializer(serializers.ModelSerializer):
             # Algorithme v1.0 : étape, confiance, indicateurs, calibrage (ES-05, ES-10)
             "etape", "confiance", "indicateurs", "mesure_brute_kwh", "mesure_jours", "histo_kwh",
             "k_utilise", "s_utilise", "part_k2",
+            # v1.1 : K du site, conso théorique hiérarchisée, concordance compteurs (C27)
+            "k_source", "k_periodes", "load_rang", "load_source", "load_w", "f_utilise", "c27_ecart",
             # FMS
             "acm_disponible", "acm_conso_kwh", "acm_nb_points",
             "grid_disponible", "grid_conso_kwh", "grid_conso_kvah",

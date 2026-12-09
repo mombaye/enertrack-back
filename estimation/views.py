@@ -238,6 +238,13 @@ class EstimationBatchViewSet(
         })
 
 
+    @action(methods=["get"], detail=True, url_path="controle")
+    def controle(self, request, pk=None):
+        """ES-11 / C25 : provision du mois face aux factures certifiées attribuées au mois."""
+        from .services.controle import controle_a_posteriori
+        return Response(controle_a_posteriori(self.get_object()))
+
+
 class EstimationResultViewSet(
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,

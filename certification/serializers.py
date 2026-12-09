@@ -114,7 +114,7 @@ class CertificationResultSerializer(serializers.ModelSerializer):
             "montant_check_error",
 
             # Étapes 4-5 (doublon de période, continuité des index) et suivi / validation (§2.3)
-            "doublon_facture", "flag_index_incoherent", "flag_facture_estimee", "observations",
+            "doublon_facture", "flag_index_incoherent", "flag_facture_estimee", "observations", "controles",
             "date_statut", "status_avant_decision", "decision_validation", "decision_by_username",
             "decision_comment", "date_decision", "date_cloture",
         ]

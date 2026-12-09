@@ -193,6 +193,8 @@ class CertificationResult(models.Model):
     flag_index_incoherent = models.BooleanField(default=False)
     flag_facture_estimee  = models.BooleanField(default=False)
     observations          = models.TextField(null=True, blank=True)
+    # Contrôles du dossier v1.1 (C01, C03, C04, C08, C15, C16, C22, C27) : [{code, resultat, message, …}]
+    controles             = models.JSONField(default=list, blank=True)
 
     # ── Suivi (§2.3) et workflow de validation Approuver / Rejeter (§3.2) ──
     date_statut         = models.DateTimeField(null=True, blank=True)

@@ -126,3 +126,81 @@ class PipelineV1Tests(Base):
         self.eb.refresh_from_db()
         self.assertEqual(self.eb.repartition_etapes, {"2b": 1})
         self.assertEqual(self.eb.count_histo, 1)
+
+
+class PipelineV11Tests(Base):
+    def setUp(self):
+        super().setUp()
+        self.eb = EstimationBatch.objects.create(year=2026, month=7)
+
+    def run_site(self, mesures=None):
+        with mock.patch("estimation.services.fms_v1.lire_mesures", return_value=mesures or {}):
+            preparer_batch(self.eb, [self.site])
+            self.eb.refresh_from_db()
+            r = EstimationResult.objects.create(batch=self.eb, site=self.site)
+            estimer_site(r)
+            r.save()
+        return r
+
+    def test_k_site_et_c27_sur_les_periodes_facturees(self):
+        self.facture("PGP", n="MAI", d1=date(2026, 5, 1), d2=date(2026, 5, 31), conso="3100")
+        self.facture("PGP", n="JUIN", d1=date(2026, 6, 1), d2=date(2026, 6, 30), conso="3000")
+        r = self.run_site({
+            ("DKR_0001", *JUILLET): {"grid_kwh": D("2500"), "grid_jours": 31},
+            ("DKR_0001", date(2026, 6, 1), date(2026, 6, 30)): {"grid_kwh": D("2500"), "grid_jours": 30},
+            ("DKR_0001", date(2026, 5, 1), date(2026, 5, 31)): {"grid_kwh": D("2600"), "grid_jours": 31},
+        })
+        # rapports 1,2 et 1,1923 → médiane 1,196 ; mesure 2 500 à −19 % de H → étape 1
+        self.assertEqual((r.etape, r.k_source, r.k_periodes), ("1", "SITE", 2))
+        self.assertAlmostEqual(float(r.k_utilise), 1.196154, places=6)
+        self.assertAlmostEqual(float(r.conso_estimee_kwh), 2500 * 1.196154, places=2)
+        self.assertIn("METER_UNDER_PERSISTENT", r.indicateurs)       # +16,7 % puis +16,1 %
+        self.assertAlmostEqual(float(r.c27_ecart), 0.1667, places=4)
+
+    def test_load_pwc_du_rapport_pwm_avant_load_propose(self):
+        from energy.models import Country, Site as ESite
+        from pwmreport.models import PwmReport
+        es = ESite.objects.create(country=Country.objects.create(name="Sénégal"), site_id="DKR_0001", site_name="S1")
+        PwmReport.objects.create(country=es.country, site=es, period_start=date(2026, 6, 1),
+                                 period_end=date(2026, 6, 30), total_pwc_avg_load_w=D("2000"),
+                                 total_pwm_avg_w=D("1800"))
+        r = self.run_site()
+        self.assertEqual((r.etape, r.load_rang, r.load_source, r.load_w), ("4", 3, "PWC", D("2000.00")))
+        self.assertEqual(r.conso_estimee_kwh, D("1488"))             # 2 kW × 24 × 31, F = 1,00 par défaut
+        self.assertIn("F_DEFAULT", r.indicateurs)
+        self.assertEqual(r.source_utilisee, EstimationResult.Source.THEORIQUE)
+
+    def test_load_m1_puis_traitement_manuel(self):
+        self.site.analysis_load = None
+        self.site.save()
+        r = self.run_site()
+        self.assertEqual((r.etape, r.indicateurs), ("NC", ["NO_LOAD_MANUAL"]))
+        juin = EstimationBatch.objects.create(year=2026, month=6)
+        EstimationResult.objects.create(batch=juin, site=self.site, load_w=D("1000"))
+        EstimationResult.objects.filter(batch=self.eb).delete()
+        r = self.run_site()
+        self.assertEqual((r.load_source, r.load_rang), ("LOAD_M1", 5))
+
+
+class ControleAPosterioriTests(Base):
+    def test_es11_et_c25(self):
+        from certification.models import CertificationBatch, CertificationResult
+        from estimation.services.controle import controle_a_posteriori
+
+        eb = EstimationBatch.objects.create(year=2026, month=7)
+        EstimationResult.objects.create(batch=eb, site=self.site, etape="1", confiance="A",
+                                        conso_estimee_kwh=D("3255"), montant_estime=D("500000"))
+        inv = self.facture("PGP", n="JUIL", d1=date(2026, 7, 1), d2=date(2026, 7, 31), conso="3100",
+                           montant_hors_tva=D("495000"))
+        non_cert = controle_a_posteriori(eb)
+        self.assertEqual((non_cert["global"]["nb_sites"], non_cert["factures_non_certifiees"]), (0, 1))
+        cb = CertificationBatch.objects.create(import_batch=self.batch, echeance_year=2026, echeance_month=8)
+        CertificationResult.objects.create(cert_batch=cb, invoice=inv, site=self.site,
+                                           status=CertificationResult.Status.CERTIFIED_FMS)
+        c = controle_a_posteriori(eb)
+        self.assertEqual(c["global"]["nb_sites"], 1)
+        self.assertAlmostEqual(c["global"]["biais"], 0.05, places=4)     # 3 255 / 3 100 − 1
+        self.assertEqual(c["global"]["part_10pct"], 1.0)
+        self.assertEqual(c["par_etape"]["1"]["nb_sites"], 1)
+        self.assertAlmostEqual(c["c25"]["ecart"], 0.0101, places=4)
+        self.assertFalse(c["c25"]["conforme"])                           # > ±1 %

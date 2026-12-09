@@ -478,6 +478,20 @@ def _certify_result(result, efms) -> dict:
                                                                CertificationResult.Status.CERTIFIED_SENELEC):
         result.status = CertificationResult.Status.MONTANT_NON_COHERENT
 
+    # ── Contrôles du dossier v1.1 (C01, C03, C04, C08, C15, C16, C22, C27) ──
+    try:
+        from certification.services.controles_v11 import evaluer
+        result.controles = evaluer(result)
+    except Exception as exc_c:
+        logger.exception("[certification] contrôles v1.1 en échec pour %s", invoice.numero_facture)
+        result.controles = [{"code": "V11", "resultat": "NON_EVALUABLE", "message": f"Erreur : {exc_c}"}]
+    for c in result.controles:
+        if c["resultat"] == "KO":
+            observations.append(f"{c['code']} : {c['message']}")
+    # C15 : consommation physiquement impossible → une facture certifiée passe en revue
+    if any(c["code"] == "C15" and c["resultat"] == "KO" for c in result.controles) and result.is_certified:
+        result.status = CertificationResult.Status.NEEDS_REVIEW
+
     result.observations = "\n".join(observations) or None
     return _save_result(result, previous_status)
 

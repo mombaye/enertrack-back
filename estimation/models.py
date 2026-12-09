@@ -56,6 +56,8 @@ class EstimationBatch(models.Model):
     fms_erreur     = models.TextField(blank=True, default="",
                                       help_text="Lecture FMS en échec : les sites passent sur l'historique")
     repartition_etapes = models.JSONField(default=dict, blank=True)
+    f_facteurs     = models.JSONField(default=dict, blank=True,
+                                      help_text="ES-14 : F par « source|typologie » → [F, nb sites]")
 
 
     class Meta:
@@ -205,6 +207,16 @@ class EstimationResult(models.Model):
     s_utilise    = models.DecimalField(max_digits=8, decimal_places=6, null=True, blank=True)
     part_k2      = models.DecimalField(max_digits=6, decimal_places=4, null=True, blank=True,
                                        help_text="Part de pointe K2 retenue (ES-09)")
+    # v1.1 : K du site (ES-13), conso théorique (ES-14), concordance compteurs (C27)
+    k_source     = models.CharField(max_length=8, null=True, blank=True, help_text="SITE / RESEAU")
+    k_periodes   = models.IntegerField(null=True, blank=True)
+    load_rang    = models.IntegerField(null=True, blank=True, help_text="Rang de la source théorique (1 à 6)")
+    load_source  = models.CharField(max_length=16, null=True, blank=True,
+                                    help_text="ACM, PWC, PWM, ANALYSIS_LOAD, LOAD_M1, TARGET")
+    load_w       = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    f_utilise    = models.DecimalField(max_digits=8, decimal_places=4, null=True, blank=True)
+    c27_ecart    = models.DecimalField(max_digits=8, decimal_places=4, null=True, blank=True,
+                                       help_text="1 − FMS / SENELEC sur la dernière période facturée")
 
     # ── Erreur / raison NC ────────────────────────────────────────────────────
     error_message         = models.TextField(null=True, blank=True)

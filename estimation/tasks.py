@@ -164,17 +164,6 @@ def _fetch_target_conso(site, nb_j: int) -> Decimal | None:
     return None
 
 
-def _fetch_theorique_conso(site, nb_j: int) -> Decimal | None:
-    """
-    [FIX D] Source THEORIQUE : Site.analysis_load [W] × 24h × nb_j / 1000 → kWh.
-    Dernier recours quand aucune autre source n'est disponible.
-    """
-    if not site.analysis_load or site.analysis_load <= 0:
-        return None
-    val = Decimal(str(site.analysis_load)) * 24 * Decimal(str(nb_j)) / Decimal("1000")
-    return val if val > D0 else None
-
-
 def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_date: date,
                                 part_k2: Decimal | None = None) -> dict:
     """
@@ -269,6 +258,98 @@ def _paires_calibrage_k(sites, debut: date) -> dict:
     return out
 
 
+def _periodes_sites(sites, debut: date, nb: int) -> dict:
+    """
+    ES-13 / C27 : les ``nb`` dernières factures non nulles de chaque site terminées
+    avant le mois estimé (au plus 200 jours avant), plus récente d'abord.
+    {site_id: [(d1, d2, conso, jours), …]}.
+    """
+    from billing.models import SonatelInvoice
+
+    out: dict = defaultdict(list)
+    vus = set()
+    for r in (SonatelInvoice.objects
+              .filter(site__in=sites, date_fin_periode__lt=debut, date_fin_periode__gte=debut - timedelta(days=200),
+                      conso_facturee__gt=0, date_debut_periode__isnull=False)
+              .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
+              .order_by("site_id", "-date_fin_periode")
+              .values("site__site_id", "numero_facture", "date_debut_periode", "date_fin_periode",
+                      "conso_facturee", "nb_jour_facturation")):
+        sid = r["site__site_id"]
+        if (sid, r["numero_facture"]) in vus or len(out[sid]) >= nb:
+            continue
+        vus.add((sid, r["numero_facture"]))
+        jours = _jours_facture(r)
+        if jours:
+            out[sid].append((r["date_debut_periode"], r["date_fin_periode"], Decimal(str(r["conso_facturee"])), jours))
+    return dict(out)
+
+
+def _k_paires(periodes: list, site_id: str, mesures: dict, params: dict) -> list:
+    """[(facture, FMS ramené aux jours facturés)] sur les périodes où la mesure couvre au moins 20 jours."""
+    out = []
+    for d1, d2, conso, jours in periodes:
+        m = mesures.get((site_id, d1, d2)) or {}
+        fms, _ = algo_v1.mesure_mensuelle(m.get("grid_kwh"), m.get("grid_jours"), jours, params)
+        if fms is not None:
+            out.append((conso, fms))
+    return out
+
+
+def _typologie(site) -> str | None:
+    return site.installed_typology or site.billing_typology or None
+
+
+def _loads_site(site, year: int, month: int) -> list:
+    """
+    Loads disponibles du site (ES-14), en watts :
+      PWC / PWM : dernier rapport PWM terminé au plus tard en fin de mois ;
+      ANALYSIS_LOAD : load proposé du référentiel ;
+      LOAD_M1 : load retenu par l'estimation du mois précédent.
+    """
+    from pwmreport.models import PwmReport
+
+    fin = _periode_mois(year, month)[1]
+    out = []
+    rep_pwm = (PwmReport.objects.filter(site__site_id=site.site_id, period_end__lte=fin)   # energy.Site, même site_id
+               .order_by("-period_end").values("total_pwc_avg_load_w", "total_pwm_avg_w").first())
+    if rep_pwm:
+        if rep_pwm["total_pwc_avg_load_w"]:
+            out.append(("PWC", rep_pwm["total_pwc_avg_load_w"]))
+        if rep_pwm["total_pwm_avg_w"]:
+            out.append(("PWM", rep_pwm["total_pwm_avg_w"]))
+    if site.analysis_load:
+        out.append(("ANALYSIS_LOAD", Decimal(site.analysis_load)))
+    py, pm = (year, month - 1) if month > 1 else (year - 1, 12)
+    prev = (EstimationResult.objects
+            .filter(site=site, batch__year=py, batch__month=pm, load_w__isnull=False)
+            .order_by("-batch__created_at").values_list("load_w", flat=True).first())
+    if prev:
+        out.append(("LOAD_M1", prev))
+    return out
+
+
+def _table_f_depuis_batch(batch) -> dict:
+    out = {}
+    for cle, (f, n) in (batch.f_facteurs or {}).items():
+        src, _, typo = cle.partition("|")
+        out[(src, typo or None)] = (Decimal(str(f)), n)
+    return out
+
+
+def calibrer_f_mois(sites, paires_k: dict, year: int, month: int, params: dict) -> dict:
+    """ES-14 (D7) : F par source et typologie sur la facture N−1 de chaque site."""
+    obs = []
+    par_id = {s.site_id: s for s in sites}
+    for sid, (_, _, conso, jours) in paires_k.items():
+        site = par_id.get(sid)
+        if site is None:
+            continue
+        for src, w in _loads_site(site, year, month):
+            obs.append((src, _typologie(site), conso, w, jours))
+    return algo_v1.calibrer_f(obs, params)
+
+
 def calibrer_k_mois(paires_k: dict, mesures: dict, params: dict) -> tuple[Decimal, int, str]:
     """K sur la période exacte de chaque facture N−1 (mesure FMS ramenée aux jours facturés)."""
     couples = []
@@ -308,16 +389,22 @@ def calibrer_s_mois(sites, year: int, month: int, params: dict) -> tuple[Decimal
 # TÂCHE 1 — Estimation d'UN site
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _mesure_site(batch, site, debut: date, fin: date) -> tuple[dict, str | None]:
-    """Mesures FMS du site pour le mois : cache du batch, sinon lecture ponctuelle."""
+def _mesure_site(batch, site, debut: date, fin: date, params: dict) -> tuple[dict, list, str | None]:
+    """
+    Mesures FMS du site pour le mois et paires facture / FMS de ses dernières
+    périodes : cache du batch, sinon lecture ponctuelle.
+    """
     data = cache.get(_cache_key(batch.id))
     if data is not None and not data.get("erreur"):
-        return data["mesures"].get(site.site_id) or {}, None
+        return data["mesures"].get(site.site_id) or {}, data.get("k_paires", {}).get(site.site_id) or [], None
     try:
         from .services.fms_v1 import lire_mesures
-        return lire_mesures([(site.site_id, debut, fin)]).get((site.site_id, debut, fin)) or {}, None
+        periodes = _periodes_sites([site], debut, int(params["K_SITE_NB_PERIODES"])).get(site.site_id, [])
+        mesures = lire_mesures([(site.site_id, debut, fin)] + [(site.site_id, d1, d2) for d1, d2, _, _ in periodes])
+        return (mesures.get((site.site_id, debut, fin)) or {},
+                _k_paires(periodes, site.site_id, mesures, params), None)
     except Exception as e:   # Snowflake indisponible : le site passe sur l'historique
-        return {}, f"FMS indisponible : {e}"
+        return {}, [], f"FMS indisponible : {e}"
 
 
 def estimer_site(result: EstimationResult) -> EstimationResult:
@@ -330,7 +417,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     k = batch.k_reseau if batch.k_reseau is not None else Decimal("1.00")
     s = batch.s_saison if batch.s_saison is not None else Decimal("1.00")
 
-    mesure, err_fms = _mesure_site(batch, site, debut, fin)
+    mesure, k_paires, err_fms = _mesure_site(batch, site, debut, fin, params)
     factures = _factures_site(site, debut)
     cible = _fetch_target_conso(site, nb_j)
     entree = algo_v1.EntreeSite(
@@ -340,13 +427,22 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
         factures=[(f["conso_facturee"], _jours_facture(f)) for f in factures],
         cible_kwh=cible,
         charge_w=site.analysis_load,
+        k_paires=k_paires,
+        loads=_loads_site(site, year, month),
+        typologie=_typologie(site),
     )
-    sortie = algo_v1.estimer(entree, k, s, params)
+    sortie = algo_v1.estimer(entree, k, s, params, table_f=_table_f_depuis_batch(batch))
 
     result.nb_jours_mois = nb_j
     result.etape = sortie.etape
     result.confiance = sortie.confiance
-    result.k_utilise = k if sortie.etape in ("1", "3") else None
+    result.k_utilise = sortie.k_utilise
+    result.k_source = sortie.k_source if sortie.etape in ("1", "3") else None
+    result.k_periodes = sortie.k_periodes if sortie.etape in ("1", "3") else None
+    result.c27_ecart = sortie.c27_ecart.quantize(Decimal("0.0001")) if sortie.c27_ecart is not None else None
+    theo = sortie.theo
+    result.load_rang, result.load_source, result.load_w = theo.rang, theo.source, theo.load_w
+    result.f_utilise = theo.f
     result.s_utilise = s if sortie.etape in ("2a", "2b") else None
     result.mesure_brute_kwh = mesure.get("grid_kwh")
     result.mesure_jours = mesure.get("grid_jours")
@@ -361,7 +457,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     result.histo_nb_mois = sortie.histo_nb or None
     result.histo_conso_30j = (sortie.histo_kwh * 30 / Decimal(nb_j)) if sortie.histo_kwh is not None else None
     result.target_conso_kwh = cible
-    result.theorique_conso_kwh = (_fetch_theorique_conso(site, nb_j))
+    result.theorique_conso_kwh = theo.kwh
     result.conso_estimee_kwh = sortie.kwh
     if sortie.etape == "4":
         result.source_utilisee = (EstimationResult.Source.TARGET if sortie.source_theorique == "TARGET"
@@ -371,7 +467,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     flags = list(sortie.indicateurs)
     erreurs = [err_fms] if err_fms else []
     if sortie.etape == "NC":
-        erreurs.append("Aucune source disponible (mesure FMS, historique facturé, cible, charge)")
+        erreurs.append("Aucune source disponible (mesure FMS, historique facturé, loads, cible) : traitement manuel")
 
     result.montant_estime = result.montant_nrj = result.montant_abonnement = None
     result.montant_redevance = result.montant_tco = None
@@ -467,8 +563,10 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
     debut, fin = _periode_mois(year, month)
     params = _params(debut)
     paires_k = _paires_calibrage_k(sites, debut)
+    periodes = _periodes_sites(sites, debut, int(params["K_SITE_NB_PERIODES"]))
     demandes = [(s.site_id, debut, fin) for s in sites]
     demandes += [(sid, d1, d2) for sid, (d1, d2, _, _) in paires_k.items()]
+    demandes += [(sid, d1, d2) for sid, lst in periodes.items() for d1, d2, _, _ in lst]
 
     mesures, erreur = {}, ""
     try:
@@ -480,15 +578,18 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
 
     k, k_n, k_orig = calibrer_k_mois(paires_k, mesures, params)
     s, s_n, s_orig = calibrer_s_mois(sites, year, month, params)
+    table_f = calibrer_f_mois(sites, paires_k, year, month, params)
+    batch.f_facteurs = {f"{src}|{typo or ''}": [str(f), n] for (src, typo), (f, n) in table_f.items()}
     batch.k_reseau, batch.k_nb_sites, batch.k_origine = k, k_n, k_orig
     batch.s_saison, batch.s_nb_sites, batch.s_origine = s, s_n, s_orig
     batch.version_algo, batch.version_moteur = algo_v1.ALGO_VERSION, ENGINE_VERSION
     batch.fms_erreur = erreur
     batch.save(update_fields=["k_reseau", "k_nb_sites", "k_origine", "s_saison", "s_nb_sites", "s_origine",
-                              "version_algo", "version_moteur", "fms_erreur"])
+                              "version_algo", "version_moteur", "fms_erreur", "f_facteurs"])
     cache.set(_cache_key(batch.id), {
         "erreur": erreur,
         "mesures": {sid: v for (sid, d1, d2), v in mesures.items() if d1 == debut and d2 == fin},
+        "k_paires": {sid: _k_paires(lst, sid, mesures, params) for sid, lst in periodes.items()},
     }, timeout=CACHE_TTL)
     logger.info("[estimation] batch #%s : K=%s (%s, %d sites) S=%s (%s, %d sites)",
                 batch.id, k, k_orig, k_n, s, s_orig, s_n)

@@ -1,0 +1,128 @@
+# estimation/services/controle.py
+"""
+ES-11 — contrôle a posteriori de la provision, et C25 (rapprochement provision / certifié).
+
+À réception des factures, chaque provision du mois M est comparée aux factures
+certifiées du site attribuées à M (milieu de période dans M), ramenées au mois
+(conso / jours facturés × jours du mois). Indicateurs : biais (Σ estimé / Σ facturé − 1),
+écart médian (médiane des |estimé / facturé − 1|), part des sites à ±10 %, globalement,
+par étape et par confiance. Montants : Σ provision HTVA face à Σ HTVA certifié ramené
+au mois, tolérance ±1 % (C25).
+
+Lecture seule : rien n'est enregistré, le calcul est refait à chaque appel.
+"""
+from __future__ import annotations
+
+import calendar
+from collections import defaultdict
+from decimal import Decimal
+from statistics import median
+
+D0 = Decimal("0")
+TOLERANCE_SITE = Decimal("0.10")
+TOLERANCE_C25 = Decimal("0.01")
+STATUTS_CERTIFIES = ("CERTIFIED_FMS", "CERTIFIED_SENELEC", "CERTIFIED_WITH_GAP")
+
+
+def _r(x, n=4):
+    return None if x is None else float(round(x, n))
+
+
+def agreger(lignes: list[dict]) -> dict:
+    """``lignes`` = [{"estime": kWh, "facture": kWh}] (facture > 0). Indicateurs ES-11."""
+    lignes = [l for l in lignes if l["estime"] is not None and l["facture"] and l["facture"] > D0]
+    if not lignes:
+        return {"nb_sites": 0, "biais": None, "ecart_median": None, "part_10pct": None}
+    se = sum(l["estime"] for l in lignes)
+    sf = sum(l["facture"] for l in lignes)
+    ecarts = [abs(l["estime"] / l["facture"] - 1) for l in lignes]
+    return {
+        "nb_sites": len(lignes),
+        "estime_kwh": _r(se, 1),
+        "facture_kwh": _r(sf, 1),
+        "biais": _r(se / sf - 1),
+        "ecart_median": _r(Decimal(str(median(ecarts)))),
+        "part_10pct": _r(Decimal(sum(1 for e in ecarts if e <= TOLERANCE_SITE)) / Decimal(len(ecarts))),
+    }
+
+
+def _factures_du_mois(sites, year: int, month: int) -> dict:
+    """{site_id interne: {"kwh", "htva", "nb", "non_certifiees"}} des factures attribuées au mois."""
+    from billing.models import SonatelInvoice
+    from certification.models import CertificationResult
+
+    nb_j = calendar.monthrange(year, month)[1]
+    certifiees = set(
+        CertificationResult.objects.filter(invoice__site__in=sites, status__in=STATUTS_CERTIFIES)
+        .values_list("invoice_id", flat=True)
+    )
+    out: dict = defaultdict(lambda: {"kwh": D0, "htva": D0, "htva_complet": True, "nb": 0, "non_certifiees": 0})
+    vus = set()
+    for inv in (SonatelInvoice.objects
+                .filter(site__in=sites, date_debut_periode__isnull=False, date_fin_periode__isnull=False,
+                        conso_facturee__gt=0)
+                .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
+                .values("id", "site_id", "numero_facture", "date_debut_periode", "date_fin_periode",
+                        "conso_facturee", "montant_hors_tva")):
+        d1, d2 = inv["date_debut_periode"], inv["date_fin_periode"]
+        milieu = d1 + (d2 - d1) / 2
+        if (milieu.year, milieu.month) != (year, month) or inv["numero_facture"] in vus:
+            continue
+        vus.add(inv["numero_facture"])
+        o = out[inv["site_id"]]
+        if inv["id"] not in certifiees:
+            o["non_certifiees"] += 1
+            continue
+        jours = (d2 - d1).days + 1
+        o["kwh"] += Decimal(str(inv["conso_facturee"])) * nb_j / jours
+        if inv["montant_hors_tva"] is None:
+            o["htva_complet"] = False
+        else:
+            o["htva"] += Decimal(str(inv["montant_hors_tva"])) * nb_j / jours
+        o["nb"] += 1
+    return out
+
+
+def controle_a_posteriori(batch) -> dict:
+    resultats = list(batch.results.exclude(etape="0").select_related("site"))
+    factures = _factures_du_mois([r.site for r in resultats], batch.year, batch.month)
+
+    lignes, par_etape, par_confiance, sites = [], defaultdict(list), defaultdict(list), []
+    prov_htva = cert_htva = D0
+    non_certifiees = sans_facture = 0
+    for r in resultats:
+        f = factures.get(r.site_id)
+        if f:
+            non_certifiees += f["non_certifiees"]
+        if not f or not f["nb"]:
+            sans_facture += 1
+            continue
+        ligne = {"estime": r.conso_estimee_kwh, "facture": f["kwh"]}
+        lignes.append(ligne)
+        par_etape[r.etape or "NC"].append(ligne)
+        par_confiance[r.confiance or "-"].append(ligne)
+        if r.montant_estime is not None and f["htva_complet"]:
+            prov_htva += r.montant_estime
+            cert_htva += f["htva"]
+        ecart = (r.conso_estimee_kwh / f["kwh"] - 1) if r.conso_estimee_kwh is not None and f["kwh"] else None
+        sites.append({
+            "site_id": r.site.site_id, "etape": r.etape, "confiance": r.confiance,
+            "estime_kwh": _r(r.conso_estimee_kwh, 1), "facture_kwh": _r(f["kwh"], 1), "ecart": _r(ecart),
+        })
+
+    ecart_c25 = (prov_htva / cert_htva - 1) if cert_htva > D0 else None
+    sites.sort(key=lambda x: -abs(x["ecart"] or 0))
+    return {
+        "batch_id": batch.id, "label": batch.label,
+        "global": agreger(lignes),
+        "par_etape": {k: agreger(v) for k, v in sorted(par_etape.items())},
+        "par_confiance": {k: agreger(v) for k, v in sorted(par_confiance.items())},
+        "c25": {
+            "provision_htva": _r(prov_htva, 0), "certifie_htva": _r(cert_htva, 0), "ecart": _r(ecart_c25),
+            "tolerance": float(TOLERANCE_C25),
+            "conforme": None if ecart_c25 is None else abs(ecart_c25) <= TOLERANCE_C25,
+        },
+        "sites_sans_facture_certifiee": sans_facture,
+        "factures_non_certifiees": non_certifiees,
+        "sites": sites,
+    }

@@ -81,8 +81,9 @@ class CascadeTests(SimpleTestCase):
         self.assertAlmostEqual(float(s.kwh), 2000 * 1.0108, places=4)
 
     def test_mesure_non_confirmee_vers_etape_4(self):
+        # ACM à +50 % : mesure non confirmée ; ACM retenu en théorique de rang 1 (aucun load DC pour le juger)
         s = a.estimer(site(mesure=2000, acm=3000, cible=2400), K, D("1"), P)
-        self.assertEqual((s.etape, s.kwh, s.confiance), ("4", D("2400"), "C"))
+        self.assertEqual((s.etape, s.kwh, s.confiance, s.source_theorique), ("4", D("3000"), "C", "ACM"))
         self.assertEqual(s.indicateurs, ["MEASURE_NOT_CONFIRMED", "THEORETICAL"])
 
     def test_etape_2b_sans_mesure(self):
@@ -106,12 +107,14 @@ class CascadeTests(SimpleTestCase):
 
     def test_etape_4_charge_si_pas_de_cible(self):
         s = a.estimer(site(D_=31, charge=1500), K, D("1"), P)
-        self.assertEqual((s.etape, s.source_theorique), ("4", "LOAD"))
-        self.assertEqual(s.kwh, D("1116"))
+        self.assertEqual((s.etape, s.source_theorique), ("4", "ANALYSIS_LOAD"))
+        self.assertEqual(s.kwh, D("1116.00"))
+        self.assertEqual(s.indicateurs, ["THEORETICAL", "F_DEFAULT"])
 
     def test_aucune_source(self):
         s = a.estimer(site(), K, D("1"), P)
         self.assertEqual((s.etape, s.kwh, s.confiance), ("NC", None, None))
+        self.assertEqual(s.indicateurs, ["NO_LOAD_MANUAL"])
 
 
 class CalibrageTests(SimpleTestCase):
@@ -136,3 +139,85 @@ class CalibrageTests(SimpleTestCase):
         self.assertEqual(a.calibrer_s(sites, P), (D("1.020000"), 120, "CALCULE"))
         incomplets = [(D("102"), [D("100"), None, D("100")])] * 120
         self.assertEqual(a.calibrer_s(incomplets, P), (D("1.00"), 0, "DEFAUT"))
+
+
+def site11(k_paires=(), loads=(), typo=None, **kw):
+    e = site(**kw)
+    e.k_paires = [(D(str(f)), D(str(m))) for f, m in k_paires]
+    e.loads = [(src, D(str(w))) for src, w in loads]
+    e.typologie = typo
+    return e
+
+
+class V11Tests(SimpleTestCase):
+    """Cas du cahier du Grid Manager rejoués en v1.1 (guide § 17)."""
+
+    def test_T1_k_site(self):
+        s = a.estimer(site11(k_paires=[(1150, 1100)], mesure=1180, factures=[(1150, 30)]), K, D("1"), P)
+        self.assertEqual((s.etape, s.k_source, s.k_periodes), ("1", "SITE", 1))
+        self.assertAlmostEqual(float(s.kwh), 1233.7, delta=0.1)
+
+    def test_T3_sur_mesure_k_plancher_reseau(self):
+        s = a.estimer(site11(k_paires=[(1100, 1400)], mesure=1300, factures=[(1100, 30)]), K, D("1"), P)
+        self.assertEqual(s.k_utilise, K)
+        self.assertAlmostEqual(float(s.kwh), 1314.04, places=2)
+        self.assertIn("METER_OVER", s.indicateurs)
+        self.assertAlmostEqual(float(s.c27_ecart), -0.2727, places=4)
+
+    def test_T4_sous_mesure_persistante_k_plafonne(self):
+        s = a.estimer(site11(k_paires=[(1500, 1200)] * 3, mesure=1250, factures=[(1445, 30)]), K, D("1"), P)
+        self.assertEqual((s.etape, s.k_utilise, s.k_periodes), ("1", D("1.250000"), 3))
+        self.assertEqual(s.kwh, D("1562.500000"))
+        self.assertIn("METER_UNDER_PERSISTENT", s.indicateurs)
+
+    def test_T5_sous_mesure_un_mois(self):
+        s = a.estimer(site11(k_paires=[(1500, 1200)], mesure=1250, factures=[(1500, 30)]), K, D("1"), P)
+        self.assertEqual(s.kwh, D("1562.500000"))
+        self.assertIn("METER_UNDER", s.indicateurs)
+        self.assertNotIn("METER_UNDER_PERSISTENT", s.indicateurs)
+
+    def test_cas_3_k_site_plafonne(self):
+        s = a.estimer(site11(k_paires=[(1320, 1000)], mesure=D("1979.93"), factures=[(1900, 30)]), K, D("1"), P)
+        self.assertAlmostEqual(float(s.kwh), 2474.91, places=2)
+
+    def test_k_site_ignore_rapports_aberrants_et_petites_energies(self):
+        self.assertEqual(a.k_site([(D("3000"), D("1000")), (D("90"), D("50"))], K, P), (K, "RESEAU", 0))
+
+    def test_c27_dans_la_tolerance(self):
+        self.assertEqual(a.c27([(D("1000"), D("900"))], P)[0], None)       # +10 % < 15 %
+        self.assertEqual(a.c27([(D("1000"), D("1150"))], P)[0], "METER_OVER")
+
+    def test_theo_gap_signale_sans_rejeter(self):
+        # mesure 2 000 conforme à H, théorique PwC 1 000 W × 24 × 30 = 720 kWh : écart > 40 %
+        s = a.estimer(site11(mesure=2000, factures=[(2000, 30)], loads=[("PWC", 1000)]), K, D("1"), P)
+        self.assertEqual(s.etape, "1")
+        self.assertIn("THEO_GAP", s.indicateurs)
+
+    def test_pas_de_theo_gap_sur_load_propose(self):
+        s = a.estimer(site11(mesure=2000, factures=[(2000, 30)], charge=1000), K, D("1"), P)
+        self.assertNotIn("THEO_GAP", s.indicateurs)                       # rang 4 : pas de signal
+
+    def test_hierarchie_pwc_avant_cible_et_f_typologie(self):
+        table = {("PWC", "A_Ax_GG S2"): (D("0.793"), 117), ("PWC", None): (D("0.989"), 1786)}
+        s = a.estimer(site11(loads=[("PWM", 900), ("PWC", 1000)], cible=5000, typo="A_Ax_GG S2"),
+                      K, D("1"), P, table_f=table)
+        self.assertEqual((s.etape, s.source_theorique, s.theo.rang, s.theo.f), ("4", "PWC", 3, D("0.793")))
+        self.assertAlmostEqual(float(s.kwh), 720 * 0.793, places=6)
+        s = a.estimer(site11(loads=[("PWC", 1000)], typo="inconnue"), K, D("1"), P, table_f=table)
+        self.assertEqual(s.theo.f_origine, "SOURCE")
+
+    def test_cible_en_dernier_recours(self):
+        s = a.estimer(site11(cible=5000), K, D("1"), P)
+        self.assertEqual((s.source_theorique, s.theo.rang, s.kwh), ("TARGET", 6, D("5000")))
+
+    def test_acm_implausible_face_au_load_dc(self):
+        # ACM 100 kWh face à PwC 1 000 W (720 kWh) : < 0,5 × → rang suivant (PwC)
+        s = a.estimer(site11(acm=100, loads=[("PWC", 1000)]), K, D("1"), P)
+        self.assertEqual(s.source_theorique, "PWC")
+
+    def test_calibrer_f(self):
+        obs = [("PWC", "T1", D("700"), D("1000"), 30)] * 30 + [("PWC", "T2", D("800"), D("1000"), 30)] * 5
+        t = a.calibrer_f(obs, P)
+        self.assertEqual(t[("PWC", "T1")], (D("0.9722"), 30))
+        self.assertNotIn(("PWC", "T2"), t)                                 # < 30 sites
+        self.assertEqual(t[("PWC", None)][1], 35)
