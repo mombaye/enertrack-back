@@ -421,6 +421,14 @@ def select_hours(sources: dict, jours: int, grid_connected: bool, p: dict, flags
             flags.add("HR-04", f"GE {genset_id} : {k} couverture {c:.0%} < 90 % : incertitude doublée.", genset_id)
         valid[k], cover[k] = h, (2.0 if c is not None and c < 0.9 else 1.0)
 
+    top = max(valid.values(), default=0)
+    if top > 24:
+        for k in [k for k, h in valid.items() if h == 0]:
+            flags.add("HR-04", f"GE {genset_id} : {k} = 0 h sur tout l'intervalle alors qu'une autre source compte {top:.0f} h : "
+                               "source non remontée, écartée.", genset_id)
+            del valid[k]
+            cover.pop(k, None)
+
     def agree(x, y):
         return abs(x - y) <= max(p["PARAM_HOURS_AGREE_ABS_H"], p["PARAM_HOURS_AGREE_REL"] * max(x, y))
 
@@ -528,19 +536,28 @@ def theo_genset(ge: dict, jours: int, p: dict, flags: Flags, mois: date | None =
         flags.add("CP-01", f"GE {gid} : modèle {model.get('modele') or 'inconnu'} absent de GENSET DB ou points 50/75/100 % manquants.", gid)
         return out
     pmoy = ge.get("p_moy_kw")
+    zero = []
+    if pmoy is not None and float(pmoy) <= 0 and (hrs["heures_max"] or 0) > 0:
+        # 0 kW alors que le GE a tourné : valeur par défaut de la source, pas une mesure (absent ≠ 0) — jamais bornée à τ_min
+        zero.append(f"puissance mesurée {float(pmoy):g} kW")
+        pmoy = None
     charge = "KWH_DG_ON" if pmoy is not None else None
     if pmoy is None and derogation(mois, p):
         hc = (hrs["heures_min"] + hrs["heures_max"]) / 2
-        if ge.get("kwh_total") is not None and (ge.get("kwh_couverture") or 0) >= p["PARAM_KWH_COUVERTURE_MIN"] and hc > 0:
+        if ge.get("kwh_total") is not None and ge["kwh_total"] <= 0 and hc > 0:
+            zero.append(f"{ge['kwh_total']:g} kWh GE sur l'intervalle")
+        if ge.get("kwh_total") is not None and ge["kwh_total"] > 0 and (ge.get("kwh_couverture") or 0) >= p["PARAM_KWH_COUVERTURE_MIN"] and hc > 0:
             pmoy, charge = ge["kwh_total"] / hc, "KWH_HEURES_RETENUES"
             flags.add("LD-03", f"GE {gid} : charge {pmoy:.2f} kW = {ge['kwh_total']:.0f} kWh ÷ {hc:.0f} h retenues (heures DG ON absentes).", gid)
-        elif ge.get("ge5_median_kw") is not None:
+        elif ge.get("ge5_median_kw") is not None and ge["ge5_median_kw"] > 0:
             pmoy, charge = ge["ge5_median_kw"], "GE5_MEDIANE"
             flags.add("LD-04", f"GE {gid} : charge {pmoy:.2f} kW = médiane 5 min de la puissance GE (kWh insuffisants).", gid)
     out["charge_methode"] = charge
     kva, cos = model.get("kva") or ge.get("kva_nominal"), ge.get("cos_phi") or model.get("cos_phi") or 0.8
     if pmoy is None or not kva:
-        flags.add("LD-02", f"GE {gid} : pas de mesure de charge GE en marche.", gid)
+        flags.add("LD-02", f"GE {gid} : pas de mesure de charge GE en marche"
+                           + (f" ({' ; '.join(zero)} alors que le GE a tourné {hrs['heures_max']:.0f} h : valeur non mesurée)" if zero else "")
+                           + ".", gid)
         return out
     tau = float(pmoy) / (float(kva) * float(cos))
     if tau < p["PARAM_TAU_MIN"] or tau > p["PARAM_TAU_MAX"]:

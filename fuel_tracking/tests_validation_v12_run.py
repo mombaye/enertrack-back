@@ -217,3 +217,35 @@ class DerogationNovembreTests(TestCase):
         R.set_param("PARAM_DEROGATIONS_MOIS", ["2026-11", "2026-12"], u)
         with self.assertRaises(ValueError):
             R.set_param("PARAM_DEROGATIONS_MOIS", ["novembre"], u)
+
+
+class ZeroNonMesureTests(TestCase):
+    """Absent ≠ 0 : 0 kW ou 0 h DG ON alors que le GE a tourné ne sont pas des mesures (décision du 10/12/2026, tous les mois)."""
+
+    def test_charge_nulle_avec_heures_non_bornee_a_tau_min(self):
+        ge = {"genset_id": "GE1", "model": TEST30, "p_moy_kw": 0.0, "heures": {"P1_PANEL": {"heures": 150}, "P4_TERRAIN": {"heures": 148}}}
+        r = V.evaluate_site(site(280, ges=[ge], mois="2026-10-01", t0=datetime(2026, 9, 30, 18), t1=datetime(2026, 10, 30, 18)))
+        codes = {f["code"] for f in r["flags"]}
+        self.assertIn("LD-02", codes)
+        self.assertNotIn("LD-01", codes)
+        self.assertIsNone(r["gensets"][0]["tau"])
+        self.assertTrue(any("non mesurée" in f["message"] for f in r["flags"] if f["code"] == "LD-02"))
+
+    def test_kwh_nuls_en_derogation_pas_de_charge(self):
+        days = [(date(2026, 10, 31) + __import__("datetime").timedelta(days=i)).isoformat() for i in range(31)]
+        J = {d: {"index_h": 1000 + 5 * i, "index_fige": False, "dg_on_h": None, "kwh": 0.0, "ge5_median_kw": None} for i, d in enumerate(days)}
+        r = V.evaluate_site(site(280, ges=[{"genset_id": "GE1", "model": TEST30, "journalier": J}]))
+        self.assertIn("LD-02", {f["code"] for f in r["flags"]})
+        self.assertIsNone(r["gensets"][0]["tau"])
+
+    def test_source_a_zero_face_a_plus_de_24h_ecartee(self):
+        f = V.Flags()
+        h = V.select_hours({"P3_DG_ON": {"heures": 0}, "P4_TERRAIN": {"heures": 147}}, 30, False, V.params(), f)
+        self.assertEqual(h["retenues"], ["P4_TERRAIN"])
+        self.assertIn("HR-04", {x["code"] for x in f})
+        self.assertNotIn("HR-06", {x["code"] for x in f})
+
+    def test_source_a_zero_gardee_si_les_autres_sont_faibles(self):
+        f = V.Flags()
+        h = V.select_hours({"P3_DG_ON": {"heures": 0}, "P4_TERRAIN": {"heures": 6}}, 30, False, V.params(), f)
+        self.assertEqual(set(h["retenues"]), {"P3_DG_ON", "P4_TERRAIN"})   # 6 h ≤ 24 h : 0 h reste plausible, discordance HR-06 (règle 4)
