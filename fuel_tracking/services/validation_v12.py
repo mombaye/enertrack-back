@@ -209,6 +209,10 @@ def admit_readings(tank: dict, readings: list[dict], p: dict, flags: Flags, ge_h
         if m == "SONDE" and not rd.get("sonde_fiable"):
             sondes_ko.append(rd)
             continue
+        if rd.get("conversion_impossible"):
+            flags.add("DQ-06", f"Relevé {ref} du {_day(rd['ts']):%d/%m} en cm : cuve sans géométrie exploitable, aucune conversion.", ref,
+                      exclu=True)
+            continue
         h = rd.get("hauteur_cm")
         decl = rd.get("litres_declares")
         if (h is not None and (h < 0 or (H and h > H))) or (decl is not None and (decl < 0 or (cap and decl > cap))):
@@ -616,7 +620,7 @@ def confidence(stocks_methodes: list[str], hours: list[dict], taus: list, majeur
     if repli or force:
         return "C"
     weak = 0
-    if any(m == "RELEVE_LITRES" for m in stocks_methodes):
+    if any(m in ("RELEVE_LITRES", "RELEVE_CM_CUVE_NON_VALIDEE") for m in stocks_methodes):
         weak += 1
     if any(h.get("source_unique") or h.get("regle") in (2, 5) for h in hours):
         weak += 1
@@ -688,7 +692,8 @@ def evaluate_site(inp: dict, p: dict | None = None) -> dict:
                stock_end_l=_r(sum(s1["litres"] for _, s1, _ in sel.values())),
                source_stock={"debut": [s0.get("source_system") for s0, _, _ in sel.values()],
                              "fin": [s1.get("source_system") for _, s1, _ in sel.values()],
-                             "methodes": sorted({x["methode"] for pair in sel.values() for x in pair[:2]})})
+                             "methodes": sorted({x["methode"] + ("_CUVE_NON_VALIDEE" if x.get("conversion_reserve") else "")
+                                                 for pair in sel.values() for x in pair[:2]})})
     if not p["PARAM_INTERVAL_MIN_D"] <= nj <= p["PARAM_INTERVAL_MAX_D"]:
         flags.add("SE-02", f"Intervalle de {nj} j entre relevés, hors [{p['PARAM_INTERVAL_MIN_D']} ; {p['PARAM_INTERVAL_MAX_D']}] j.")
         res.update(statut=NON_VALIDABLE, motif="SE-02 : intervalle hors limites")

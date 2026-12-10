@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 CLOSED = {"done", "closed", "completed", "termine", "terminé", "cloture", "clôturé"}
 TODO_METHODE_ENOC = ("Spec §16.2 : ENOC ne distingue pas un relevé mesuré d'un stock calculé ; relevé ENOC en litres sans hauteur "
                      "classé RELEVE_LITRES (seul DQ-02 peut détecter un stock recopié).")
+ENERGY_DESK_ESTIMATE = "ESTIMATION_ENERGY_DESK_RESERVE"
+CM_RESERVE_MODES = ("CM_CONVERTI_CUVE_GEOMETRIQUE_RESERVE", "CM_CONVERTI_CUVE_PROPOSEE_RESERVE")
 TODO_VOLS = "Spec §16.1 : registre des vols non arrêté ; vols / vidanges = mouvements ENOC THEFT / DRAIN déclarés, non rejetés."
 
 
@@ -141,22 +143,34 @@ def guard_file_level_readings(sites: set[str], lo: date, hi: date) -> dict:
     qs = (Obs.objects.filter(source_type__in=("LOLIFORCE", "SCSS"), site_id__in=sites, observation_datetime__date__gte=lo,
                              observation_datetime__date__lte=hi)
           .exclude(validation_status="REJECTED")
-          .values("id", "site_id", "observation_datetime", "level_liters", "estimated_liters", "level_cm", "hour_meter", "source_type",
-                  "source_reference"))
+          .values("id", "site_id", "observation_datetime", "level_liters", "estimated_liters", "estimation_mode", "level_cm", "hour_meter",
+                  "source_type", "source_reference"))
     grouped: dict = {}
     for o in qs:
         grouped.setdefault((o["site_id"], _naive(o["observation_datetime"]), o["source_type"]), []).append(o)
     for (site, ts, src), obs in grouped.items():
-        if any(o["level_liters"] is None for o in obs):
-            if any(o["estimated_liters"] is not None for o in obs):
-                out.setdefault(site, []).append({"reading_id": f"{src}-{obs[0]['id']}", "ts": ts, "methode": "CALCULE",
-                                                 "litres_declares": None, "role": "GARDIEN", "source_system": src})
+        base = {"reading_id": f"{src}-{obs[0]['id']}", "ts": ts, "role": "GARDIEN", "source_system": src,
+                "compteur": next((float(o["hour_meter"]) for o in obs if o["hour_meter"] is not None), None)}
+        if any(o["estimation_mode"] == ENERGY_DESK_ESTIMATE for o in obs):
+            out.setdefault(site, []).append({**base, "methode": "CALCULE", "litres_declares": None})   # estimation, pas une mesure
+            continue
+        litres, reserve = [], False
+        for o in obs:
+            if o["level_liters"] is not None:
+                litres.append(float(o["level_liters"]))
+            elif o["level_cm"] is not None and o["estimated_liters"] is not None and o["estimation_mode"] in CM_RESERVE_MODES:
+                # hauteur MESURÉE en cm, convertie par EnerTrack (R-06) sur une cuve proposée / géométrique non encore validée
+                litres.append(float(o["estimated_liters"]))
+                reserve = True
+            else:
+                litres = None
+                break
+        if litres is None:
+            out.setdefault(site, []).append({**base, "methode": "RELEVE_CM", "hauteur_cm": None, "litres_declares": None,
+                                             "conversion_impossible": True})
             continue
         methode = "RELEVE_CM" if all(o["level_cm"] is not None for o in obs) else "RELEVE_LITRES"
-        out.setdefault(site, []).append({
-            "reading_id": f"{src}-{obs[0]['id']}", "ts": ts, "methode": methode,
-            "litres_declares": round(sum(float(o["level_liters"]) for o in obs), 3), "role": "GARDIEN", "source_system": src,
-            "compteur": next((float(o["hour_meter"]) for o in obs if o["hour_meter"] is not None), None)})
+        out.setdefault(site, []).append({**base, "methode": methode, "litres_declares": round(sum(litres), 3), "conversion_reserve": reserve})
     return out
 
 

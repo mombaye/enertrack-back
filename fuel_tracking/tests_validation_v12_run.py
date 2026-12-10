@@ -134,3 +134,32 @@ class AdapterTests(TestCase):
         self.assertEqual(r["methode_reference"], "AUCUNE")
         self.assertIn("RP-01", {f["code"] for f in r["flags"]})
         self.assertEqual(r["statut"], V.NON_VALIDABLE)
+
+
+class GuardFileMappingTests(TestCase):
+    def _obs(self, **kw):
+        from django.utils import timezone
+
+        from fuel_tracking.models import FuelStockObservation as Obs
+
+        base = dict(source_type="LOLIFORCE", source_event_id=f"E{Obs.objects.count()}", site_id="S1",
+                    observation_datetime=timezone.make_aware(datetime(2026, 11, 29, 10)), validation_status="PENDING")
+        base.update(kw)
+        return Obs.objects.create(**base)
+
+    def test_cm_converti_sur_cuve_proposee_est_une_mesure(self):
+        self._obs(level_cm=40, estimated_liters=412, estimation_mode="CM_CONVERTI_CUVE_PROPOSEE_RESERVE")
+        r = I.guard_file_level_readings({"S1"}, date(2026, 11, 15), date(2026, 12, 1))["S1"][0]
+        self.assertEqual((r["methode"], r["litres_declares"], r["conversion_reserve"]), ("RELEVE_CM", 412.0, True))
+
+    def test_estimation_energy_desk_reste_calculee(self):
+        self._obs(estimated_liters=300, estimation_mode="ESTIMATION_ENERGY_DESK_RESERVE")
+        r = I.guard_file_level_readings({"S1"}, date(2026, 11, 15), date(2026, 12, 1))["S1"][0]
+        self.assertEqual(r["methode"], "CALCULE")
+
+    def test_cm_sans_conversion_exclu_dq06(self):
+        self._obs(level_cm=40)
+        r = I.guard_file_level_readings({"S1"}, date(2026, 11, 15), date(2026, 12, 1))["S1"][0]
+        f = V.Flags()
+        self.assertEqual(V.admit_readings({"tank_id": "T"}, [r], V.params(), f, False), [])
+        self.assertIn("DQ-06", {x["code"] for x in f})
