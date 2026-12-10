@@ -261,3 +261,13 @@ class Ge5ImpossibleTests(TestCase):
         self.assertNotIn("LD-01", {f["code"] for f in r["flags"]})
         self.assertIsNone(r["gensets"][0]["tau"])
         self.assertTrue(any("impossible" in f["message"] for f in r["flags"] if f["code"] == "LD-02"))
+
+
+class PlafondInconnuTests(TestCase):
+    def test_releve_au_dela_de_20000_l_capacite_inconnue_exclu(self):
+        inp = site(280)
+        cv = inp["cuves"][0]
+        cv["capacite_l"] = None
+        cv["releves"][-1].update(litres_declares=111311.0, methode="RELEVE_LITRES", hauteur_cm=None)
+        r = V.evaluate_site(inp)
+        self.assertTrue(any(f["code"] == "DQ-05" and "plafond" in f["message"] for f in r["flags"]))

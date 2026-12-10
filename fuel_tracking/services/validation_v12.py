@@ -222,9 +222,11 @@ def admit_readings(tank: dict, readings: list[dict], p: dict, flags: Flags, ge_h
             continue
         h = rd.get("hauteur_cm")
         decl = rd.get("litres_declares")
-        if (h is not None and (h < 0 or (H and h > H))) or (decl is not None and (decl < 0 or (cap and decl > cap))):
-            flags.add("DQ-05", f"Relevé {ref} du {_day(rd['ts']):%d/%m} hors de la cuve (h={h} cm, {decl} L, capacité {cap} L).", ref,
-                      exclu=True)
+        # capacité inconnue : plafond physique STOCK_MAX_L (règle du 10/12/2026, ex. 111 311 L saisis sur ZIG_0568)
+        if (h is not None and (h < 0 or (H and h > H))) or (decl is not None and (decl < 0 or (cap and decl > cap)
+                                                                                  or (not cap and decl > STOCK_MAX_L))):
+            flags.add("DQ-05", f"Relevé {ref} du {_day(rd['ts']):%d/%m} hors de la cuve (h={h} cm, {decl} L, "
+                               + (f"capacité {cap} L)." if cap else f"capacité inconnue, plafond {STOCK_MAX_L:g} L)."), ref, exclu=True)
             continue
         litres = None
         if m == "RELEVE_CM" or (h is not None and m != "SONDE"):
@@ -513,6 +515,7 @@ def hours_from_daily(ge: dict, d0: date, d1: date, c0=None, c1=None) -> dict:
             "index_fige": bool(i0.get("index_fige") or i1.get("index_fige"))}
 
 
+STOCK_MAX_L = 20000.0   # = stock_initial_sources.STOCK_MAX_L : plafond d'un relevé si la capacité de la cuve est inconnue
 GE5_MAX_KW = 1000.0   # = stock_initial_sources.GE5_MAX_KW (sentinelle du panel)
 
 

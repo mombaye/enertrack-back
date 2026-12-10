@@ -126,6 +126,8 @@ def refuel_level_readings(sites: set[str], lo: date, hi: date) -> dict:
         for x in lst:
             if x.get("type") not in ("avant", "apres", "apres_estime") or x.get("litres") is None:
                 continue
+            if x["type"] == "avant" and not x.get("cloture") and x.get("approuve_l") is None:
+                continue   # demande non clôturée sans quantité approuvée : niveau déclaré, pas une mesure (règle du 10/12/2026)
             m = by.get(x.get("mouvement")) or {}
             cm = m.get("tank_level_before_cm") if x["type"] == "avant" else m.get("tank_level_after_cm")
             methode = "CALCULE" if x["type"] == "apres_estime" else ("RELEVE_CM" if cm is not None else "RELEVE_LITRES")

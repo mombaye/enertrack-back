@@ -4935,3 +4935,29 @@ class FiabiliteCapteursImportTests(TestCase):
         from fuel_tracking.services import fiabilite_capteurs as FC
 
         self.assertEqual(FC.statuts(), {})
+
+
+from fuel_tracking.services import stock_initial_sources as S  # noqa: E402
+
+
+class RegleReleves1012Tests(SimpleTestCase):
+    """Règles du 10/12/2026 : demande de refueling non clôturée sans quantité approuvée (0 = pas d'approbation) et relevé
+    au-delà de la capacité de la cuve (20 000 L si inconnue) écartés du stock retenu."""
+
+    def test_demande_non_cloturee_quantite_approuvee_zero_ecartee(self):
+        g = {"litres": 2000.0, "source": S.SRC_REFUEL,
+             "releve": {"type": "avant", "ref": "FUEL-261119-YG", "cloture": False, "approuve_l": None, "litres": 2000.0}}
+        v, motif = S.enoc_litres_retenables(g, None)
+        self.assertIsNone(v)
+        self.assertIn("pas une mesure", motif)
+        self.assertIsNone(S._approuve({"approved_quantity_l": 0}))
+        self.assertEqual(S._approuve({"approved_quantity_l": 300}), 300.0)
+
+    def test_plafond_capacite(self):
+        self.assertFalse(S.stock_plausible(111311.0, None)[0])
+        self.assertTrue(S.stock_plausible(15000.0, None)[0])
+        self.assertFalse(S.stock_plausible(1700.0, 1027.95)[0])
+        self.assertTrue(S.stock_plausible(1050.0, 1027.95)[0])
+        cand, motifs = S._plausibles(1000.0, (None, S.SRC_FMS), (1700.0, S.SRC_REFUEL), (900.0, S.SRC_TERRAIN))
+        self.assertEqual(S._first_of(*cand), (900.0, S.SRC_TERRAIN))
+        self.assertEqual(len(motifs), 1)

@@ -492,6 +492,44 @@ def _apres_mesure(m: dict, avant: float | None, qte: float | None) -> bool:
     return True
 
 
+def _approuve(m: dict) -> float | None:
+    """Quantité approuvée d'une demande de refueling ; 0 ou moins = valeur par défaut d'ENOC tant que la demande n'est pas
+    approuvée, pas une approbation (absent ≠ 0, règle du 10/12/2026)."""
+    v = _f(m.get("approved_quantity_l"))
+    return v if v is not None and v > 0 else None
+
+
+# Plafond physique d'un relevé de stock quand la capacité de la cuve est inconnue (règle du 10/12/2026) ; capacité connue :
+# STOCK_MARGE_CAPACITE × capacité. Au-delà : erreur de saisie (ex. 111 311 L sur ZIG_0568), relevé écarté.
+STOCK_MAX_L = 20000.0
+STOCK_MARGE_CAPACITE = 1.05
+
+
+def stock_plausible(litres, cap) -> tuple[bool, str | None]:
+    """(retenable, raison) : un stock au-delà de 105 % de la capacité de la cuve (ou de 20 000 L si elle est inconnue) n'est
+    pas une mesure."""
+    v = _f(litres)
+    if v is None:
+        return True, None
+    lim = STOCK_MARGE_CAPACITE * float(cap) if cap else STOCK_MAX_L
+    if v > lim:
+        quoi = f"105 % de la capacité de la cuve ({float(cap):g} L)" if cap else f"{STOCK_MAX_L:g} L (capacité de la cuve inconnue)"
+        return False, f"{v:g} L au-delà de {quoi} : erreur de saisie probable, relevé écarté (règle du 10/12/2026)"
+    return True, None
+
+
+def tank_capacities(site_ids) -> dict:
+    """site → capacité totale des cuves actives non rejetées (L) ; aucune cuve renseignée : absent."""
+    from fuel_tracking.models import FuelTankMaster as T
+
+    out: dict = {}
+    for sid, cap in (T.objects.filter(site_id__in=list(site_ids), active=True).exclude(validation_status="REJETEE")
+                     .values_list("site_id", "capacity_l")):
+        if cap is not None and float(cap) > 0:
+            out[sid] = out.get(sid, 0.0) + float(cap)
+    return out
+
+
 def refuel_readings(movs) -> dict:
     """Mouvements ENOC qualifiés (dicts) → (site, jour) → relevés de refueling :
       - niveau / compteur AVANT, à l'heure de création de la demande ;
@@ -530,7 +568,7 @@ def refuel_readings(movs) -> dict:
         if avant is not None or cpt_avant is not None:
             # cloture / approuve_l : pour l'algo ENOC du 05/12/2026 (enoc_litres_retenables)
             put(site, t_avant, type="avant", litres=avant, compteur=cpt_avant, cloture=t_op is not None,
-                approuve_l=_f(m.get("approved_quantity_l")), **base)
+                approuve_l=_approuve(m), **base)
         qty = _f(m.get("actual_quantity_l"))
         if t_op is not None:
             apres = _level_ok(m.get("tank_level_after_l"), m.get("tank_level_after_cm"))
@@ -553,8 +591,8 @@ def refuel_readings(movs) -> dict:
             if apres is None and sans_mesure and avant is not None and q_est is not None:
                 put(site, t_op, type="apres_estime", litres=round(avant + q_est, 3), compteur=None, quantite_l=q_est, cloture=True,
                     importe=importe, **base)
-        elif str(m.get("raw_status") or "").lower() in REFUEL_APPROVED and avant is not None and _f(m.get("approved_quantity_l")) is not None:
-            appr = _f(m.get("approved_quantity_l"))
+        elif str(m.get("raw_status") or "").lower() in REFUEL_APPROVED and avant is not None and _approuve(m) is not None:
+            appr = _approuve(m)
             put(site, loc(m.get("planned_at") or m.get("approved_at")), type="apres_estime", litres=round(avant + appr, 3), compteur=None,
                 quantite_l=appr, **base)
     return out
@@ -747,7 +785,8 @@ def fms_retenable_auto(fiab: dict, site: str, d: date | None, has_fms: bool) -> 
     return False, f"Fuel Sensor écarté : {raison} (règle automatique du 10/12/2026)"
 
 
-def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, gfiles: dict, sf: dict, fiab: dict) -> None:
+def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, gfiles: dict, sf: dict, fiab: dict,
+                    caps: dict | None = None) -> None:
     """R-08 (spec v1.2) : relevé de fin = relevé admis (Fuel Sensor fiable, relevé ENOC : gardien, refueling, sociétés de
     gardiennage) le plus proche du dernier jour du mois dans PARAM_END_WINDOW ; à distance égale, celui du mois. Sa date devient
     la Date de Relevé Finale (toute la ligne est lue sur cette période). Aucun relevé : dernier jour du mois, stock final n.d.
@@ -760,12 +799,17 @@ def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, 
         if st.get("date_final_bilan") is None:
             st["date_final_bilan"] = str(st.get("date_final") or "")[:10] or None
 
+        cap = (caps or {}).get(sid)
+
         def fms_ok(x):
             pct = (fiab.get((sid, x)) or {}).get("fiabilite_pct")
-            return (sf.get((sid, x)) or {}).get("niveau_l") is not None and pct is not None and pct >= seuil
+            lvl = (sf.get((sid, x)) or {}).get("niveau_l")
+            return lvl is not None and pct is not None and pct >= seuil and stock_plausible(lvl, cap)[0]
 
         def enoc_ok(x):
-            return enoc_reading(guards.get((sid, x)), refuels.get((sid, x)), gfiles.get((sid, x))).get("litres") is not None
+            # même admission que le stock retenu (demande non clôturée sans quantité approuvée, plafond de capacité : 10/12/2026)
+            v = enoc_litres_retenables(enoc_reading(guards.get((sid, x)), refuels.get((sid, x)), gfiles.get((sid, x))), None)[0]
+            return v is not None and stock_plausible(v, cap)[0]
 
         d0 = _day(st.get("date_initial"))
         x = next((x for x in _final_window(r, lines) if (d0 is None or x > d0) and (fms_ok(x) or enoc_ok(x))), None)
@@ -2464,7 +2508,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     sf, err = _snowflake_points(pairs, fetch)
     fiab, ferr = _fms_reliabilities(pairs, fetch)   # taux de fiabilité calculé : affiché (exigé seulement si FUEL_FMS_EXIGER_TAUX)
     # novembre et après : Date de Relevé Finale = relevé automatique le plus proche (avant tout calcul sur la période, 10/12/2026)
-    app_final_dates(rows, lines, guards, refuels, gfiles, sf, fiab)
+    caps = tank_capacities(ids)   # plafond des relevés de stock (règle du 10/12/2026)
+    app_final_dates(rows, lines, guards, refuels, gfiles, sf, fiab, caps)
     counted = ravitaillement(rows)
     ravitaillement_closing(rows, lines)   # qtés volée / vidangée du fichier de clôture (affichage, hors calcul de variation)
     runtimes = _fms_runtimes(rows, lines)
@@ -2524,7 +2569,9 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None, statuts)   # niveau seulement (décision du 05/12/2026)
         # ordre : Fuel Sensor FMS (si fiable) → relevé ENOC (gardien / refueling) → relevé de terrain (absent en période personnalisée)
         enoc_i, enoc_motif_i = enoc_litres_retenables(g, terrain)
-        retenue, src = _first_of((fms if ok_i else None, SRC_FMS), (enoc_i, g.get("source")), (terrain, SRC_TERRAIN))
+        cand_i, hors_i = _plausibles(caps.get(r["site_id"]), (fms if ok_i else None, SRC_FMS), (enoc_i, g.get("source")),
+                                     (terrain, SRC_TERRAIN))
+        retenue, src = _first_of(*cand_i)
         line = (lines.get(r["site_id"]) or {}).get("ini") or {}
         cpt_terrain = _f(line.get("compteur_terrain_initial_h") if line.get("compteur_terrain_initial_h") is not None
                          else lp.get("compteur_terrain_final_h"))
@@ -2538,7 +2585,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             "compteur_fms_dernier_ts": p.get("index_dernier_ts"), "compteur_fms_fige": p.get("index_fige"),
             "compteur_fms_motif": p.get("index_fige_motif"),
             "compteur_retenu_h": cpt, "source_compteur": csrc, "releve_enoc": _releve_detail(g), "fms_ecarte_motif": ecart_i,
-            "enoc_ecarte_motif": enoc_motif_i if src != SRC_FMS else None,
+            "enoc_ecarte_motif": enoc_motif_i if src != SRC_FMS else None, "hors_capacite_motifs": hors_i,
             **_fiab_fields(fiab, r["site_id"], d),
         }
         # Bloc « ESTIMATION CONSOMMATION FUEL THÉORIQUE » : fabricant / type de GE (Snowflake, sinon ENOC)
@@ -2621,8 +2668,9 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         ok_f, ecart_f = (fms_retenable_auto(fiab, r["site_id"], df, pf.get("niveau_l") is not None) if auto_f
                          else fms_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None, statuts))
         enoc_f, enoc_motif_f = enoc_litres_retenables(gf, terrain_f)
-        ret_f, src_f = _first_of((pf.get("niveau_l") if ok_f else None, SRC_FMS), (enoc_f, gf.get("source")),
-                                 (terrain_f, SRC_TERRAIN))
+        cand_f, hors_f = _plausibles(caps.get(r["site_id"]), (pf.get("niveau_l") if ok_f else None, SRC_FMS),
+                                     (enoc_f, gf.get("source")), (terrain_f, SRC_TERRAIN))
+        ret_f, src_f = _first_of(*cand_f)
         idx_f_ok = pf.get("index_h") if pf.get("index_fige") is not True else None   # index figé (lost-comm) : jamais retenu
         cpt_f, csrc_f = _first_of((idx_f_ok, SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),
                                   (cpt_terrain_f, SRC_TERRAIN))
@@ -2633,7 +2681,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             "compteur_fms_dernier_ts": pf.get("index_dernier_ts"), "compteur_fms_fige": pf.get("index_fige"),
             "compteur_fms_motif": pf.get("index_fige_motif"),
             "releve_enoc": _releve_detail(gf), "fms_ecarte_motif": ecart_f,
-            "enoc_ecarte_motif": enoc_motif_f if src_f != SRC_FMS else None,
+            "enoc_ecarte_motif": enoc_motif_f if src_f != SRC_FMS else None, "hors_capacite_motifs": hors_f,
             "retenue_motif": _final_nd_motif(r) if auto_f and ret_f is None else None,
             "date_decalee": r["stock"].get("date_final_decalee") if auto_f else None,
             **_fiab_fields(fiab, r["site_id"], df),
@@ -2966,7 +3014,8 @@ def enoc_litres_retenables(g: dict, terrain) -> tuple[float | None, str | None]:
     if terrain is not None:
         return None, f"ticket ENOC {ref} non clôturé : relevé de terrain retenu (règle du 05/12/2026)".replace("  ", " ")
     if est is None:
-        return None, f"ticket ENOC {ref} non clôturé sans quantité approuvée : aucune valeur ENOC retenue".replace("  ", " ")
+        return None, (f"ticket ENOC {ref} non clôturé sans quantité approuvée : niveau avant déclaré dans la demande, pas une "
+                      "mesure — aucune valeur ENOC retenue").replace("  ", " ")
     return est, None
 
 
@@ -2991,6 +3040,18 @@ def terrain_runtime(ini_fichier, fin_fichier, ini_enoc, fin_enoc, jours) -> tupl
     if motif is None and any(_f(x[0]) is not None for x in (ini_fichier, fin_fichier, ini_enoc, fin_enoc)):
         motif = "relevé de terrain initial ou final absent (fichier de clôture et ENOC)"
     return None, motif, None
+
+
+def _plausibles(cap, *candidates) -> tuple[list, list | None]:
+    """Candidats (valeur, source) d'un stock retenu, ceux au-delà du plafond de la cuve remplacés par None (règle du 10/12/2026) ;
+    + les raisons (« source : motif ») ou None."""
+    out, motifs = [], []
+    for v, src in candidates:
+        ok, motif = stock_plausible(v, cap)
+        out.append((v if ok else None, src))
+        if not ok:
+            motifs.append(f"{src} : {motif}")
+    return out, motifs or None
 
 
 def _first_of(*candidates):
