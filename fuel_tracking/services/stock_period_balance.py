@@ -298,7 +298,10 @@ def _previous_final_stocks(site_ids, start, c: dict) -> dict:
     out = {}
     # Le relevé final du mois précédent est repris même s'il est daté APRÈS le début de la période (ex. stock final d'octobre
     # relevé le 03/11, retenu par Ops) : la période effective repart de ce relevé, sans trou ni double comptage (08/12/2026).
-    qs = (B.objects.filter(site_id__in=list(site_ids), observation_end__lt=start, stock_final_l__isnull=False, date_stock_final__isnull=False)
+    # Seulement le bilan de la période JUSTE AVANT (fin ≤ 1 jour avant le début, 10/12/2026) : un mois précédent sans stock final ne
+    # fait jamais remonter au mois d'avant (ex. novembre repris du stock final de septembre au 30/09 → période du 30/09 au 30/10).
+    qs = (B.objects.filter(site_id__in=list(site_ids), observation_end__lt=start, observation_end__gte=start - timedelta(days=1),
+                           stock_final_l__isnull=False, date_stock_final__isnull=False)
           .order_by("site_id", "-observation_end", "-calculated_at"))
     for b in qs:
         if b.site_id in out:
