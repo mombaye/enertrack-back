@@ -249,3 +249,15 @@ class ZeroNonMesureTests(TestCase):
         f = V.Flags()
         h = V.select_hours({"P3_DG_ON": {"heures": 0}, "P4_TERRAIN": {"heures": 6}}, 30, False, V.params(), f)
         self.assertEqual(set(h["retenues"]), {"P3_DG_ON", "P4_TERRAIN"})   # 6 h ≤ 24 h : 0 h reste plausible, discordance HR-06 (règle 4)
+
+
+class Ge5ImpossibleTests(TestCase):
+    def test_mediane_5min_au_dela_du_ge_ecartee(self):
+        days = [(date(2026, 10, 31) + __import__("datetime").timedelta(days=i)).isoformat() for i in range(31)]
+        J = {d: {"index_h": 1000 + 5 * i, "index_fige": False, "dg_on_h": None, "kwh": None, "ge5_median_kw": 340.8}
+             for i, d in enumerate(days)}
+        r = V.evaluate_site(site(280, ges=[{"genset_id": "GE1", "model": TEST30, "journalier": J}]))   # 30 kVA → plafond 25,2 kW
+        self.assertIn("LD-02", {f["code"] for f in r["flags"]})
+        self.assertNotIn("LD-01", {f["code"] for f in r["flags"]})
+        self.assertIsNone(r["gensets"][0]["tau"])
+        self.assertTrue(any("impossible" in f["message"] for f in r["flags"] if f["code"] == "LD-02"))

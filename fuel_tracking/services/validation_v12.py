@@ -509,8 +509,11 @@ def hours_from_daily(ge: dict, d0: date, d1: date, c0=None, c1=None) -> dict:
     pmoy = sum(k for k, _ in kwh) / sum(h for _, h in kwh) if kwh else None
     return {"heures": out, "p_moy_kw": pmoy, "p_moy_jours": len(kwh),
             "kwh_total": sum(kwh_days) if kwh_days else None, "kwh_couverture": len(kwh_days) / nj if nj else None,
-            "ge5_median_kw": median(ge5) if ge5 else None,
+            "ge5_jours_kw": ge5,
             "index_fige": bool(i0.get("index_fige") or i1.get("index_fige"))}
+
+
+GE5_MAX_KW = 1000.0   # = stock_initial_sources.GE5_MAX_KW (sentinelle du panel)
 
 
 def derogation(mois, p: dict) -> bool:
@@ -549,9 +552,19 @@ def theo_genset(ge: dict, jours: int, p: dict, flags: Flags, mois: date | None =
         if ge.get("kwh_total") is not None and ge["kwh_total"] > 0 and (ge.get("kwh_couverture") or 0) >= p["PARAM_KWH_COUVERTURE_MIN"] and hc > 0:
             pmoy, charge = ge["kwh_total"] / hc, "KWH_HEURES_RETENUES"
             flags.add("LD-03", f"GE {gid} : charge {pmoy:.2f} kW = {ge['kwh_total']:.0f} kWh ÷ {hc:.0f} h retenues (heures DG ON absentes).", gid)
-        elif ge.get("ge5_median_kw") is not None and ge["ge5_median_kw"] > 0:
-            pmoy, charge = ge["ge5_median_kw"], "GE5_MEDIANE"
-            flags.add("LD-04", f"GE {gid} : charge {pmoy:.2f} kW = médiane 5 min de la puissance GE (kWh insuffisants).", gid)
+        else:
+            # Même filtre que la méthode 5 min du Suivi Conso (décision du 05/12/2026) : médiane du jour > 105 % × kVA × 0,8
+            # (ou > GE5_MAX_KW, sentinelle du panel) ou ≤ 0 = valeur impossible, jour écarté.
+            kva_ = model.get("kva") or ge.get("kva_nominal")
+            cap = min(GE5_MAX_KW, 1.05 * float(kva_) * 0.8) if kva_ else GE5_MAX_KW
+            vals = ge.get("ge5_jours_kw") or ([ge["ge5_median_kw"]] if ge.get("ge5_median_kw") is not None else [])
+            okv = [float(v) for v in vals if 0 < float(v) <= cap]
+            if okv:
+                pmoy, charge = median(okv), "GE5_MEDIANE"
+                flags.add("LD-04", f"GE {gid} : charge {pmoy:.2f} kW = médiane 5 min de la puissance GE sur {len(okv)} j "
+                                   f"(kWh insuffisants){f' ; {len(vals) - len(okv)} j impossibles écartés (> {cap:.1f} kW)' if len(okv) < len(vals) else ''}.", gid)
+            elif vals:
+                zero.append(f"puissance 5 min impossible sur les {len(vals)} j (> {cap:.1f} kW = 105 % du GE)")
     out["charge_methode"] = charge
     kva, cos = model.get("kva") or ge.get("kva_nominal"), ge.get("cos_phi") or model.get("cos_phi") or 0.8
     if pmoy is None or not kva:
@@ -779,7 +792,7 @@ def evaluate_site(inp: dict, p: dict | None = None) -> dict:
             g["heures"] = hd["heures"]
             if g.get("p_moy_kw") is None:
                 g["p_moy_kw"] = hd["p_moy_kw"]
-            g.update(kwh_total=hd["kwh_total"], kwh_couverture=hd["kwh_couverture"], ge5_median_kw=hd["ge5_median_kw"])
+            g.update(kwh_total=hd["kwh_total"], kwh_couverture=hd["kwh_couverture"], ge5_jours_kw=hd["ge5_jours_kw"])
     ges = [theo_genset(g, nj, p, flags, first) for g in gensets]
     theo_ok = bool(ges) and all(g["theo"] for g in ges)
     res["gensets"] = [{k: v for k, v in g.items() if k != "theo"} | {"theo": {k: _r(v) for k, v in (g["theo"] or {}).items()} or None}
