@@ -75,11 +75,14 @@ FMS_FIABILITE_SEUIL_PCT = 80.0
 # Stock final automatique, novembre et après (aucun fichier de clôture ni donnée Ops, décision du 10/12/2026) :
 #   1. Fuel Sensor du jour si sa fiabilité CALCULÉE (30 j, VW_FUEL_REPORT) ≥ FMS_SEUIL_AUTO_PCT (remplace le fichier « Fiabilité
 #      capteurs » pour le stock final de ces mois) ;
-#   2. sinon relevé ENOC (gardien, refueling, sociétés de gardiennage) du jour, sinon le plus proche à ± FENETRE_FINALE_J jours :
-#      la Date de Relevé Finale du site devient la date de ce relevé (toute la ligne est lue sur cette période) ;
+#   2. sinon relevé ENOC (gardien, refueling, sociétés de gardiennage) ; jour du relevé choisi par R-08 (ci-dessous) ;
 #   3. sinon n.d., avec la raison.
 FMS_SEUIL_AUTO_PCT = 90.0
-FENETRE_FINALE_J = 3
+# Spec Fuel Manager v1.2 (09/12/2026), appliquée le 10/12/2026 — remplace la date calculée ± 3 j :
+#   R-08 relevé de fin = relevé admis le plus proche du dernier jour du mois, de 15 j avant à 1 j après (à distance égale : dans le mois) ;
+#   R-10 intervalle relevé de début → relevé de fin entre 10 et 45 jours, sinon variation non validable (SE-02).
+PARAM_END_WINDOW = (-15, 1)
+PARAM_INTERVAL_MIN_D, PARAM_INTERVAL_MAX_D = 10, 45
 SRC_GUARD_FILE = "Sociétés de gardiennage"   # fichiers Loliforce / SCSS importés dans Configuration (novembre et après, 09/12/2026)
 SRC_REFUEL = "Refueling ENOC"   # niveau / compteur avant ou après un refueling (Carte Total, Truck)
 
@@ -687,38 +690,53 @@ def fms_seuil_auto_pct() -> float:
     return float(getattr(settings, "FUEL_FMS_SEUIL_AUTO_PCT", FMS_SEUIL_AUTO_PCT))
 
 
-def fenetre_finale_j() -> int:
+def end_window() -> tuple[int, int]:
+    """PARAM_END_WINDOW (spec v1.2, R-08) : jours avant / après le dernier jour du mois où chercher le relevé de fin."""
     from django.conf import settings
-    return int(getattr(settings, "FUEL_FENETRE_FINALE_J", FENETRE_FINALE_J))
+    a, b = getattr(settings, "FUEL_PARAM_END_WINDOW", PARAM_END_WINDOW)
+    return int(a), int(b)
+
+
+def interval_bounds() -> tuple[int, int]:
+    """PARAM_INTERVAL_MIN_D / PARAM_INTERVAL_MAX_D (spec v1.2, R-10)."""
+    from django.conf import settings
+    return (int(getattr(settings, "FUEL_PARAM_INTERVAL_MIN_D", PARAM_INTERVAL_MIN_D)),
+            int(getattr(settings, "FUEL_PARAM_INTERVAL_MAX_D", PARAM_INTERVAL_MAX_D)))
 
 
 def _final_auto(r: dict, lines: dict) -> bool:
-    """Vrai si le stock final de la ligne suit la règle automatique (novembre et après, sans ligne de fichier de clôture)."""
+    """Vrai si le relevé de fin suit R-08 (novembre et après, sans ligne de fichier de clôture)."""
     fin = (lines.get(r["site_id"]) or {}).get("fin") or {}
-    st = r.get("stock") or {}
-    return _app_month(r) and not _custom(r) and not fin.get("periode") and bool(st.get("date_final_bilan") or st.get("date_final"))
+    return _app_month(r) and not _custom(r) and not fin.get("periode") and _day((r.get("periode") or {}).get("fin")) is not None
+
+
+def _end_target(r: dict) -> date | None:
+    """Dernier jour du mois de la ligne (cible du relevé de fin, R-08)."""
+    return _day((r.get("periode") or {}).get("fin"))
 
 
 def _final_window(r: dict, lines: dict) -> list:
-    """Jours de la fenêtre autour de la Date de Relevé Finale du bilan (règle automatique) ; sinon []."""
+    """Jours de la fenêtre R-08 autour du dernier jour du mois, du plus proche au plus éloigné (à distance égale : dans le
+    mois d'abord) ; hors R-08 : []."""
     if not _final_auto(r, lines):
         return []
-    st = r["stock"]
-    d = _day(st.get("date_final_bilan") or st.get("date_final"))
-    n = fenetre_finale_j()
-    return [d + timedelta(days=k) for k in range(-n, n + 1)] if d else []
+    d = _end_target(r)
+    a, b = end_window()
+    ks = sorted(range(a, b + 1), key=lambda k: (abs(k), k > 0))
+    return [d + timedelta(days=k) for k in ks]
 
 
 def _final_nd_motif(r: dict) -> str:
-    """Raison du stock final n.d. (règle automatique) : aucun relevé dans la fenêtre autour de la date du bilan."""
-    d = _day(r["stock"].get("date_final_bilan") or r["stock"].get("date_final"))
-    n = fenetre_finale_j()
-    return (f"Aucun relevé ENOC ni Fuel Sensor fiable (≥ {fms_seuil_auto_pct():g} %) du {d - timedelta(days=n):%d/%m/%Y} "
-            f"au {d + timedelta(days=n):%d/%m/%Y} (règle automatique du 10/12/2026).") if d else "Date de Relevé Finale absente."
+    """Raison du stock final n.d. (R-08) : aucun relevé admis dans la fenêtre."""
+    d = _end_target(r)
+    a, b = end_window()
+    return (f"R-08 : aucun relevé admis (ENOC ou Fuel Sensor fiable ≥ {fms_seuil_auto_pct():g} %) du "
+            f"{d + timedelta(days=a):%d/%m/%Y} au {d + timedelta(days=b):%d/%m/%Y}.") if d else "Date de Relevé Finale absente."
 
 
 def fms_retenable_auto(fiab: dict, site: str, d: date | None, has_fms: bool) -> tuple[bool, str | None]:
-    """Règle automatique (novembre et après) : niveau Fuel Sensor retenu si la fiabilité calculée du jour ≥ fms_seuil_auto_pct()."""
+    """Mois sans fichier de clôture : niveau Fuel Sensor retenu si la fiabilité calculée du jour ≥ fms_seuil_auto_pct()
+    (en attendant R-12)."""
     pct = ((fiab.get((site, d)) or {}).get("fiabilite_pct")) if d else None
     seuil = fms_seuil_auto_pct()
     if pct is not None and pct >= seuil:
@@ -730,17 +748,17 @@ def fms_retenable_auto(fiab: dict, site: str, d: date | None, has_fms: bool) -> 
 
 
 def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, gfiles: dict, sf: dict, fiab: dict) -> None:
-    """Règle automatique du stock final (novembre et après, sans fichier de clôture, 10/12/2026) : si ni Fuel Sensor fiable
-    (≥ seuil) ni relevé ENOC n'existe à la Date de Relevé Finale du bilan, cette date devient celle du relevé ENOC le plus proche
-    à ± fenetre_finale_j() jours (à égalité : celui d'avant). La date du bilan est gardée dans stock.date_final_bilan."""
+    """R-08 (spec v1.2) : relevé de fin = relevé admis (Fuel Sensor fiable, relevé ENOC : gardien, refueling, sociétés de
+    gardiennage) le plus proche du dernier jour du mois dans PARAM_END_WINDOW ; à distance égale, celui du mois. Sa date devient
+    la Date de Relevé Finale (toute la ligne est lue sur cette période). Aucun relevé : dernier jour du mois, stock final n.d.
+    La date du bilan est gardée dans stock.date_final_bilan."""
     seuil = fms_seuil_auto_pct()
-    n = fenetre_finale_j()
     for r in rows:
         if not _final_auto(r, lines):
             continue
-        st, sid = r["stock"], r["site_id"]
-        d = _day(st.get("date_final_bilan") or st.get("date_final"))
-        st["date_final_bilan"] = d.isoformat()
+        st, sid, D = r["stock"], r["site_id"], _end_target(r)
+        if st.get("date_final_bilan") is None:
+            st["date_final_bilan"] = str(st.get("date_final") or "")[:10] or None
 
         def fms_ok(x):
             pct = (fiab.get((sid, x)) or {}).get("fiabilite_pct")
@@ -749,16 +767,13 @@ def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, 
         def enoc_ok(x):
             return enoc_reading(guards.get((sid, x)), refuels.get((sid, x)), gfiles.get((sid, x))).get("litres") is not None
 
-        if fms_ok(d) or enoc_ok(d):
-            continue
         d0 = _day(st.get("date_initial"))
-        for k in sorted((k for k in range(-n, n + 1) if k), key=lambda k: (abs(k), k > 0)):
-            x = d + timedelta(days=k)
-            if (d0 is None or x > d0) and enoc_ok(x):
-                st["date_final"] = x.isoformat()
-                st["date_final_sans_releve"] = False
-                st["date_final_decalee"] = {"date_bilan": d.isoformat(), "jours": k}
-                break
+        x = next((x for x in _final_window(r, lines) if (d0 is None or x > d0) and (fms_ok(x) or enoc_ok(x))), None)
+        st["date_final"] = (x or D).isoformat()
+        st["date_final_sans_releve"] = x is None
+        st.pop("date_final_decalee", None)
+        if x is not None and x != D:
+            st["date_final_decalee"] = {"date_cible": D.isoformat(), "jours": (x - D).days}
 
 
 def missing_pairs(pairs) -> set:
@@ -2193,6 +2208,13 @@ ALERTE_CONFORME, ALERTE_ECART = "Conforme", "En écart"
 ALERTE_VAR_NEGATIVE = "Variation négative"
 
 
+def _interval_days(r: dict) -> int | None:
+    """Jours entre le relevé de début et le relevé de fin retenus (dates des blocs de stock) ; une date absente : None."""
+    a = _day((r.get("stock_initial_sources") or {}).get("date"))
+    b = _day((r.get("stock_final_sources") or {}).get("date"))
+    return (b - a).days if a and b else None
+
+
 def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     """Ligne enrichie → bloc « analyse_variation » :
       - conso_theorique_retenue_l : Estimation Conso Fuel Théorique retenue (bloc ESTIMATION) ;
@@ -2211,8 +2233,13 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     ini, fin = f((r.get("stock_initial_sources") or {}).get("retenue_l")), f((r.get("stock_final_sources") or {}).get("retenue_l"))
     theo = f(e.get("conso_retenue_l"))
     theo_motif = None if theo is not None else (e.get("conso_retenue_motif") or "Consommation théorique n.d.")
+    nj = _interval_days(r)
+    jmin, jmax = interval_bounds()
     if ini is None or fin is None:
         var, var_motif = None, " et ".join(m for m, v in (("stock initial retenu n.d.", ini), ("stock final retenu n.d.", fin)) if v is None)
+    elif _app_month(r) and not _custom(r) and nj is not None and not jmin <= nj <= jmax:
+        # R-10 (spec v1.2) : intervalle hors [10 ; 45] j → prorata non fiable, variation non validable
+        var, var_motif = None, f"SE-02 : intervalle de {nj} j entre les relevés de début et de fin, hors [{jmin} ; {jmax}] j (R-10)"
     elif rv.get("source") != "ENOC":
         var, var_motif = None, "mouvements ENOC non lus (dates de relevé absentes du fichier)"
     elif any(rv.get(k) is None for k in RAV_PERTES_CALCUL):

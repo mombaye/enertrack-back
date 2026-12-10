@@ -1170,12 +1170,13 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
 
         rows = self._rows()
         Obs.objects.filter(source_type="CLOSING").delete()                  # pas de fichier de clôture ce mois-là
+        # relevé de fin choisi par R-08 (spec v1.2, 10/12/2026) : le plus proche du 31/10, entre le 16/10 et le 01/11
         rows[0]["stock"]["date_initial"], rows[0]["stock"]["date_final"] = "2026-09-30", "2026-10-13"
-        docs = [{"site_id": "DKR_0001", "date_releve": "2026-10-13T09:00:00", "tanks": [{"level_liters": 610, "level_cm": 55}]}]
+        docs = [{"site_id": "DKR_0001", "date_releve": "2026-10-30T09:00:00", "tanks": [{"level_liters": 610, "level_cm": 55}]}]
         with override_settings(FUEL_APP_STOCK_START="2026-10-01"):
-            self._enrich(rows, docs, sf={("DKR_0001", date(2026, 10, 13)): {"niveau_l": 600.0, "index_h": 1520.0}})
+            self._enrich(rows, docs, sf={("DKR_0001", date(2026, 10, 30)): {"niveau_l": 600.0, "index_h": 1520.0}})
         f, rv = rows[0]["stock_final_sources"], rows[0]["ravitaillement"]
-        self.assertEqual((f["date"], f["gardiennage_l"], f["fms_l"]), ("2026-10-13", 610.0, 600.0))
+        self.assertEqual((f["date"], f["gardiennage_l"], f["fms_l"]), ("2026-10-30", 610.0, 600.0))
         self.assertEqual(rv["pertes_source"], S.PERTES_SRC_ENOC_APP)
         self.assertEqual((rv["vole_retenu_l"], rv["vidange_retenu_l"]), (rv["vole_l"], rv["fuite_l"]))
         self.assertEqual(S.missing_fact_days({timezone.localdate(), timezone.localdate() + timedelta(days=2)}), [])
@@ -1203,7 +1204,7 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         x = rows[0]["stock_initial_sources"]
         self.assertEqual((x["terrain_l"], x["retenue_l"], x["source"]), (400.0, 380.0, S.SRC_GUARD))
 
-    def _nov_final(self, guard_days=(), fms=None, pct=None):
+    def _nov_final(self, guard_days=(), fms=None, pct=None, date_initial="2026-10-31"):
         """Ligne de novembre sans fichier de clôture (date finale du bilan : 30/11), relevés de gardien ENOC aux jours donnés,
         niveau Fuel Sensor `fms` le 30/11 avec fiabilité calculée `pct` (aucun statut « Fiabilité capteurs » importé)."""
         from datetime import date
@@ -1213,7 +1214,8 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
 
         rows = self._rows()
         rows[0]["periode"]["debut"] = "2026-11-01"
-        rows[0]["stock"].update(date_initial="2026-10-31", date_final="2026-11-30", date_final_sans_releve=True, source_initial=None,
+        rows[0]["periode"]["fin"] = "2026-11-30"
+        rows[0]["stock"].update(date_initial=date_initial, date_final="2026-11-30", date_final_sans_releve=True, source_initial=None,
                                 initial_l=None, bilan_id=None)   # pas de ligne de fichier de clôture pour novembre
         d = date(2026, 11, 30)
         docs = [{"site_id": "DKR_0001", "date_releve": f"{x.isoformat()}T17:00:00", "tanks": [{"level_liters": l, "level_cm": 40}]}
@@ -1230,14 +1232,14 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         r = self._nov_final(fms=620.0, pct=95.0)
         f = r["stock_final_sources"]
         self.assertEqual((f["date"], f["retenue_l"], f["source"], f["retenue_motif"]), ("2026-11-30", 620.0, S.SRC_FMS, None))
+        self.assertEqual(r["ravitaillement"]["date_finale_source"], "RELEVE")
         f = self._nov_final(fms=620.0, pct=85.0)["stock_final_sources"]   # < 90 %, aucun relevé ENOC : n.d. motivé
         self.assertEqual((f["retenue_l"], f["source"]), (None, None))
         self.assertIn("85 % < 90 %", f["fms_ecarte_motif"])
-        self.assertEqual(r["ravitaillement"]["date_finale_source"], "CALCULEE")
 
-    def test_stock_final_automatique_enoc_le_plus_proche(self):
-        """10/12/2026 : Fuel Sensor < 90 % écarté ; relevé ENOC le plus proche à ± 3 j → la date finale devient celle du relevé
-        (à égalité, celui d'avant) ; au-delà de 3 j : n.d. avec la raison."""
+    def test_r08_releve_de_fin_le_plus_proche_du_dernier_jour(self):
+        """Spec v1.2 R-08 : relevé admis le plus proche du 30/11 entre le 15/11 et le 01/12 ; à distance égale, celui du mois ;
+        sa date devient la Date de Relevé Finale. Rien dans la fenêtre : 30/11, n.d. avec la raison."""
         from datetime import date
 
         from fuel_tracking.services import stock_initial_sources as S
@@ -1246,14 +1248,28 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         f = r["stock_final_sources"]
         self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-11-28", 510.0, S.SRC_GUARD))
         self.assertEqual((r["ravitaillement"]["date_finale_fichier"], r["ravitaillement"]["date_finale_source"]), ("2026-11-28", "DECALEE"))
-        self.assertEqual(f["date_decalee"], {"date_bilan": "2026-11-30", "jours": -2})
+        self.assertEqual(f["date_decalee"], {"date_cible": "2026-11-30", "jours": -2})
         r = self._nov_final(guard_days=[(date(2026, 11, 28), 510), (date(2026, 12, 1), 470)])
         self.assertEqual((r["stock_final_sources"]["date"], r["stock_final_sources"]["retenue_l"]), ("2026-12-01", 470.0))
-        r = self._nov_final(guard_days=[(date(2026, 11, 26), 530)])
+        r = self._nov_final(guard_days=[(date(2026, 11, 29), 500), (date(2026, 12, 1), 470)])   # égalité : dans le mois
+        self.assertEqual(r["stock_final_sources"]["date"], "2026-11-29")
+        r = self._nov_final(guard_days=[(date(2026, 11, 16), 530)])                            # J−14 : dans la fenêtre
+        self.assertEqual((r["stock_final_sources"]["date"], r["stock_final_sources"]["retenue_l"]), ("2026-11-16", 530.0))
+        r = self._nov_final(guard_days=[(date(2026, 11, 14), 530), (date(2026, 12, 2), 480)])  # hors fenêtre des deux côtés
         f = r["stock_final_sources"]
         self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-11-30", None, None))
-        self.assertIn("du 27/11/2026 au 03/12/2026", f["retenue_motif"])
+        self.assertIn("du 15/11/2026 au 01/12/2026", f["retenue_motif"])
         self.assertEqual(r["ravitaillement"]["date_finale_source"], "CALCULEE")
+
+    def test_r10_intervalle_hors_10_45_jours(self):
+        """Spec v1.2 R-10 : relevés de début et de fin à moins de 10 jours → variation non validable (SE-02)."""
+        from datetime import date
+
+        r = self._nov_final(guard_days=[(date(2026, 11, 25), 400), (date(2026, 11, 30), 300)], date_initial="2026-11-25")
+        self.assertEqual((r["stock_initial_sources"]["retenue_l"], r["stock_final_sources"]["retenue_l"]), (400.0, 300.0))
+        v = r["analyse_variation"]
+        self.assertIsNone(v["variation_l"])
+        self.assertIn("SE-02", v["variation_motif"])
 
     def test_mois_sans_fichier_de_cloture_releve_societe_de_gardiennage(self):
         """09/12/2026 : sans relevé ENOC ce jour-là, la colonne « Société de gardiennage » lit le fichier Loliforce / SCSS
@@ -1267,7 +1283,7 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         Obs.objects.filter(source_type="CLOSING").delete()
         rows[0]["stock"]["date_initial"], rows[0]["stock"]["date_final"] = "2026-09-30", "2026-10-13"
         Obs.objects.create(source_type="LOLIFORCE", source_event_id="F:test", site_id="DKR_0001", tank_id="1",
-                           observation_datetime=timezone.make_aware(datetime(2026, 10, 13)), level_raw="12 cm", level_value=12,
+                           observation_datetime=timezone.make_aware(datetime(2026, 10, 30)),   # dans la fenêtre R-08 level_raw="12 cm", level_value=12,
                            level_unit="CM", level_liters=590, hour_meter=1515.5, conversion_method="TANK_CURVE",
                            conversion_status="VALID", validation_status="PENDING", source_reference="Loliforce.xlsx · KOLDA · ligne 9")
         with override_settings(FUEL_APP_STOCK_START="2026-10-01"):
