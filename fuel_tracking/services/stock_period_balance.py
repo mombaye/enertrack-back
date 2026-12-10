@@ -333,7 +333,10 @@ def target_final_day(start, end, previous: dict | None) -> date:
     d_ini_prev = _day(datetime.fromisoformat(ini_iso)) if ini_iso else None
     d_fin_prev = _day(fin_dt) if fin_dt else None
     if d_ini_prev and d_fin_prev and d_fin_prev > d_ini_prev:
-        return d_fin_prev + (d_fin_prev - d_ini_prev)
+        d = d_fin_prev + (d_fin_prev - d_ini_prev)
+        # mois précédent court (ex. 02/10 → 16/10) : la date calculée tombe avant le début de la période → fin de période (10/12/2026)
+        if d >= _day(start):
+            return d
     return _day(end)
 
 

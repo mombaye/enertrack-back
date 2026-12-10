@@ -172,7 +172,8 @@ class MvpStockOriginTests(MvpBase):
         self.compute(start=prev_start, end=prev_end)
         old = self.start - timedelta(days=17)
         FB.objects.filter(site_id="DKR_0001", stock_final_l__isnull=False).update(date_stock_final=old)
-        self.enoc_level(300, self._target())
+        # date calculée (old + 2 j) avant le début de la période → Date de Relevé Finale = fin de période (10/12/2026)
+        self.enoc_level(300, self.end - timedelta(hours=1))
         with override_settings(FUEL_APP_STOCK_START=self.start.date().isoformat()):
             r = self.compute()["DKR_0001"]
         self.assertEqual((r["source_stock_initial"], float(r["stock_initial_l"]), r["date_stock_initial"]), ("APP", 500.0, old))
@@ -195,6 +196,21 @@ class MvpStockOriginTests(MvpBase):
         self.assertNotEqual(r["source_stock_initial"], "APP")
         self.assertIsNone(r["stock_initial_l"])
         self.assertGreaterEqual(r["periode_effective_fin"], self.start)
+
+    def test_date_finale_calculee_jamais_avant_le_debut(self):
+        """10/12/2026 : mois précédent court (relevés du 02/10 au 16/10) → 16/10 + 14 j = 30/10, avant le début de novembre :
+        Date de Relevé Finale = fin de période."""
+        from datetime import date
+
+        from fuel_tracking.services.stock_period_balance import target_final_day
+
+        start, end = timezone.make_aware(datetime(2026, 11, 1)), timezone.make_aware(datetime(2026, 11, 30, 23, 59, 59))
+        prev = {"observation_datetime": timezone.make_aware(datetime(2026, 10, 16)),
+                "source_context": {"releve_initial_precedent": "2026-10-02T00:00:00+00:00"}}
+        self.assertEqual(target_final_day(start, end, prev), date(2026, 11, 30))
+        prev["observation_datetime"] = timezone.make_aware(datetime(2026, 10, 31))
+        prev["source_context"]["releve_initial_precedent"] = "2026-09-30T00:00:00+00:00"
+        self.assertEqual(target_final_day(start, end, prev), date(2026, 12, 1))
 
     def test_app_period_without_previous_balance_falls_back_on_closing_with_reserve(self):
         self.closing_initial(600, self.start - timedelta(hours=6))
