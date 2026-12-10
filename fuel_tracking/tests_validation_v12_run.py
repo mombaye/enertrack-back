@@ -163,3 +163,57 @@ class GuardFileMappingTests(TestCase):
         f = V.Flags()
         self.assertEqual(V.admit_readings({"tank_id": "T"}, [r], V.params(), f, False), [])
         self.assertIn("DQ-06", {x["code"] for x in f})
+
+
+class DerogationNovembreTests(TestCase):
+    """Dérogations du 10/12/2026, limitées aux mois de PARAM_DEROGATIONS_MOIS (novembre 2026 par défaut)."""
+
+    def _ge(self, mois_days, kwh=6000.0, ge5=None):
+        J = {}
+        for i, d in enumerate(mois_days):
+            J[d] = {"index_h": 1000 + 5 * i, "index_fige": False, "dg_on_h": None, "kwh": kwh / (len(mois_days) - 1) if i else None,
+                    "ge5_median_kw": ge5}
+        return {"genset_id": "GE1", "model": TEST30, "journalier": J}
+
+    def _days(self, y, m0, d0, n):
+        from datetime import timedelta
+        return [(date(y, m0, d0) + timedelta(days=i)).isoformat() for i in range(n)]
+
+    def test_charge_kwh_heures_retenues_en_novembre(self):
+        ge = self._ge(self._days(2026, 10, 31, 31))   # index +150 h sur 30 j, 6 000 kWh → 40 kW ... borné
+        ge["journalier"] = {k: {**v, "kwh": (2160.0 / 30 if v["kwh"] is not None else None)} for k, v in ge["journalier"].items()}
+        r = V.evaluate_site(site(280, ges=[ge]))
+        g = r["gensets"][0]
+        self.assertEqual(g["charge_methode"], "KWH_HEURES_RETENUES")
+        self.assertAlmostEqual(g["tau"], 14.4 / 24, places=3)   # 2 160 kWh ÷ 150 h = 14,4 kW
+        self.assertIn("LD-03", {f["code"] for f in r["flags"]})
+
+    def test_pas_de_derogation_en_octobre(self):
+        ge = self._ge(self._days(2026, 9, 30, 32))
+        r = V.evaluate_site(site(280, ges=[ge], mois="2026-10-01", t0=datetime(2026, 9, 30, 18), t1=datetime(2026, 10, 31, 18)))
+        self.assertIn("LD-02", {f["code"] for f in r["flags"]})
+        self.assertIsNone(r["gensets"][0]["tau"])
+
+    def test_mediane_5min_en_dernier_recours_confiance_b_max(self):
+        ge = self._ge(self._days(2026, 10, 31, 31), ge5=14.4)
+        ge["journalier"] = {k: {**v, "kwh": None} for k, v in ge["journalier"].items()}
+        r = V.evaluate_site(site(280, ges=[ge]))
+        self.assertEqual(r["gensets"][0]["charge_methode"], "GE5_MEDIANE")
+        self.assertIn("LD-04", {f["code"] for f in r["flags"]})
+        self.assertNotEqual(r["confiance"], "A")
+
+    def test_sonde_sans_releve_manuel_admise_en_novembre_seulement(self):
+        facts = {"S1": {date(2026, 11, 30): {"fms_level_l": 500.0}}}
+        fiab = {("S1", date(2026, 11, 30)): {"fiabilite_pct": 95.0}}
+        with mock.patch("fuel_tracking.services.stock_initial_sources._fms_reliabilities", return_value=(fiab, None)):
+            nov, _ = I.sensor_readings({"S1"}, date(2026, 11, 15), date(2026, 12, 1), facts, {}, {}, V.params(), True, date(2026, 11, 1))
+            oct_, _ = I.sensor_readings({"S1"}, date(2026, 11, 15), date(2026, 12, 1), facts, {}, {}, V.params(), True, date(2026, 10, 1))
+        self.assertTrue(nov["S1"][0]["sonde_fiable"] and nov["S1"][0]["sonde_sans_concordance"])
+        self.assertFalse(oct_["S1"][0]["sonde_fiable"])
+
+    def test_parametre_mois_de_derogation(self):
+        U = get_user_model()
+        u = U.objects.create_user(username="d2", email="d2@test.local", password="x")
+        R.set_param("PARAM_DEROGATIONS_MOIS", ["2026-11", "2026-12"], u)
+        with self.assertRaises(ValueError):
+            R.set_param("PARAM_DEROGATIONS_MOIS", ["novembre"], u)

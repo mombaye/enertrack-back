@@ -51,6 +51,11 @@ DEFAULT_PARAMS: dict = {
     "PARAM_SENSOR_MAX_GAP_H": 24,
     "PARAM_LOCK_DAY": 3,
     "PARAM_LOCK_TIME": "12:00",
+    # Dérogations décidées le 10/12/2026 en attendant le Fuel Manager, limitées aux mois listés (AAAA-MM) :
+    #  - charge GE = kWh GE de l'intervalle ÷ heures retenues si les heures DG ON manquent, sinon médiane 5 min (confiance ≤ B) ;
+    #  - sonde fiable admise sans relevé manuel des 30 jours précédents (R-12 d non vérifiable, confiance ≤ B).
+    "PARAM_DEROGATIONS_MOIS": ["2026-11"],
+    "PARAM_KWH_COUVERTURE_MIN": 0.9,
 }
 PARAM_UNITS = {"PARAM_TOL_ABS_L": "L", "PARAM_HOURS_AGREE_ABS_H": "h", "PARAM_AGING_START_Y": "ans", "PARAM_AGING_RATE_Y": "/an",
                "PARAM_M1_ABS_L": "L", "PARAM_INTERVAL_MIN_D": "j", "PARAM_INTERVAL_MAX_D": "j", "PARAM_START_WINDOW": "j",
@@ -91,6 +96,8 @@ FLAGS = {
     "HR-06": (MAJEUR, EDESK, "Sources d'heures discordantes : vérifier sur site"),
     "LD-01": (MAJEUR, EDESK, "Taux de charge hors bornes : vérifier puissance et modèle de GE"),
     "LD-02": (INFO, EDESK, "Pas de mesure de charge : théorique non calculable"),
+    "LD-03": (INFO, EDESK, "Charge = kWh GE ÷ heures retenues (heures DG ON absentes) — dérogation du mois"),
+    "LD-04": (INFO, EDESK, "Charge = médiane 5 min de la puissance GE (pas une moyenne) — dérogation du mois, confiance ≤ B"),
     "CP-01": (BLOQUANT, EDESK, "Compléter le modèle de GE (GENSET DB, points 50 / 75 / 100 %)"),
     "RP-01": (BLOQUANT, EDESK, "Aucune référence pour le repli M-1 : corriger les heures, la charge ou le modèle"),
     "RP-02": (MAJEUR, EDESK, "Validé par repli deux mois de suite : corriger la cause (heures, charge, modèle)"),
@@ -487,11 +494,19 @@ def hours_from_daily(ge: dict, d0: date, d1: date, c0=None, c1=None) -> dict:
         out["P2_REDRESSEUR"] = {"heures": sum(h for h, _ in rh), "couverture": min(1.0, sum(n for _, n in rh) / (288 * nj))}
     if c0 is not None and c1 is not None:
         out["P4_TERRAIN"] = {"index_debut_h": c0, "index_fin_h": c1, "couverture": 1.0}
+    kwh_days = [J[d]["kwh"] for d in days if (J.get(d) or {}).get("kwh") is not None]
+    ge5 = [J[d]["ge5_median_kw"] for d in days if (J.get(d) or {}).get("ge5_median_kw") is not None]
     kwh = [(J[d]["kwh"], J[d]["dg_on_h"]) for d in days
            if (J.get(d) or {}).get("kwh") is not None and 0 < ((J.get(d) or {}).get("dg_on_h") or 0) <= 24]
     pmoy = sum(k for k, _ in kwh) / sum(h for _, h in kwh) if kwh else None
     return {"heures": out, "p_moy_kw": pmoy, "p_moy_jours": len(kwh),
+            "kwh_total": sum(kwh_days) if kwh_days else None, "kwh_couverture": len(kwh_days) / nj if nj else None,
+            "ge5_median_kw": median(ge5) if ge5 else None,
             "index_fige": bool(i0.get("index_fige") or i1.get("index_fige"))}
+
+
+def derogation(mois, p: dict) -> bool:
+    return mois is not None and _day(mois).strftime("%Y-%m") in (p.get("PARAM_DEROGATIONS_MOIS") or [])
 
 
 def theo_genset(ge: dict, jours: int, p: dict, flags: Flags, mois: date | None = None) -> dict:
@@ -513,6 +528,16 @@ def theo_genset(ge: dict, jours: int, p: dict, flags: Flags, mois: date | None =
         flags.add("CP-01", f"GE {gid} : modèle {model.get('modele') or 'inconnu'} absent de GENSET DB ou points 50/75/100 % manquants.", gid)
         return out
     pmoy = ge.get("p_moy_kw")
+    charge = "KWH_DG_ON" if pmoy is not None else None
+    if pmoy is None and derogation(mois, p):
+        hc = (hrs["heures_min"] + hrs["heures_max"]) / 2
+        if ge.get("kwh_total") is not None and (ge.get("kwh_couverture") or 0) >= p["PARAM_KWH_COUVERTURE_MIN"] and hc > 0:
+            pmoy, charge = ge["kwh_total"] / hc, "KWH_HEURES_RETENUES"
+            flags.add("LD-03", f"GE {gid} : charge {pmoy:.2f} kW = {ge['kwh_total']:.0f} kWh ÷ {hc:.0f} h retenues (heures DG ON absentes).", gid)
+        elif ge.get("ge5_median_kw") is not None:
+            pmoy, charge = ge["ge5_median_kw"], "GE5_MEDIANE"
+            flags.add("LD-04", f"GE {gid} : charge {pmoy:.2f} kW = médiane 5 min de la puissance GE (kWh insuffisants).", gid)
+    out["charge_methode"] = charge
     kva, cos = model.get("kva") or ge.get("kva_nominal"), ge.get("cos_phi") or model.get("cos_phi") or 0.8
     if pmoy is None or not kva:
         flags.add("LD-02", f"GE {gid} : pas de mesure de charge GE en marche.", gid)
@@ -615,12 +640,18 @@ def project_start_of_month(stock_debut: float, d_debut: date, first: date, conso
     return stock_debut - ent + sor + conso_jour * (d_debut - eve).days
 
 
-def confidence(stocks_methodes: list[str], hours: list[dict], taus: list, majeurs: bool, repli: bool, force: bool) -> str:
-    """§11.4 : A / B / C."""
+WEAK_METHODES = ("RELEVE_LITRES", "RELEVE_CM_CUVE_NON_VALIDEE", "SONDE_SANS_CONCORDANCE")
+
+
+def confidence(stocks_methodes: list[str], hours: list[dict], taus: list, majeurs: bool, repli: bool, force: bool,
+               charges: list | None = None) -> str:
+    """§11.4 : A / B / C (+ dérogations : sonde sans concordance R-12 d, charge en médiane 5 min = faiblesses)."""
     if repli or force:
         return "C"
     weak = 0
-    if any(m in ("RELEVE_LITRES", "RELEVE_CM_CUVE_NON_VALIDEE") for m in stocks_methodes):
+    if any(m in WEAK_METHODES for m in stocks_methodes):
+        weak += 1
+    if any(c == "GE5_MEDIANE" for c in charges or []):
         weak += 1
     if any(h.get("source_unique") or h.get("regle") in (2, 5) for h in hours):
         weak += 1
@@ -693,6 +724,7 @@ def evaluate_site(inp: dict, p: dict | None = None) -> dict:
                source_stock={"debut": [s0.get("source_system") for s0, _, _ in sel.values()],
                              "fin": [s1.get("source_system") for _, s1, _ in sel.values()],
                              "methodes": sorted({x["methode"] + ("_CUVE_NON_VALIDEE" if x.get("conversion_reserve") else "")
+                                                 + ("_SANS_CONCORDANCE" if x.get("sonde_sans_concordance") else "")
                                                  for pair in sel.values() for x in pair[:2]})})
     if not p["PARAM_INTERVAL_MIN_D"] <= nj <= p["PARAM_INTERVAL_MAX_D"]:
         flags.add("SE-02", f"Intervalle de {nj} j entre relevés, hors [{p['PARAM_INTERVAL_MIN_D']} ; {p['PARAM_INTERVAL_MAX_D']}] j.")
@@ -730,6 +762,7 @@ def evaluate_site(inp: dict, p: dict | None = None) -> dict:
             g["heures"] = hd["heures"]
             if g.get("p_moy_kw") is None:
                 g["p_moy_kw"] = hd["p_moy_kw"]
+            g.update(kwh_total=hd["kwh_total"], kwh_couverture=hd["kwh_couverture"], ge5_median_kw=hd["ge5_median_kw"])
     ges = [theo_genset(g, nj, p, flags, first) for g in gensets]
     theo_ok = bool(ges) and all(g["theo"] for g in ges)
     res["gensets"] = [{k: v for k, v in g.items() if k != "theo"} | {"theo": {k: _r(v) for k, v in (g["theo"] or {}).items()} or None}
@@ -838,7 +871,8 @@ def _finish(res: dict, inp: dict, p: dict, flags: Flags, ges, first: date, D: da
         methodes = (res.get("source_stock") or {}).get("methodes") or []
         majeurs = any(f["gravite"] == MAJEUR for f in flags if f["code"] not in NO_CAP)
         res["confiance"] = confidence(methodes, [g["heures"] for g in (ges or [])], [g["tau"] for g in (ges or [])], majeurs,
-                                      res.get("methode_reference") == "REPLI_M1", bool(res.get("force")))
+                                      res.get("methode_reference") == "REPLI_M1", bool(res.get("force")),
+                                      [g.get("charge_methode") for g in (ges or [])])
     res["flags"] = list(flags)
     return res
 

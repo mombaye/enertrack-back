@@ -174,8 +174,8 @@ def guard_file_level_readings(sites: set[str], lo: date, hi: date) -> dict:
     return out
 
 
-def sensor_readings(sites: set[str], lo: date, hi: date, facts: dict, manual: dict, caps: dict, p: dict, fetch: bool = True
-                    ) -> tuple[dict, str | None]:
+def sensor_readings(sites: set[str], lo: date, hi: date, facts: dict, manual: dict, caps: dict, p: dict, fetch: bool = True,
+                    month: date | None = None) -> tuple[dict, str | None]:
     """site → [relevé SONDE] : dernier niveau valide du jour (VW_FUEL_REPORT), fiable selon R-12 :
     (a) mesure du jour ; (b)(c) fiabilité Fuel Sensor sur 30 j ≥ seuil (statut OK, couverture, pas de pic ni de saut sans
     remplissage) ; (d) concordance avec le dernier relevé manuel des 30 jours précédents à max(ABS ; REL × capacité) près."""
@@ -189,14 +189,17 @@ def sensor_readings(sites: set[str], lo: date, hi: date, facts: dict, manual: di
         lvl = facts[s][d]["fms_level_l"]
         f = fiab.get((s, d)) or {}
         pct = f.get("fiabilite_pct")
-        ok, motif = True, None
+        ok, motif, sans_concordance = True, None, False
         if pct is None or pct < seuil:
             ok, motif = False, f"fiabilité Fuel Sensor {pct if pct is not None else 'n.d.'} % < {seuil:g} % (critères b, c)"
         else:
             ts = datetime.combine(d, datetime.max.time()).replace(microsecond=0)
             prev = [r for r in manual.get(s, []) if ts - timedelta(days=30) <= r["ts"] <= ts and r.get("litres_declares") is not None
                     and r["methode"] in ("RELEVE_CM", "RELEVE_LITRES")]
-            if not prev:
+            if not prev and V.derogation(month, p):
+                sans_concordance, motif = True, ("(d) non vérifiable : aucun relevé manuel des 30 derniers jours — sonde admise "
+                                                 "par dérogation du mois, confiance ≤ B")
+            elif not prev:
                 ok, motif = False, "(d) aucun relevé manuel des 30 derniers jours pour vérifier la concordance"
             else:
                 last = max(prev, key=lambda r: r["ts"])
@@ -207,6 +210,7 @@ def sensor_readings(sites: set[str], lo: date, hi: date, facts: dict, manual: di
         out.setdefault(s, []).append({
             "reading_id": f"FMS-{s}-{d.isoformat()}", "ts": datetime.combine(d, datetime.max.time()).replace(microsecond=0),
             "methode": "SONDE", "litres_declares": lvl, "role": "SONDE", "source_system": "SNOWFLAKE", "sonde_fiable": ok,
+            "sonde_sans_concordance": sans_concordance,
             "sonde_motif": motif, "fiabilite_pct": pct})
     return out, err
 
@@ -219,7 +223,7 @@ def daily_facts(sites: set[str], lo: date, hi: date) -> dict:
     acc: dict = {}
     for row in (F.objects.filter(site_id__in=sites, date__gte=lo, date__lte=hi)
                 .values_list("site_id", "date", "dg_total_running_h", "dg_on_runtime_h", "dg_production_kwh", "rectifier_active_slots",
-                             "rectifier_slots", "fms_level_l")):
+                             "rectifier_slots", "fms_level_l", "ge5_median_kw")):
         sid, d, *vals = row
         cur = acc.setdefault(sid, {}).setdefault(d, [set() for _ in vals])
         for i, v in enumerate(vals):
@@ -229,10 +233,11 @@ def daily_facts(sites: set[str], lo: date, hi: date) -> dict:
     for sid, days in acc.items():
         for d, sets in days.items():
             one = [next(iter(x)) if len(x) == 1 else None for x in sets]
-            idx, dg, kwh, ract, rslots, lvl = one
+            idx, dg, kwh, ract, rslots, lvl, ge5 = one
             out.setdefault(sid, {})[d] = {
                 "index_h": idx, "dg_on_h": dg if dg is not None and 0 <= dg <= 24 else None, "kwh": kwh,
-                "rect_h": ract * 5 / 60 if ract is not None else None, "rect_slots": rslots, "fms_level_l": lvl}
+                "rect_h": ract * 5 / 60 if ract is not None else None, "rect_slots": rslots, "fms_level_l": lvl,
+                "ge5_median_kw": ge5}
     return out
 
 
@@ -418,7 +423,7 @@ def build_inputs(month: date, sites: set[str] | None = None, p: dict | None = No
     frozen = panel_frozen(sites, lo, hi)
     caps = capacities(sites)
     manual = {s: guards.get(s, []) + refuels.get(s, []) + files.get(s, []) for s in sites}
-    sensors, err = sensor_readings(sites, lo, hi, facts, manual, caps, p, fetch)
+    sensors, err = sensor_readings(sites, lo, hi, facts, manual, caps, p, fetch, first)
     if err:
         errors.append(err)
     moves = movements(sites, lo - timedelta(days=1), hi)

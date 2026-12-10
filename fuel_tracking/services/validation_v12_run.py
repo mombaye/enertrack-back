@@ -60,7 +60,12 @@ def set_param(code: str, valeur, user, commentaire: str = "") -> dict:
     if code not in V.DEFAULT_PARAMS:
         raise ValueError(f"Paramètre inconnu : {code}")
     ref = V.DEFAULT_PARAMS[code]
-    if isinstance(ref, list):
+    if isinstance(ref, list) and all(isinstance(x, str) for x in ref):
+        import re
+
+        if not (isinstance(valeur, list) and all(isinstance(x, str) and re.fullmatch(r"\d{4}-\d{2}", x) for x in valeur)):
+            raise ValueError(f"{code} : liste de mois AAAA-MM attendue")
+    elif isinstance(ref, list):
         if not (isinstance(valeur, list) and len(valeur) == len(ref) and all(isinstance(x, (int, float)) for x in valeur)):
             raise ValueError(f"{code} : liste de {len(ref)} nombres attendue")
     elif isinstance(ref, str):
