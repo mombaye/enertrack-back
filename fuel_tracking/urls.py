@@ -40,6 +40,10 @@ from fuel_tracking.views_stock import (
     TankListView,
 )
 from fuel_tracking.views_comparison import ConsommationsExportView, ConsommationsPeriodesView, ConsommationsSanteView, ConsommationsEvolutionView, ConsommationsValeursView, ConsommationsView
+from fuel_tracking.views_validation import (
+    ValidationAuditView, ValidationExportView, ValidationForceView, ValidationLockView, ValidationParamsView, ValidationReplayView,
+    ValidationRunDetailView, ValidationRunsView, ValidationSiteView,
+)
 from fuel_tracking.views_cph import (
     CphAbaqueImportView,
     CphCurveApproveView,
@@ -130,4 +134,14 @@ urlpatterns = [
     path("cph/mappings/<int:pk>/unvalidate/", CphMappingUnvalidateView.as_view(), name="fuel-cph-mapping-unvalidate"),
     path("cph/curves/<str:curve_id>/approve/", CphCurveApproveView.as_view(), name="fuel-cph-curve-approve"),
     path("cph/curves/<str:curve_id>/revoke/", CphCurveRevokeView.as_view(), name="fuel-cph-curve-revoke"),
+
+    path("validation/runs/", ValidationRunsView.as_view(), name="fuel-validation-runs"),
+    path("validation/runs/<int:pk>/", ValidationRunDetailView.as_view(), name="fuel-validation-run"),
+    path("validation/runs/<int:pk>/sites/<str:site_id>/", ValidationSiteView.as_view(), name="fuel-validation-site"),
+    path("validation/runs/<int:pk>/sites/<str:site_id>/forcer/", ValidationForceView.as_view(), name="fuel-validation-forcer"),
+    path("validation/runs/<int:pk>/verrouiller/", ValidationLockView.as_view(), name="fuel-validation-verrouiller"),
+    path("validation/runs/<int:pk>/rejouer/", ValidationReplayView.as_view(), name="fuel-validation-rejouer"),
+    path("validation/runs/<int:pk>/export/", ValidationExportView.as_view(), name="fuel-validation-export"),
+    path("validation/parametres/", ValidationParamsView.as_view(), name="fuel-validation-parametres"),
+    path("validation/audit/", ValidationAuditView.as_view(), name="fuel-validation-audit"),
 ]

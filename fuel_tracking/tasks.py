@@ -363,3 +363,13 @@ def sync_fact_days(self, days: list):
         except Exception:
             logger.exception("[fuel_tracking] Échec de la synchro des faits du %s", d)
     return done
+
+
+@shared_task(bind=True, name="fuel_tracking.validation_conso_v12_run", soft_time_limit=40 * 60, time_limit=45 * 60)
+def validation_conso_v12_run(self, mois: str, username: str = "", sites=None):
+    """Run de validation v1.2 lancé depuis l'écran (spec §4, G9 : ≤ 30 min)."""
+    from fuel_tracking.services import validation_v12_run as R
+
+    y, m = map(int, mois.split("-"))
+    run = R.run_month(date(y, m, 1), username or "écran", sites or None)
+    return {"run_id": run.pk, "duree_s": run.duree_s}

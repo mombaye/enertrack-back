@@ -1908,3 +1908,140 @@ class FuelSiteTarget(models.Model):
         db_table = "fuel_site_target"
         indexes = [models.Index(fields=["site_id", "is_active"])]
         constraints = [models.UniqueConstraint(fields=["site_id"], condition=models.Q(is_active=True), name="uniq_fuel_site_target_active")]
+
+
+# ── Validation mensuelle des consommations (spécification Fuel Manager v1.2, §2, §3.3, §12) ─────────────────────────────
+class FuelValidationParameter(models.Model):
+    """config_parameters (§2) : une ligne par valeur, jamais modifiée ; un changement = une nouvelle ligne (R-54)."""
+
+    code = models.CharField(max_length=48, db_index=True)
+    valeur = models.JSONField()
+    unite = models.CharField(max_length=16, blank=True, default="")
+    valid_from = models.DateTimeField(auto_now_add=True)
+    changed_by = models.CharField(max_length=150, blank=True, default="")
+    commentaire = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "fuel_validation_parameter"
+        ordering = ("code", "-valid_from", "-id")
+
+
+class FuelValidationRun(models.Model):
+    """calc_run (§3.3) : un run = un mois, un pays, un jeu de paramètres figé et un instantané des entrées (R-01)."""
+
+    class Statut(models.TextChoices):
+        BROUILLON = "BROUILLON", "Brouillon"
+        VERROUILLE = "VERROUILLE", "Verrouillé"
+
+    mois = models.DateField(db_index=True)
+    pays = models.CharField(max_length=8, default="SN")
+    lance_par = models.CharField(max_length=150, blank=True, default="")
+    ts = models.DateTimeField(auto_now_add=True)
+    param_version = models.CharField(max_length=64)
+    params = models.JSONField(default=dict)
+    data_snapshot_id = models.CharField(max_length=64, help_text="Empreinte SHA-256 des entrées de tous les sites.")
+    statut = models.CharField(max_length=12, choices=Statut.choices, default=Statut.BROUILLON, db_index=True)
+    verrouille_le = models.DateTimeField(null=True, blank=True)
+    duree_s = models.FloatField(null=True, blank=True)
+    resume = models.JSONField(default=dict, blank=True, help_text="Couverture (§15.1), répartition des statuts et confiances, erreurs de lecture.")
+
+    class Meta:
+        db_table = "fuel_validation_run"
+        ordering = ("-ts",)
+
+
+class FuelValidationSiteResult(models.Model):
+    """site_month_result (§3.3). `entrees` = instantané exact des données lues (R-01, rejouable)."""
+
+    run = models.ForeignKey(FuelValidationRun, on_delete=models.CASCADE, related_name="resultats")
+    site_id = models.CharField(max_length=64, db_index=True)
+    mois = models.DateField()
+    zone = models.CharField(max_length=128, blank=True, default="")
+    statut = models.CharField(max_length=16, db_index=True)
+    statut_brut = models.CharField(max_length=16, blank=True, default="")
+    methode_reference = models.CharField(max_length=12, default="AUCUNE")
+    sens_ecart = models.CharField(max_length=4, null=True, blank=True)
+    confiance = models.CharField(max_length=1, null=True, blank=True)
+    reading_start_id = models.JSONField(default=list, blank=True)
+    reading_end_id = models.JSONField(default=list, blank=True)
+    ts_start = models.DateTimeField(null=True, blank=True)
+    ts_end = models.DateTimeField(null=True, blank=True)
+    nb_jours_intervalle = models.IntegerField(null=True, blank=True)
+    stock_start_l = models.FloatField(null=True, blank=True)
+    stock_end_l = models.FloatField(null=True, blank=True)
+    livraisons_l = models.FloatField(null=True, blank=True)
+    ajouts_l = models.FloatField(null=True, blank=True)
+    retraits_l = models.FloatField(null=True, blank=True)
+    vols_l = models.FloatField(null=True, blank=True)
+    pertes_l = models.FloatField(null=True, blank=True)
+    vs_l = models.FloatField(null=True, blank=True)
+    heures_min = models.FloatField(null=True, blank=True)
+    heures_max = models.FloatField(null=True, blank=True)
+    heures_sources_json = models.JSONField(default=list, blank=True)
+    tau = models.FloatField(null=True, blank=True)
+    cph_central = models.FloatField(null=True, blank=True)
+    cph_methode = models.CharField(max_length=8, null=True, blank=True)
+    theo_basse_l = models.FloatField(null=True, blank=True)
+    theo_centrale_l = models.FloatField(null=True, blank=True)
+    theo_haute_l = models.FloatField(null=True, blank=True)
+    tolerance_l = models.FloatField(null=True, blank=True)
+    ecart_hors_bande_l = models.FloatField(null=True, blank=True)
+    conso_jour_l = models.FloatField(null=True, blank=True)
+    conso_mois_prorata_l = models.FloatField(null=True, blank=True)
+    conso_mois_l = models.FloatField(null=True, blank=True)
+    stock_debut_mois_l = models.FloatField(null=True, blank=True)
+    stock_fin_mois_l = models.FloatField(null=True, blank=True)
+    ecart_bouclage_l = models.FloatField(null=True, blank=True)
+    finance_statut = models.CharField(max_length=8, blank=True, default="")
+    force = models.BooleanField(default=False)
+    force_par = models.CharField(max_length=150, blank=True, default="")
+    force_motif = models.TextField(blank=True, default="")
+    force_piece = models.CharField(max_length=500, blank=True, default="")
+    statut_avant_forcage = models.CharField(max_length=16, blank=True, default="")
+    detail = models.JSONField(default=dict, blank=True, help_text="Résultat complet du moteur (sources, GE, repli, Finance).")
+    entrees = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        db_table = "fuel_validation_site_result"
+        unique_together = (("run", "site_id"),)
+        ordering = ("site_id",)
+
+
+class FuelValidationFlag(models.Model):
+    """flag (§3.3, R-52) : gravité, rôle cible, action attendue ; objet_ref = ligne brute qui l'a déclenché."""
+
+    run = models.ForeignKey(FuelValidationRun, on_delete=models.CASCADE, related_name="drapeaux")
+    site_id = models.CharField(max_length=64, db_index=True)
+    code = models.CharField(max_length=16, db_index=True)
+    gravite = models.CharField(max_length=10, db_index=True)
+    message = models.TextField()
+    objet_ref = models.CharField(max_length=200, blank=True, default="")
+    action_attendue = models.CharField(max_length=300, blank=True, default="")
+    role_cible = models.CharField(max_length=40, blank=True, default="")
+
+    class Meta:
+        db_table = "fuel_validation_flag"
+        ordering = ("site_id", "id")
+
+
+class FuelValidationAudit(models.Model):
+    """Journal immuable (R-54) : runs, forçages, verrouillages, changements de paramètre (qui, quand, avant / après)."""
+
+    ts = models.DateTimeField(auto_now_add=True, db_index=True)
+    utilisateur = models.CharField(max_length=150, blank=True, default="")
+    action = models.CharField(max_length=24, db_index=True)
+    objet = models.CharField(max_length=200, blank=True, default="")
+    avant = models.JSONField(null=True, blank=True)
+    apres = models.JSONField(null=True, blank=True)
+
+    class Meta:
+        db_table = "fuel_validation_audit"
+        ordering = ("-ts",)
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValueError("Journal d'audit immuable : aucune modification.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("Journal d'audit immuable : aucune suppression.")
