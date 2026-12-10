@@ -1170,6 +1170,58 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         x = rows[0]["stock_initial_sources"]
         self.assertEqual((x["terrain_l"], x["retenue_l"], x["source"]), (400.0, 380.0, S.SRC_GUARD))
 
+    def _nov_final(self, guard_days=(), fms=None, pct=None):
+        """Ligne de novembre sans fichier de clôture (date finale du bilan : 30/11), relevés de gardien ENOC aux jours donnés,
+        niveau Fuel Sensor `fms` le 30/11 avec fiabilité calculée `pct` (aucun statut « Fiabilité capteurs » importé)."""
+        from datetime import date
+        from unittest import mock
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        rows = self._rows()
+        rows[0]["periode"]["debut"] = "2026-11-01"
+        rows[0]["stock"].update(date_initial="2026-10-31", date_final="2026-11-30", date_final_sans_releve=True, source_initial=None,
+                                initial_l=None, bilan_id=None)   # pas de ligne de fichier de clôture pour novembre
+        d = date(2026, 11, 30)
+        docs = [{"site_id": "DKR_0001", "date_releve": f"{x.isoformat()}T17:00:00", "tanks": [{"level_liters": l, "level_cm": 40}]}
+                for x, l in guard_days]
+        fiab = ({("DKR_0001", d): {"fiabilite_pct": pct}} if pct is not None else {}, None)
+        with override_settings(FUEL_APP_STOCK_START="2026-11-01"), mock.patch.object(S, "_fms_reliabilities", return_value=fiab):
+            self._enrich(rows, docs, sf={("DKR_0001", d): {"niveau_l": fms, "index_h": None}} if fms is not None else {})
+        return rows[0]
+
+    def test_stock_final_automatique_fuel_sensor_fiabilite_calculee(self):
+        """10/12/2026 : novembre, Fuel Sensor retenu si sa fiabilité calculée ≥ 90 %, sans statut « Fiabilité capteurs »."""
+        from fuel_tracking.services import stock_initial_sources as S
+
+        r = self._nov_final(fms=620.0, pct=95.0)
+        f = r["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"], f["retenue_motif"]), ("2026-11-30", 620.0, S.SRC_FMS, None))
+        f = self._nov_final(fms=620.0, pct=85.0)["stock_final_sources"]   # < 90 %, aucun relevé ENOC : n.d. motivé
+        self.assertEqual((f["retenue_l"], f["source"]), (None, None))
+        self.assertIn("85 % < 90 %", f["fms_ecarte_motif"])
+        self.assertEqual(r["ravitaillement"]["date_finale_source"], "CALCULEE")
+
+    def test_stock_final_automatique_enoc_le_plus_proche(self):
+        """10/12/2026 : Fuel Sensor < 90 % écarté ; relevé ENOC le plus proche à ± 3 j → la date finale devient celle du relevé
+        (à égalité, celui d'avant) ; au-delà de 3 j : n.d. avec la raison."""
+        from datetime import date
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        r = self._nov_final(guard_days=[(date(2026, 11, 28), 510), (date(2026, 12, 2), 480)], fms=620.0, pct=85.0)
+        f = r["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-11-28", 510.0, S.SRC_GUARD))
+        self.assertEqual((r["ravitaillement"]["date_finale_fichier"], r["ravitaillement"]["date_finale_source"]), ("2026-11-28", "DECALEE"))
+        self.assertEqual(f["date_decalee"], {"date_bilan": "2026-11-30", "jours": -2})
+        r = self._nov_final(guard_days=[(date(2026, 11, 28), 510), (date(2026, 12, 1), 470)])
+        self.assertEqual((r["stock_final_sources"]["date"], r["stock_final_sources"]["retenue_l"]), ("2026-12-01", 470.0))
+        r = self._nov_final(guard_days=[(date(2026, 11, 26), 530)])
+        f = r["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-11-30", None, None))
+        self.assertIn("du 27/11/2026 au 03/12/2026", f["retenue_motif"])
+        self.assertEqual(r["ravitaillement"]["date_finale_source"], "CALCULEE")
+
     def test_mois_sans_fichier_de_cloture_releve_societe_de_gardiennage(self):
         """09/12/2026 : sans relevé ENOC ce jour-là, la colonne « Société de gardiennage » lit le fichier Loliforce / SCSS
         importé ; source affichée « Sociétés de gardiennage ». Avant novembre (fichier de clôture) : jamais lu."""
