@@ -3,6 +3,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 from rest_framework import viewsets, mixins, status
+from enertrack_backend.pagination import PageSizePagination
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -160,6 +161,7 @@ class EstimationBatchViewSet(
     launch POST /estimation/batches/launch/
     status GET  /estimation/batches/{id}/status/
     """
+    pagination_class = PageSizePagination
     serializer_class   = EstimationBatchSerializer
     permission_classes = [IsAuthenticated]
 
@@ -256,6 +258,7 @@ class EstimationResultViewSet(
 
     Filtres : ?batch= ?source= ?site= ?fiabilite_grid= ?etape= ?confiance= ?indicateur=
     """
+    pagination_class = PageSizePagination
     serializer_class   = EstimationResultSerializer
     permission_classes = [IsAuthenticated]
 

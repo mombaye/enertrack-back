@@ -5,6 +5,7 @@
 #   (3) CertificationResultViewSet : filtre flag_mesure_alert
 
 import logging
+from enertrack_backend.pagination import PageSizePagination
 from datetime import timedelta
 from django.utils import timezone
 from rest_framework import viewsets, mixins, status
@@ -38,6 +39,7 @@ class CertificationBatchViewSet(
     viewsets.GenericViewSet,
 ):
     permission_classes = [IsAuthenticated]
+    pagination_class = PageSizePagination
 
     def destroy(self, request, *args, **kwargs):
         """Supprime une campagne de certification et ses résultats, y compris pendant un calcul (qui s'arrête alors).

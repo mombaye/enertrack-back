@@ -1,4 +1,5 @@
 import logging
+from enertrack_backend.pagination import PageSizePagination
 # views.py / services.py ✅ PATCH COMPLET — calcul données cibles + prorata + agrégat
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from datetime import datetime, date as _date, datetime as _dt
@@ -636,8 +637,15 @@ def _enqueue_or_fail(batch, task, args):
 
 class ImportBatchViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
     queryset = ImportBatch.objects.all().order_by("-imported_at")
+    pagination_class = PageSizePagination
     serializer_class = ImportBatchSerializer
     parser_classes = (MultiPartParser, FormParser)
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        kind = self.request.query_params.get("kind")
+        return qs.filter(kind=kind) if kind else qs
     
 
     @action(methods=["get"], detail=True, url_path="issues")
@@ -956,6 +964,7 @@ def delete_stale_contract_months(keys: Set[Tuple[str, int, int]]) -> int:
 
 class ContractMonthViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = ContractMonth.objects.all().order_by("-year", "-month")
+    pagination_class = PageSizePagination
     serializer_class = ContractMonthSerializer
     permission_classes = [IsAuthenticated]
 
@@ -1379,6 +1388,7 @@ class SonatelBillingStatsAPIView(APIView):
         
 class SonatelInvoiceViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = SonatelInvoice.objects.select_related("batch", "site").all().order_by("-date_comptable_facture")
+    pagination_class = PageSizePagination
     serializer_class = SonatelInvoiceSerializer
     permission_classes = [IsAuthenticated]
  
@@ -1468,6 +1478,7 @@ class SonatelInvoiceViewSet(viewsets.ReadOnlyModelViewSet):
 
 class MonthlySynthesisViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = MonthlySynthesis.objects.select_related("source", "source__site").all().order_by("-year", "-month")
+    pagination_class = PageSizePagination
     serializer_class = MonthlySynthesisSerializer
     permission_classes = [IsAuthenticated]
 
@@ -2411,8 +2422,8 @@ class FNPSitesAPIView(APIView):
                 "horizon": horizon,
                 "summary": {
                     "fnp_count": 0, "sites_count": 0,
-                    "estimated_total_ht": "0.000",
-                    "months_covered": 0, "months_with_fnp": 0,
+                    "estimated_total_ht": "0.000", "estimated_total_ttc": "0.000",
+                    "months_covered": 0, "months_with_fnp": 0, "no_history_count": 0,
                 },
                 "rows": [],
             })
@@ -2456,8 +2467,8 @@ class FNPSitesAPIView(APIView):
                 "horizon": horizon,
                 "summary": {
                     "fnp_count": 0, "sites_count": 0,
-                    "estimated_total_ht": "0.000",
-                    "months_covered": len(months_in_range), "months_with_fnp": 0,
+                    "estimated_total_ht": "0.000", "estimated_total_ttc": "0.000",
+                    "months_covered": len(months_in_range), "months_with_fnp": 0, "no_history_count": 0,
                 },
                 "rows": [],
             })
