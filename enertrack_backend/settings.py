@@ -212,18 +212,36 @@ CELERY_TASK_SERIALIZER = 'json'
 #  - les actions déclenchées par un utilisateur (import facturation, certification) passent par une file dédiée « interactive »,
 #    consommée par le worker principal ET par un worker dédié (service celery-interactive) — jamais derrière les synchros Snowflake/ENOC.
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+# Organisation des files (11/12/2026) — un worker par usage, pour qu'aucune plateforme ne bloque l'autre :
+#   celery             (service celery, 4)          certification / estimation GRID (sous-tâches), autres modules ;
+#   interactive        (celery + celery-interactive) actions utilisateur facturation / certification / estimation GRID ;
+#   fuel               (celery-fuel, 2)             carburant lancé depuis l'écran : Suivi Conso, Configuration, recalculs ;
+#   fuel_sync          (celery-fuel-sync, 3)        carburant planifié : synchros Snowflake / ENOC, nuit, imports du partage.
 # Les ~1 800 sous-tâches d'une campagne de certification (une par facture) partent sur la file par défaut :
 # dans « interactive », elles passaient devant les imports suivants, restés « En file d'attente… ».
 # (Les noms exacts priment sur les motifs « * ».)
 CELERY_TASK_ROUTES = {
     "certification.certify_single_invoice": {"queue": "celery"},
     "certification.finalize_certification_batch": {"queue": "celery"},
-    "fuel_tracking.process_closing_upload": {"queue": "interactive"},  # envoi du Closing depuis la rubrique Configuration
-    "fuel_tracking.recompute_after_closing_withdrawal": {"queue": "interactive"},  # retrait d'un fichier (Configuration)
-    "fuel_tracking.warm_stock_initial_sources": {"queue": "interactive"},  # valeurs FMS / ENOC d'une page du Suivi Conso
-    "fuel_tracking.warm_conso_cache": {"queue": "interactive"},            # préchauffage de l'écran Suivi Conso
-    "fuel_tracking.refresh_ge_info": {"queue": "interactive"},             # fabricant / type de GE (Suivi Conso)
-    "fuel_tracking.sync_fact_days": {"queue": "celery"},                   # faits Snowflake des jours de relevé manquants (long)
+    # File « fuel » (11/12/2026), consommée par le seul worker celery-fuel : les tâches carburant déclenchées par l'écran ou la
+    # rubrique Configuration (lectures Snowflake / ENOC longues, recalculs de bilans) ne prennent plus les places de la file
+    # « interactive », réservée à la facturation et à la certification GRID (constaté le 10/12 : deux tâches carburant
+    # bloquées suffisaient à occuper celery-interactive).
+    "fuel_tracking.process_closing_upload": {"queue": "fuel"},             # envoi du Closing depuis la rubrique Configuration
+    "fuel_tracking.recompute_after_closing_withdrawal": {"queue": "fuel"},  # retrait d'un fichier (Configuration)
+    "fuel_tracking.recompute_after_guard_import": {"queue": "fuel"},       # import Loliforce / SCSS (Configuration)
+    "fuel_tracking.warm_stock_initial_sources": {"queue": "fuel"},         # valeurs FMS / ENOC d'une page du Suivi Conso
+    "fuel_tracking.warm_conso_cache": {"queue": "fuel"},                   # préchauffage de l'écran Suivi Conso
+    "fuel_tracking.refresh_ge_info": {"queue": "fuel"},                    # fabricant / type de GE (Suivi Conso)
+    "fuel_tracking.validation_conso_v12_run": {"queue": "fuel"},           # contrôle conso v1.2 lancé depuis l'écran
+    # Toutes les autres tâches carburant (synchros Snowflake / ENOC planifiées, rattrapages nocturnes, bilans de la nuit, imports du
+    # répertoire partagé, faits des jours manquants) : file « fuel_sync », worker celery-fuel-sync. Elles ne passent plus dans la
+    # file « celery », qui reste à la certification et à l'estimation GRID (sous-tâches par facture / par site) et aux autres modules.
+    "fuel_tracking.*": {"queue": "fuel_sync"},
+    # GRID : lancement d'une campagne = action utilisateur (file interactive) ; sous-tâches par site et clôture sur la file « celery »
+    "estimation.launch_estimation_batch": {"queue": "interactive"},
+    "estimation.estimate_single_site": {"queue": "celery"},
+    "estimation.finalize_estimation_batch": {"queue": "celery"},
     "billing.*": {"queue": "interactive"},
     "certification.*": {"queue": "interactive"},
 }

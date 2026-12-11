@@ -269,10 +269,16 @@ def is_stale(data: dict | None) -> bool:
         return True
 
 
+LOCK_KEY = CACHE_KEY + ":lock"
+# Verrou = durée maximale de la tâche (660 s) ET attente après un échec : levé seulement par une lecture réussie
+# (11/12/2026 : verrou de 300 s < tâche de 660 s → une lecture tuée était relancée toutes les 5 min, en boucle).
+LOCK_TTL_S = 30 * 60
+
+
 def request_refresh() -> None:
-    """Lance la lecture en tâche de fond (une seule à la fois)."""
+    """Lance la lecture en tâche de fond (une seule à la fois ; après un échec, pas de nouvel essai avant 30 min)."""
     try:
-        if cache.add(CACHE_KEY + ":lock", 1, 300):
+        if cache.add(LOCK_KEY, 1, LOCK_TTL_S):
             from fuel_tracking.tasks import refresh_ge_info
 
             refresh_ge_info.delay()

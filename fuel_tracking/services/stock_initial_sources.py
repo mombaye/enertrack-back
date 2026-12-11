@@ -829,7 +829,10 @@ def missing_pairs(pairs) -> set:
 # paires manquantes — une lecture de ~1 600 sites dure ~5 min, et la liste change au fil des valeurs reçues, donc chaque
 # rafraîchissement de la page relançait une lecture Snowflake complète en double sur la file « interactive ».
 INFLIGHT_KEY = "fuel-si:warm-inflight:v1"
-INFLIGHT_TTL = 960   # = time_limit de la tâche warm_stock_initial_sources : jamais de relance tant qu'elle peut tourner
+# Durée d'une lecture en cours ET attente après un échec (11/12/2026) : une paire lue avec succès est libérée tout de suite ;
+# une lecture tuée ou en erreur garde ses paires « en cours » 30 min — plus de relance en boucle à chaque rafraîchissement.
+INFLIGHT_TTL = 30 * 60
+WARM_CHUNK = 300     # paires par tâche de lecture : chaque tâche reste loin de sa limite de temps, un échec ne bloque qu'un paquet
 
 
 def _pair_id(site: str, day: date) -> str:
@@ -856,7 +859,7 @@ def claim_pairs(pairs) -> list:
 
 
 def release_pairs(pairs) -> None:
-    """Fin de lecture (réussie ou non) : les paires redeviennent relançables (une erreur reste en cache 10 min)."""
+    """Fin de lecture réussie : les paires redeviennent relançables (une erreur de source reste en cache 10 min)."""
     try:
         cur = cache.get(INFLIGHT_KEY) or {}
         for p in pairs:

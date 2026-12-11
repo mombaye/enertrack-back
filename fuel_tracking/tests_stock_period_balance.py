@@ -1177,7 +1177,9 @@ class CeleryRoutingTests(SimpleTestCase):
         route = lambda name: app.amqp.router.route({}, name)["queue"].name  # noqa: E731
         self.assertEqual(route("billing.import_invoices"), "interactive")
         self.assertEqual(route("certification.launch_certification_batch"), "interactive")
-        self.assertEqual(route("fuel_tracking.sync_fuel_consommation_current_month"), "celery")
+        # 11/12/2026 : synchros carburant sur leur propre file (worker celery-fuel-sync), plus jamais devant la certification GRID
+        self.assertEqual(route("fuel_tracking.sync_fuel_consommation_current_month"), "fuel_sync")
+        self.assertEqual(route("certification.certify_single_invoice"), "celery")
         app.loader.import_default_modules()
         for n in ("sync_fuel_consommation_current_month", "sync_enoc_fuel_movements_current_month", "sync_fuel_stock_current", "sync_fuel_daily_facts_recent"):
             t = app.tasks[f"fuel_tracking.{n}"]

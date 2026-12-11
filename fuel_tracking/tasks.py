@@ -307,16 +307,21 @@ def auto_compute_stock_balances(self):
     return result
 
 
+# Lectures Snowflake de fond du Suivi Conso : délai réseau bien sous la limite Celery (soft 600 / 900 s) → erreur propre, pas de SIGKILL
+BG_SNOWFLAKE_TIMEOUT_S = 240
+
+
 @shared_task(bind=True, name="fuel_tracking.warm_stock_initial_sources", soft_time_limit=900, time_limit=960)
 def warm_stock_initial_sources(self, pairs: list):
     """Lit en tâche de fond (lecture seule) les valeurs Snowflake FMS / ENOC gardien de paires [site, "AAAA-MM-JJ"] et les met en cache."""
+    from fuel_tracking.services.fuel_consommation_snowflake import network_timeout
     from fuel_tracking.services.stock_initial_sources import release_pairs, warm_pairs
 
     todo = {(s, date.fromisoformat(d)) for s, d in pairs}
-    try:
-        return warm_pairs(todo)
-    finally:
-        release_pairs(todo)
+    with network_timeout(BG_SNOWFLAKE_TIMEOUT_S):
+        n = warm_pairs(todo)
+    release_pairs(todo)   # succès seulement : après un échec, les paires restent « en cours » 30 min (pas de relance en boucle)
+    return n
 
 
 @shared_task(bind=True, name="fuel_tracking.warm_conso_cache", soft_time_limit=25 * 60, time_limit=30 * 60)
@@ -335,13 +340,22 @@ def warm_conso_cache(self):
 @shared_task(bind=True, name="fuel_tracking.refresh_ge_info", soft_time_limit=600, time_limit=660)
 def refresh_ge_info(self):
     """Fabricant et type de GE (Snowflake SITE_DG, puis historique, puis ENOC ; lecture seule) mis en cache pour le Suivi Conso."""
-    from fuel_tracking.services.ge_info import refresh
+    from django.core.cache import cache
+
+    from fuel_tracking.services.fuel_consommation_snowflake import network_timeout
+    from fuel_tracking.services.ge_info import LOCK_KEY, refresh
 
     try:
-        return refresh()
+        with network_timeout(BG_SNOWFLAKE_TIMEOUT_S):
+            res = refresh()
     except Exception:
-        logger.exception("[fuel_tracking] Échec de la lecture du fabricant / type de GE")
+        logger.exception("[fuel_tracking] Échec de la lecture du fabricant / type de GE (nouvel essai dans 30 min au plus tôt)")
         return None
+    try:
+        cache.delete(LOCK_KEY)   # lecture réussie : une prochaine demande pourra relancer
+    except Exception:  # noqa: BLE001
+        pass
+    return res
 
 
 @shared_task(bind=True, name="fuel_tracking.sync_fact_days", soft_time_limit=3 * 3600, time_limit=3 * 3600 + 300)

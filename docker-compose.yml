@@ -102,6 +102,52 @@ services:
       web:
         condition: service_started
 
+  # Worker dédié au Suivi Carburant (file « fuel ») : lectures Snowflake / ENOC de l'écran Suivi Conso et recalculs lancés
+  # depuis Configuration. Séparé de celery-interactive pour que la certification GRID ne soit jamais bloquée derrière.
+  celery-fuel:
+    build:
+      context: .
+      dockerfile: docker/backend/Dockerfile
+    restart: unless-stopped
+    command: celery -A enertrack_backend worker --loglevel=info --concurrency=2 -Q fuel -n fuel@%h
+    env_file:
+      - .env
+    volumes:
+      - ./data_imports:/code/data_imports
+      - media_data:/code/media
+      # Registre stock carburant : fichiers Closing déposés (process_closing_upload) et feuille « GENSET DB » (refresh_ge_info).
+      - "${FUEL_IMPORT_HOST_PATH:-/mnt/suivi_carburant_prod}:/mnt/Suivi_carburant_prod"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_started
+
+  # Worker des synchros carburant planifiées (file « fuel_sync ») : Snowflake / ENOC toutes les 5 min, rattrapages nocturnes,
+  # bilans de la nuit. Isolé de la file « celery » (certification / estimation GRID) et de la file « fuel » (écran Suivi Conso).
+  celery-fuel-sync:
+    build:
+      context: .
+      dockerfile: docker/backend/Dockerfile
+    restart: unless-stopped
+    command: celery -A enertrack_backend worker --loglevel=info --concurrency=3 -Q fuel_sync -n fuelsync@%h
+    env_file:
+      - .env
+    volumes:
+      - ./data_imports:/code/data_imports
+      - media_data:/code/media
+      # Registre stock carburant : la tâche planifiée traite incoming/ (fichiers déplacés après traitement).
+      - "${FUEL_IMPORT_HOST_PATH:-/mnt/suivi_carburant_prod}:/mnt/Suivi_carburant_prod"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_started
+
   celery-beat:
     build:
       context: .

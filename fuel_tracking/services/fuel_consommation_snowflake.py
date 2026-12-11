@@ -56,6 +56,7 @@ Tables sources :
   site_id texte (ex: "SN0876") ; la jointure passe par SITE_FILTERED.
 """
 import calendar as _cal
+import contextvars
 import logging
 from datetime import date
 from decimal import Decimal
@@ -81,6 +82,26 @@ FUEL_REPORT_DATABASE = "DB_GFMS_ANALYTICS_DEV"  # VW_FUEL_REPORT — base distin
 COUNTRY_SCOPE = "Senegal"
 
 
+# Délai réseau plus court pour les lectures de fond du Suivi Conso (11/12/2026) : au-delà, la connexion abandonne d'elle-même
+# (erreur journalisée, dernier cache conservé) AVANT la limite Celery de la tâche — plus de SIGKILL sur une connexion lente.
+_TIMEOUT_OVERRIDE = contextvars.ContextVar("fuel_snowflake_network_timeout", default=None)
+
+
+class network_timeout:
+    """`with network_timeout(240):` — délai réseau Snowflake maximal (s) des connexions ouvertes dans le bloc."""
+
+    def __init__(self, seconds: int):
+        self.seconds = int(seconds)
+
+    def __enter__(self):
+        self._token = _TIMEOUT_OVERRIDE.set(self.seconds)
+        return self
+
+    def __exit__(self, *exc):
+        _TIMEOUT_OVERRIDE.reset(self._token)
+        return False
+
+
 def _connect():
     import snowflake.connector
 
@@ -101,6 +122,10 @@ def _connect():
         kwargs["password"] = settings.SNOWFLAKE_PASSWORD
     kwargs["login_timeout"] = int(getattr(settings, "SNOWFLAKE_LOGIN_TIMEOUT", 60))
     kwargs["network_timeout"] = int(getattr(settings, "SNOWFLAKE_NETWORK_TIMEOUT", 600))
+    short = _TIMEOUT_OVERRIDE.get()
+    if short:
+        kwargs["network_timeout"] = min(kwargs["network_timeout"], short)
+        kwargs["login_timeout"] = min(kwargs["login_timeout"], short)
     return snowflake.connector.connect(**kwargs)
 
 
