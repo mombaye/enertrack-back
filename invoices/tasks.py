@@ -7,8 +7,13 @@ from core.models import Site
 from invoices.utils.parsers import safe_date, safe_decimal, safe_float, safe_int, safe_str
 from django.db import transaction
 
-@shared_task
+@shared_task(name="invoices.import_factures")
 def import_factures_task(file_bytes):
+    # 14/12/2026 : le fichier arrive encodé en base64 (le sérialiseur JSON de Celery refuse des octets bruts :
+    # l'envoi plantait avant même d'atteindre le worker).
+    if isinstance(file_bytes, str):
+        import base64
+        file_bytes = base64.b64decode(file_bytes)
     df = pd.read_excel(BytesIO(file_bytes))
     
     sites = {s.name: s for s in Site.objects.all()}

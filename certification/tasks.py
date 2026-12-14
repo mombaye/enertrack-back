@@ -776,6 +776,9 @@ def _use_subprocess() -> bool:
     return os.environ.get("CERT_SUBPROCESS", "1") == "1" and "test" not in sys.argv[1:2]
 
 
+CERT_SUBPROCESS_TIMEOUT_S = 3 * 3600          # durée maximale d'un calcul de campagne (lancement ou reprise)
+
+
 def _run_in_subprocess(action: str, cert_batch_id: int) -> dict:
     import subprocess
     import sys
@@ -784,7 +787,16 @@ def _run_in_subprocess(action: str, cert_batch_id: int) -> dict:
 
     cmd = [sys.executable, str(settings.BASE_DIR / "manage.py"), "certification_calculer", str(cert_batch_id), "--action", action]
     logger.info("[certify] campagne #%s : calcul (%s) dans un processus séparé", cert_batch_id, action)
-    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(settings.BASE_DIR))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(settings.BASE_DIR),
+                              timeout=CERT_SUBPROCESS_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        # 14/12/2026 : un calcul bloqué (Snowflake muet) ne garde plus indéfiniment un processus de la file « interactive ».
+        logger.error("[certify] campagne #%s : calcul (%s) arrêté après %s s", cert_batch_id, action, CERT_SUBPROCESS_TIMEOUT_S)
+        if CertificationBatch.objects.filter(pk=cert_batch_id, status=CertificationBatch.Status.RUNNING).update(
+                status=CertificationBatch.Status.FAILED, finished_at=timezone.now()):
+            _set_progress(cert_batch_id, phase="failed", error=f"calcul arrêté après {CERT_SUBPROCESS_TIMEOUT_S // 60} min")
+        return {"cert_batch_id": cert_batch_id, "status": "FAILED", "returncode": None}
     if proc.returncode != 0:
         tail = ((proc.stderr or "") + (proc.stdout or ""))[-1500:]
         logger.error("[certify] campagne #%s : processus de calcul arrêté (code %s) : %s", cert_batch_id, proc.returncode, tail)
@@ -795,7 +807,7 @@ def _run_in_subprocess(action: str, cert_batch_id: int) -> dict:
     return {"cert_batch_id": cert_batch_id, "status": "OK"}
 
 
-@shared_task(name="certification.launch_certification_batch")
+@shared_task(name="certification.launch_certification_batch", soft_time_limit=3 * 3600 + 300, time_limit=3 * 3600 + 600)
 def launch_certification_batch(cert_batch_id: int) -> None:
     if _use_subprocess():
         return _run_in_subprocess("lancer", cert_batch_id)
@@ -890,7 +902,7 @@ def _relink_unknown_contracts(cert_batch) -> int:
     return n
 
 
-@shared_task(name="certification.resume_certification_batch")
+@shared_task(name="certification.resume_certification_batch", soft_time_limit=3 * 3600 + 300, time_limit=3 * 3600 + 600)
 def resume_certification_batch(cert_batch_id: int) -> dict:
     if _use_subprocess():
         return _run_in_subprocess("reprendre", cert_batch_id)

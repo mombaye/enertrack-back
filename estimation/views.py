@@ -13,6 +13,9 @@ from .models import EstimationBatch, EstimationResult, ExternalEstimationUpload
 from .serializers import EstimationBatchSerializer, EstimationResultSerializer
 from .tasks import ACTIFS, arreter_batch, est_bloque, launch_estimation_batch
 from rest_framework.parsers import MultiPartParser
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def _lot_actif_en_cours(exclure_id=None):
@@ -171,11 +174,13 @@ def _store_external(by_month: dict, user) -> tuple[int, list[str], int]:
 class EstimationBatchViewSet(
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
+    mixins.DestroyModelMixin,
     viewsets.GenericViewSet,
 ):
     """
     list   GET  /estimation/batches/
     detail GET  /estimation/batches/{id}/
+    delete DELETE /estimation/batches/{id}/   (lots « Échoué » seulement, avec leurs résultats)
     launch POST /estimation/batches/launch/
     status GET  /estimation/batches/{id}/status/
     """
@@ -230,6 +235,19 @@ class EstimationBatchViewSet(
             },
             status=status.HTTP_202_ACCEPTED,
         )
+
+    def destroy(self, request, *args, **kwargs):
+        """14/12/2026 : seul un lot « Échoué » se supprime (un lot terminé alimente les provisions)."""
+        batch = self.get_object()
+        if batch.status != EstimationBatch.Status.FAILED:
+            return Response({"detail": "Seul un lot « Échoué » peut être supprimé. Arrêtez-le d'abord s'il est en cours."},
+                            status=status.HTTP_409_CONFLICT)
+        label, n = batch.label, batch.results.count()
+        batch.delete()                                              # résultats supprimés en cascade
+        logger.warning("[estimation] lot %s supprimé (%d résultats) par %s", label, n,
+                       getattr(request.user, "email", None) or "un utilisateur")
+        return Response({"detail": f"Lot {label} supprimé ({n} résultats).", "label": label},
+                        status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"], url_path="arreter")
     def arreter(self, request, pk=None):

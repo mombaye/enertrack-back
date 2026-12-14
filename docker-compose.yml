@@ -63,6 +63,8 @@ services:
       dockerfile: docker/backend/Dockerfile
     restart: unless-stopped
     command: celery -A enertrack_backend worker --loglevel=info --concurrency=4 -Q celery,interactive
+    # 14/12/2026 : au déploiement, laisse 2 min aux tâches en cours pour finir (au lieu d'être tuées après 10 s).
+    stop_grace_period: 2m
     env_file:
       - .env
     volumes:
@@ -86,6 +88,8 @@ services:
       dockerfile: docker/backend/Dockerfile
     restart: unless-stopped
     command: celery -A enertrack_backend worker --loglevel=info --concurrency=2 -Q interactive -n interactive@%h
+    # 14/12/2026 : au déploiement, laisse 2 min aux tâches en cours pour finir (au lieu d'être tuées après 10 s).
+    stop_grace_period: 2m
     env_file:
       - .env
     volumes:
@@ -110,6 +114,8 @@ services:
       dockerfile: docker/backend/Dockerfile
     restart: unless-stopped
     command: celery -A enertrack_backend worker --loglevel=info --concurrency=2 -Q fuel -n fuel@%h
+    # 14/12/2026 : au déploiement, laisse 2 min aux tâches en cours pour finir (au lieu d'être tuées après 10 s).
+    stop_grace_period: 2m
     env_file:
       - .env
     volumes:
@@ -133,6 +139,8 @@ services:
       dockerfile: docker/backend/Dockerfile
     restart: unless-stopped
     command: celery -A enertrack_backend worker --loglevel=info --concurrency=3 -Q fuel_sync -n fuelsync@%h
+    # 14/12/2026 : au déploiement, laisse 2 min aux tâches en cours pour finir (au lieu d'être tuées après 10 s).
+    stop_grace_period: 2m
     env_file:
       - .env
     volumes:

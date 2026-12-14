@@ -115,3 +115,46 @@ class WorkerOrganisationTests(TestCase):
             V._enrich_page([])
         self.assertEqual(d.call_count, 3)
         self.assertEqual(sum(len(c.args[0]) for c in d.call_args_list), len(pairs))
+
+
+class ProjetWorkersTests(TestCase):
+    """14/12/2026 : aucune tâche du projet ne garde un worker indéfiniment ; déploiement sans tâche tuée en 10 s."""
+
+    def test_filet_de_securite_et_limites_par_tache(self):
+        from django.conf import settings
+
+        from enertrack_backend.celery import app
+
+        app.loader.import_default_modules()
+        self.assertLessEqual(settings.CELERY_TASK_SOFT_TIME_LIMIT, settings.CELERY_TASK_TIME_LIMIT)
+        self.assertLessEqual(settings.CELERY_TASK_TIME_LIMIT, 2 * 3600)
+        for name in ("certification.launch_certification_batch", "certification.resume_certification_batch"):
+            t = app.tasks[name]
+            self.assertTrue(t.soft_time_limit < t.time_limit, name)
+
+    def test_import_factures_route_et_fichier_serialisable(self):
+        import base64
+        import json
+
+        from celery.app.routes import MapRoute
+        from django.conf import settings
+
+        self.assertEqual((MapRoute(settings.CELERY_TASK_ROUTES)("invoices.import_factures") or {}).get("queue"), "interactive")
+        json.dumps([base64.b64encode(b"\x00\xffPK").decode("ascii")])           # accepté par le sérialiseur JSON
+
+    def test_calcul_de_certification_bloque_arrete(self):
+        import subprocess
+
+        from certification import tasks as C
+
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("x", 1)):
+            out = C._run_in_subprocess("lancer", 999999)
+        self.assertEqual(out["status"], "FAILED")
+
+    def test_delai_d_arret_des_workers(self):
+        from pathlib import Path
+
+        from django.conf import settings
+
+        dc = (Path(settings.BASE_DIR) / "docker-compose.yml").read_text()
+        self.assertEqual(dc.count("stop_grace_period: 2m"), 4)

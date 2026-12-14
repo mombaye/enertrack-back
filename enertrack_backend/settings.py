@@ -245,9 +245,14 @@ CELERY_TASK_ROUTES = {
     "estimation.estimate_single_site": {"queue": "celery"},
     "estimation.finalize_estimation_batch": {"queue": "celery"},
     "billing.*": {"queue": "interactive"},
+    "invoices.*": {"queue": "interactive"},            # import de factures (ancien écran) lancé par un utilisateur
     "certification.*": {"queue": "interactive"},
 }
 CELERY_WORKER_MAX_TASKS_PER_CHILD = 100
+# 14/12/2026 — filet de sécurité : aucune tâche ne garde un processus plus de 2 h (imports, notifications,
+# sous-tâches de certification… n'avaient aucune limite). Les tâches qui ont leur propre limite la gardent.
+CELERY_TASK_SOFT_TIME_LIMIT = 110 * 60
+CELERY_TASK_TIME_LIMIT = 120 * 60
 CELERY_WORKER_MAX_MEMORY_PER_CHILD = 500_000  # Ko (≈500 Mo)
 
 # Planification (nécessite le service "beat" — voir docker-compose.yml) :

@@ -225,7 +225,8 @@ class FactureAsyncImportView(APIView):
         file = request.FILES.get('file')
         if not file:
             return Response({"error": "No file provided"}, status=400)
-        task = import_factures_task.delay(file.read())
+        import base64
+        task = import_factures_task.delay(base64.b64encode(file.read()).decode("ascii"))
         return Response({"task_id": task.id}, status=202)
 
 

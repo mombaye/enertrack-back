@@ -112,3 +112,16 @@ class BlocageTests(TestCase):
         self.assertLess(T.launch_estimation_batch.soft_time_limit, T.launch_estimation_batch.time_limit)
         self.assertLess(T.estimate_single_site.soft_time_limit, T.estimate_single_site.time_limit)
         self.assertGreater(T.HEARTBEAT_TTL, T.LAUNCH_SOFT_S)          # la préparation n'est pas prise pour un blocage
+
+    def test_seul_un_lot_echoue_se_supprime(self):
+        echoue = self.lot(7, S.FAILED)
+        EstimationResult.objects.create(batch=echoue, site=self.site, source_utilisee="NC")
+        termine = self.lot(6, S.DONE)
+        en_cours = self.lot(12, S.RUNNING, vivant=True)
+        self.assertEqual(self.api.delete(f"/api/estimation/batches/{termine.id}/").status_code, 409)
+        self.assertEqual(self.api.delete(f"/api/estimation/batches/{en_cours.id}/").status_code, 409)
+        r = self.api.delete(f"/api/estimation/batches/{echoue.id}/")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertFalse(EstimationBatch.objects.filter(pk=echoue.pk).exists())
+        self.assertFalse(EstimationResult.objects.filter(batch_id=echoue.pk).exists())
+        self.assertTrue(EstimationBatch.objects.filter(pk=termine.pk).exists())
