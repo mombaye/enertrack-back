@@ -66,7 +66,8 @@ for r, v, d0, d1 in sorted(neg, key=lambda x: x[1]):
     t0, t1 = at(d0), at(d1)
     fin = r.get("stock_final_sources") or {}
     ini = r.get("stock_initial_sources") or {}
-    h_fin = (((fin.get("releve_enoc") or {}).get("releve") or {}).get("heure"))
+    rel = ((fin.get("releve_enoc") or {}).get("releve") or {})
+    h_fin = rel.get("heure")   # heure locale naïve « AAAA-MM-JJTHH:MM »
     manque = []
     for t in tickets.get(sid, []):
         q = t["integrated_quantity_l"] if t["integrated_quantity_l"] is not None else t["actual_quantity_l"]
@@ -78,7 +79,8 @@ for r, v, d0, d1 in sorted(neg, key=lambda x: x[1]):
         compte = t["integration_status"] == "INTEGRE" and quand is not None and t0 < quand <= t1
         if compte:
             continue
-        if real is not None and loc(real).date() == d1 and (h_fin is None or loc(real).isoformat(timespec="minutes") < h_fin):
+        hr = loc(real).replace(tzinfo=None).isoformat(timespec="minutes") if real is not None else None
+        if real is not None and loc(real).date() == d1 and (h_fin is None or hr <= h_fin):
             manque.append(("A", q, t["enoc_reference"], f"livraison le {loc(real):%d/%m %H:%M}, jour du relevé de fin"))
         elif real is not None and t0 < real <= t1 and t["integration_status"] == "INTEGRE":
             manque.append(("B", q, t["enoc_reference"], f"faite le {loc(real):%d/%m}, date comptable {loc(acc):%d/%m}" if acc else "date comptable absente"))
@@ -93,16 +95,33 @@ for r, v, d0, d1 in sorted(neg, key=lambda x: x[1]):
         cause = f"relevé à vérifier (fin : {fin.get('source') or 'n.d.'})"
     causes[cause] += 1
     litres[cause] += v
-    lignes.append((sid, v, d0, d1, ini.get("source"), ini.get("retenue_l"), fin.get("source"), fin.get("retenue_l"), cause, manque))
+    rv = r.get("ravitaillement") or {}
+    entrees = {k: rv.get(k) for k in S.RAV_KEYS if rv.get(k)}
+    autour = []
+    for t in sorted(tickets.get(sid, []), key=lambda t: t["actual_operation_at"] or t["accounting_at"]):
+        q = t["integrated_quantity_l"] if t["integrated_quantity_l"] is not None else t["actual_quantity_l"]
+        autour.append(f"{t['enoc_reference']} {t['type_family']} « {t['raw_status']} » {t['integration_status']} "
+                      f"op {loc(t['actual_operation_at']):%d/%m %H:%M} " if t["actual_operation_at"] else
+                      f"{t['enoc_reference']} {t['type_family']} « {t['raw_status']} » {t['integration_status']} op — ")
+        autour[-1] += (f"compta {loc(t['accounting_at']):%d/%m} " if t["accounting_at"] else "compta — ") + (f"{float(q):g} L" if q is not None else "qté —")
+    releve = {k: rel.get(k) for k in ("type", "ref", "heure", "quantite_l", "cloture") if rel.get(k) is not None}
+    lignes.append((sid, v, d0, d1, ini.get("source"), ini.get("retenue_l"), fin.get("source"), fin.get("retenue_l"), cause, manque,
+                   entrees, rv.get("corrections_refueling"), releve, autour))
 
 print("\nCauses (nombre de sites, Σ variation négative) :")
 for c, n in causes.most_common():
     print(f"  {n:4d}  {litres[c]:>10,.0f} L  {c}".replace(",", " "))
 print("\nA = livraison le jour du relevé de fin non comptée ; B = date comptable hors période ; C = livraison non intégrée.")
 print("\nDétail par site (variation, période, stock initial → final et sources, livraisons non comptées) :")
-for sid, v, d0, d1, si, li, sf, lf, cause, manque in lignes:
+for sid, v, d0, d1, si, li, sf, lf, cause, manque, entrees, corr, releve, autour in lignes:
     print(f"  {sid:10s} {v:>8,.0f} L  {d0:%d/%m}→{d1:%d/%m}  ini {li if li is not None else 'n.d.'} L ({si})  "
           f"fin {lf if lf is not None else 'n.d.'} L ({sf})  → {cause}".replace(",", " "))
     for c, q, ref, txt in manque:
         print(f"        {c} {q:>7,.0f} L  {ref}  {txt}".replace(",", " "))
+    print(f"        entrées comptées : {entrees or 'aucune'} ; corrections refueling : "
+          f"{[c.get('motif') for c in corr] if corr else 'aucune'}")
+    if releve:
+        print(f"        relevé de fin ENOC : {releve}")
+    for x in autour:
+        print(f"        ticket : {x}")
 print("\nRien n'a été modifié.")
