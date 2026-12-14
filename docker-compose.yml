@@ -8,8 +8,9 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-enertrack_db}
       POSTGRES_USER: ${POSTGRES_USER:-enertrack_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-enertrack_pass}
+    # Port publié sur la machine : 5432 par défaut ; le serveur de prod utilise 5436 (POSTGRES_HOST_PORT=5436 dans son .env).
     ports:
-      - "5432:5432"
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-enertrack_user} -d ${POSTGRES_DB:-enertrack_db}"]
       interval: 5s
