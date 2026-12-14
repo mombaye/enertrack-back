@@ -790,8 +790,27 @@ def _final_nd_motif(r: dict) -> str:
     """Raison du stock final n.d. (R-08) : aucun relevé admis dans la fenêtre."""
     d = _end_target(r)
     a, b = end_window()
-    return (f"R-08 : aucun relevé admis (ENOC ou Fuel Sensor fiable ≥ {fms_seuil_auto_pct():g} %) du "
+    fms = ("Fuel Sensor déclaré fiable dans le fichier « Fiabilité capteurs »" if fms_final_regle() == "FICHIER"
+           else f"Fuel Sensor fiable ≥ {fms_seuil_auto_pct():g} %")
+    return (f"R-08 : aucun relevé admis (ENOC ou {fms}) du "
             f"{d + timedelta(days=a):%d/%m/%Y} au {d + timedelta(days=b):%d/%m/%Y}.") if d else "Date de Relevé Finale absente."
+
+
+def fms_final_regle() -> str:
+    """Règle du Fuel Sensor pour le stock FINAL des mois sans fichier de clôture (novembre et après) :
+      - « FICHIER » (défaut, décision de l'utilisateur du 14/12/2026) : comme octobre, statut de fiabilité DÉCLARÉ « Oui » dans le
+        dernier fichier « Fiabilité capteurs » importé (celui d'octobre, gardé pour novembre) ;
+      - « CALCUL » (règle du 10/12/2026) : fiabilité calculée 30 j ≥ FUEL_FMS_SEUIL_AUTO_PCT."""
+    from django.conf import settings
+    v = str(getattr(settings, "FUEL_FMS_FINAL_REGLE", "FICHIER")).strip().upper()
+    return v if v in ("FICHIER", "CALCUL") else "FICHIER"
+
+
+def fms_final_retenable(fiab: dict, site: str, d: date | None, has_fms: bool, statuts: dict | None) -> tuple[bool, str | None]:
+    """Fuel Sensor retenable pour le stock final des mois sans fichier de clôture, selon fms_final_regle()."""
+    if fms_final_regle() == "FICHIER":
+        return fms_retenable(fiab, site, d, has_fms, statuts if statuts is not None else {})
+    return fms_retenable_auto(fiab, site, d, has_fms)
 
 
 def fms_retenable_auto(fiab: dict, site: str, d: date | None, has_fms: bool) -> tuple[bool, str | None]:
@@ -808,12 +827,11 @@ def fms_retenable_auto(fiab: dict, site: str, d: date | None, has_fms: bool) -> 
 
 
 def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, gfiles: dict, sf: dict, fiab: dict,
-                    caps: dict | None = None) -> None:
+                    caps: dict | None = None, statuts: dict | None = None) -> None:
     """R-08 (spec v1.2) : relevé de fin = relevé admis (Fuel Sensor fiable, relevé ENOC : gardien, refueling, sociétés de
     gardiennage) le plus proche du dernier jour du mois dans PARAM_END_WINDOW ; à distance égale, celui du mois. Sa date devient
     la Date de Relevé Finale (toute la ligne est lue sur cette période). Aucun relevé : dernier jour du mois, stock final n.d.
     La date du bilan est gardée dans stock.date_final_bilan."""
-    seuil = fms_seuil_auto_pct()
     for r in rows:
         if not _final_auto(r, lines):
             continue
@@ -824,9 +842,8 @@ def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, 
         cap = (caps or {}).get(sid)
 
         def fms_ok(x):
-            pct = (fiab.get((sid, x)) or {}).get("fiabilite_pct")
             lvl = (sf.get((sid, x)) or {}).get("niveau_l")
-            return lvl is not None and pct is not None and pct >= seuil and stock_plausible(lvl, cap)[0]
+            return lvl is not None and fms_final_retenable(fiab, sid, x, True, statuts)[0] and stock_plausible(lvl, cap)[0]
 
         def enoc_ok(x):
             # même admission que le stock retenu (demande non clôturée sans quantité approuvée, plafond de capacité : 10/12/2026)
@@ -2534,7 +2551,10 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     fiab, ferr = _fms_reliabilities(pairs, fetch)   # taux de fiabilité calculé : affiché (exigé seulement si FUEL_FMS_EXIGER_TAUX)
     # novembre et après : Date de Relevé Finale = relevé automatique le plus proche (avant tout calcul sur la période, 10/12/2026)
     caps = tank_capacities(ids)   # plafond des relevés de stock (règle du 10/12/2026)
-    app_final_dates(rows, lines, guards, refuels, gfiles, sf, fiab, caps)
+    from fuel_tracking.services import fiabilite_capteurs as FC
+
+    statuts = FC.statuts()   # statut déclaré par le Fuel Manager : conditionne le Fuel Sensor retenu (règle du 02/12/2026)
+    app_final_dates(rows, lines, guards, refuels, gfiles, sf, fiab, caps, statuts)
     counted = ravitaillement(rows)
     ravitaillement_closing(rows, lines)   # qtés volée / vidangée du fichier de clôture (affichage, hors calcul de variation)
     runtimes = _fms_runtimes(rows, lines)
@@ -2558,9 +2578,6 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     from fuel_tracking.services import ge_info as G
 
     ge = G.sites_info((r["site_id"] for r in rows), _closing_ge)   # Base GE en direct (dernier fichier importé) + sources en cache
-    from fuel_tracking.services import fiabilite_capteurs as FC
-
-    statuts = FC.statuts()   # statut déclaré par le Fuel Manager : conditionne le Fuel Sensor retenu (règle du 02/12/2026)
     tsf: dict = {}   # mois AAAA-MM → (targets Snowflake, erreur) : une requête par mois, en cache 6 h
     err = " ".join(m for m in (err, gerr, ferr, rerr) if m) or None
     for r in rows:
@@ -2690,7 +2707,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         # ordre (quantité) : Fuel Sensor (si fiable) → relevé ENOC → relevé de terrain du fichier ; compteur : Index FMS du panel GE
         # (sans condition Fuel Sensor, décision du 05/12/2026 ; jamais figé) → relevé ENOC → relevé de terrain
         auto_f = _final_auto(r, lines)
-        ok_f, ecart_f = (fms_retenable_auto(fiab, r["site_id"], df, pf.get("niveau_l") is not None) if auto_f
+        ok_f, ecart_f = (fms_final_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None, statuts) if auto_f
                          else fms_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None, statuts))
         enoc_f, enoc_motif_f = enoc_litres_retenables(gf, terrain_f)
         cand_f, hors_f = _plausibles(caps.get(r["site_id"]), (pf.get("niveau_l") if ok_f else None, SRC_FMS),

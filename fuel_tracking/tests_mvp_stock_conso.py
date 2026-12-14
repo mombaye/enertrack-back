@@ -1225,8 +1225,26 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
             self._enrich(rows, docs, sf={("DKR_0001", d): {"niveau_l": fms, "index_h": None}} if fms is not None else {})
         return rows[0]
 
+    def test_stock_final_novembre_fichier_fiabilite_capteurs_d_octobre(self):
+        """14/12/2026 (règle par défaut « FICHIER ») : comme octobre, Fuel Sensor retenu pour le stock final de novembre s'il est
+        déclaré « Oui » dans le dernier fichier « Fiabilité capteurs » importé, quel que soit le taux calculé ; « Non » : écarté."""
+        from unittest import mock
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        with mock.patch("fuel_tracking.services.fiabilite_capteurs.statuts", return_value={"DKR_0001": {"fuel_sensor": True}}):
+            f = self._nov_final(fms=620.0, pct=60.0)["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-11-30", 620.0, S.SRC_FMS))
+        with mock.patch("fuel_tracking.services.fiabilite_capteurs.statuts", return_value={"DKR_0001": {"fuel_sensor": False}}):
+            f = self._nov_final(fms=620.0, pct=99.0)["stock_final_sources"]
+        self.assertEqual((f["retenue_l"], f["source"]), (None, None))
+        self.assertIn("« Non »", f["fms_ecarte_motif"])
+        self.assertIn("Fiabilité capteurs", f["retenue_motif"])
+
+    @override_settings(FUEL_FMS_FINAL_REGLE="CALCUL")
     def test_stock_final_automatique_fuel_sensor_fiabilite_calculee(self):
-        """10/12/2026 : novembre, Fuel Sensor retenu si sa fiabilité calculée ≥ 90 %, sans statut « Fiabilité capteurs »."""
+        """10/12/2026 (réglage « CALCUL ») : novembre, Fuel Sensor retenu si sa fiabilité calculée ≥ 90 %, sans statut « Fiabilité
+        capteurs »."""
         from fuel_tracking.services import stock_initial_sources as S
 
         r = self._nov_final(fms=620.0, pct=95.0)
