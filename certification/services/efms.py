@@ -13,7 +13,9 @@ from typing import Optional
 # (unixodbc/msodbcsql17) installé — EfmsService n'est plus la voie
 # d'accès aux données en production (SnowflakeEfmsService en hérite
 # seulement pour réutiliser _delta_to_conso/_sum_to_conso, du pur calcul,
-# jamais pyodbc), seuls les diagnostics eFMS manuels en ont encore besoin.
+# jamais pyodbc). 14/12/2026 : eFMS (SQL Server via VPN) est abandonné — pyodbc,
+# les variables EFMS_SQL_* et les diagnostics SQL Server sont retirés ; les méthodes
+# de connexion SQL Server ci-dessous ne sont plus appelées.
 from django.conf import settings
 from django.core.cache import cache
 

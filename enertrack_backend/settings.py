@@ -382,14 +382,8 @@ EMAIL_PORT = int(os.environ.get("EMAIL_PORT", 587))
 EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "true").lower() == "true"
-EFMS_SQL_HOST      = os.environ.get("EFMS_SQL_HOST",     "172.30.0.149")
-EFMS_SQL_PORT      = int(os.environ.get("EFMS_SQL_PORT", 1433))
-EFMS_SQL_DB        = os.environ.get("EFMS_SQL_DB",       "SQL1-ProdDB")
-EFMS_SQL_USER      = os.environ.get("EFMS_SQL_USER",     "")
-EFMS_SQL_PASSWORD  = os.environ.get("EFMS_SQL_PASSWORD", "")
-EFMS_SQL_DRIVER    = os.environ.get("EFMS_SQL_DRIVER",   "ODBC Driver 17 for SQL Server")
-EFMS_SQL_TIMEOUT   = int(os.environ.get("EFMS_SQL_TIMEOUT",     10))
-EFMS_SQL_MAX_RETRIES = int(os.environ.get("EFMS_SQL_MAX_RETRIES", 2))
+# 14/12/2026 : eFMS (SQL Server via VPN) n'est plus utilisé — les mesures FMS (GRID_REPORT, AC_METER) sont lues
+# dans Snowflake (certification/services/snowflake_efms.py). Variables EFMS_SQL_* et sidecar VPN retirés.
 
 SNOWFLAKE_ACCOUNT   = os.environ.get("SNOWFLAKE_ACCOUNT", "")
 SNOWFLAKE_USER      = os.environ.get("SNOWFLAKE_USER", "")
