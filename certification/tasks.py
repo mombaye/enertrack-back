@@ -117,12 +117,13 @@ def _check_period_duplicate(invoice):
 
     if not (invoice.date_debut_periode and invoice.date_fin_periode):
         return None, None
+    d1, d2 = invoice.date_debut_periode, invoice.date_fin_periode
+    # CE-03 : intersection d'intervalles, l'égalité de bornes (relève du jour de la bascule) n'étant pas un
+    # chevauchement ; une période identique reste un doublon, même d'un seul jour.
     hist = list(
-        SonatelInvoice.objects.filter(
-            numero_compte_contrat=invoice.numero_compte_contrat,
-            date_debut_periode__lte=invoice.date_fin_periode,
-            date_fin_periode__gte=invoice.date_debut_periode,
-        )
+        SonatelInvoice.objects.filter(numero_compte_contrat=invoice.numero_compte_contrat)
+        .filter(Q(date_debut_periode__lt=d2, date_fin_periode__gt=d1)
+                | Q(date_debut_periode=d1, date_fin_periode=d2))
         .filter(Q(batch__imported_at__lt=invoice.batch.imported_at) | Q(batch_id=invoice.batch_id, id__lt=invoice.id))
         .exclude(numero_facture=invoice.numero_facture)
         .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
@@ -137,8 +138,9 @@ def _check_period_duplicate(invoice):
 
 
 def _index_observations(invoice) -> tuple[bool, bool, list[str]]:
-    """Étape 5 : ancien index K1/K2 = nouvel index de la facture précédente du contrat ; index identiques = facture
-    estimée. Observation seulement : le traitement continue. Retourne (incohérence, estimée, observations)."""
+    """Étape 5 : ancien index (K1, K2, réactif, H1) = nouvel index de la facture précédente du contrat, et aucun
+    index décroissant (CE-17) ; index K1/K2 identiques = facture estimée. Observation seulement : le traitement
+    continue. Retourne (incohérence, estimée, observations)."""
     from billing.models import SonatelInvoice
 
     obs, incoherent, estimee = [], False, False
@@ -155,12 +157,23 @@ def _index_observations(invoice) -> tuple[bool, bool, list[str]]:
             .order_by("-date_fin_periode", "-id").first()
         )
         if prev is not None:
-            for k, cur, before in (("K1", a1, prev.nouvel_index_k1), ("K2", a2, prev.nouvel_index_k2)):
+            for k, champ in _REGISTRES_INDEX:
+                cur, before = getattr(invoice, f"ancien_index_{champ}"), getattr(prev, f"nouvel_index_{champ}")
                 if cur is not None and before is not None and cur != before:
                     incoherent = True
                     obs.append(f"Incohérence index {k} : ancien index {cur:g} ≠ nouvel index {before:g} "
                                f"de la facture précédente {prev.numero_facture}")
+    # CE-17 : un index ne décroît jamais sans changement de compteur déclaré.
+    for k, champ in _REGISTRES_INDEX:
+        ai, ni = getattr(invoice, f"ancien_index_{champ}"), getattr(invoice, f"nouvel_index_{champ}")
+        if ai is not None and ni is not None and ni < ai:
+            incoherent = True
+            obs.append(f"Index {k} décroissant : nouvel index {ni:g} < ancien index {ai:g}")
     return incoherent, estimee, obs
+
+
+# Registres chaînés d'une facture à la suivante (CE-17). H2 n'est pas importé (TR-05).
+_REGISTRES_INDEX = (("K1", "k1"), ("K2", "k2"), ("réactif", "reactif"), ("H1", "h1"))
 
 
 def _record_status(result, from_status, source=None, user=None, comment=None):
@@ -173,6 +186,29 @@ def _record_status(result, from_status, source=None, user=None, comment=None):
 # ═════════════════════════════════════════════════════════════════════════════
 # RÈGLES DE CERTIFICATION — v5
 # ═════════════════════════════════════════════════════════════════════════════
+
+def _conso_facturee_hors_pertes(result) -> tuple:
+    """(conso période, conso 30 j) facturées sans la majoration transformateur (CE-12).
+
+    La majoration n'est retirée que si la facture prouve qu'elle est incluse dans la conso facturée :
+    conso facturée = Σ (nouvel − ancien index K1/K2) + rappels + majorations, à 1 kWh près. Sinon (BT, index
+    absents, conso déjà nette) la conso facturée est reprise telle quelle : jamais de retrait supposé.
+    """
+    fact_p, fact_30 = result.conso_facturee_periode, result.conso_facturee_30j
+    inv = result.invoice
+    ma = sum((Decimal(str(x)) for x in (inv.majoration_k1, inv.majoration_k2) if x is not None), Decimal("0"))
+    champs = (inv.nouvel_index_k1, inv.ancien_index_k1, inv.nouvel_index_k2, inv.ancien_index_k2)
+    if fact_p is None or ma <= 0 or any(x is None for x in champs):
+        return fact_p, fact_30
+    index = sum(Decimal(str(n)) - Decimal(str(a)) for n, a in zip(champs[::2], champs[1::2]))
+    rappels = sum((Decimal(str(x)) for x in (inv.rappel_k1, inv.rappel_k2) if x is not None), Decimal("0"))
+    fact_p = Decimal(str(fact_p))
+    if abs(fact_p - (index + rappels + ma)) > 1 or fact_p - ma <= 0:
+        return fact_p, fact_30
+    net = fact_p - ma
+    nb_j = result.nb_jours_facturation
+    return net, (net * 30 / Decimal(str(nb_j)) if nb_j else fact_30)
+
 
 def _apply_certification_rules(result: CertificationResult) -> None:
     """
@@ -199,18 +235,20 @@ def _apply_certification_rules(result: CertificationResult) -> None:
         (C) MESURE_A_VERIFIER + flag=True → non certifié + mesure suspecte (combo perdant)
         (D) NEEDS_REVIEW + flag=False     → non certifié, mesure correcte, simple écart 50-95%
     """
-    fact_p  = result.conso_facturee_periode
     fact_30 = result.conso_facturee_30j
+    # CE-12 : le compteur SENELEC est en amont du transformateur, le FMS / l'ACM en aval. Les mesures du site
+    # se comparent à la conso facturée sans les pertes transformateur ; l'historique facturé, lui, les contient.
+    fact_p_site, fact_30_site = _conso_facturee_hors_pertes(result)
 
     # ── Calcul des ratios ────────────────────────────────────────────────────
-    result.ratio_fms_periode = _safe_div(result.conso_fms_periode, fact_p)
-    result.ratio_fms_30j     = _safe_div(result.conso_fms_30j,     fact_30)
+    result.ratio_fms_periode = _safe_div(result.conso_fms_periode, fact_p_site)
+    result.ratio_fms_30j     = _safe_div(result.conso_fms_30j,     fact_30_site)
     result.ratio_histo_3mois = _safe_div(result.histo_3mois_avg,   fact_30)
 
     # Ratios ACM informatifs (toujours calculés si donnée ACM dispo)
     if result.estim_conso_acm_periode is not None or result.estim_conso_acm_30j is not None:
-        result.ratio_acm_periode = _safe_div(result.estim_conso_acm_periode, fact_p)
-        result.ratio_acm_30j     = _safe_div(result.estim_conso_acm_30j,     fact_30)
+        result.ratio_acm_periode = _safe_div(result.estim_conso_acm_periode, fact_p_site)
+        result.ratio_acm_30j     = _safe_div(result.estim_conso_acm_30j,     fact_30_site)
 
     seuil_certif, seuil_analyse, seuil_incoherence = _seuils_mesure(result.invoice)
 

@@ -21,6 +21,11 @@ LIBELLES = {
 MAX_ANOMALIES = 1000
 
 
+def _taux(n, d):
+    """n / d arrondi à 4 décimales ; None si rien n'est évaluable (non calculable ≠ 0)."""
+    return round(n / d, 4) if d else None
+
+
 def synthese_controles(batch) -> dict:
     rows = (batch.results.select_related("invoice", "site")
             .order_by("id")
@@ -46,6 +51,7 @@ def synthese_controles(batch) -> dict:
                                       "numero_compte_contrat": contrat, "status": status,
                                       "code": code, "message": c.get("message", "")})
         nb_avec_ko += ko
+    tot_ok, tot_ko, tot_ne = (sum(l[k] for l in par_code.values()) for k in (OK, KO, NE))
     return {
         "batch_id": batch.id,
         "echeance_year": batch.echeance_year,
@@ -54,8 +60,13 @@ def synthese_controles(batch) -> dict:
         "nb_controles": nb_controlees,
         "nb_non_controles": nb - nb_controlees,
         "nb_avec_anomalie": nb_avec_ko,
+        # CE-29 : couverture (part des contrôles évaluables) publiée à côté de la conformité.
+        "taux_couverture": _taux(tot_ok + tot_ko, tot_ok + tot_ko + tot_ne),
+        "taux_conformite": _taux(tot_ok, tot_ok + tot_ko),
         "par_code": [{"code": l["code"], "libelle": l["libelle"], "ok": l[OK], "ko": l[KO],
-                      "non_evaluable": l[NE]} for l in par_code.values()],
+                      "non_evaluable": l[NE],
+                      "taux_couverture": _taux(l[OK] + l[KO], l[OK] + l[KO] + l[NE]),
+                      "taux_conformite": _taux(l[OK], l[OK] + l[KO])} for l in par_code.values()],
         "anomalies": anomalies,
         "anomalies_tronquees": sum(l[KO] for l in par_code.values()) > len(anomalies),
     }
