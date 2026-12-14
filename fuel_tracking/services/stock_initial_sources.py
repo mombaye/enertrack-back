@@ -84,6 +84,11 @@ FMS_SEUIL_AUTO_PCT = 90.0
 PARAM_END_WINDOW = (-15, 1)
 PARAM_INTERVAL_MIN_D, PARAM_INTERVAL_MAX_D = 10, 45
 SRC_GUARD_FILE = "Sociétés de gardiennage"   # fichiers Loliforce / SCSS importés dans Configuration (novembre et après, 09/12/2026)
+# Relevé de gardiennage saisi en cm sur un site dont la cuve n'est que PROPOSÉE : litres ESTIMÉS à l'import (estimated_liters,
+# « avec réserve »). Le moteur de bilan (stock_period_balance._candidate) les retenait déjà ; le tableau les ignorait, d'où
+# ~105 sites de novembre sans stock de fin (décision de l'utilisateur du 14/12/2026, réglage FUEL_GUARD_CM_ESTIME).
+SRC_GUARD_FILE_EST = "Sociétés de gardiennage (cm converti, estimé avec réserve)"
+GUARD_ESTIMATE_MODES = ("CM_CONVERTI_CUVE_GEOMETRIQUE_RESERVE", "CM_CONVERTI_CUVE_PROPOSEE_RESERVE")
 SRC_REFUEL = "Refueling ENOC"   # niveau / compteur avant ou après un refueling (Carte Total, Truck)
 
 
@@ -623,9 +628,17 @@ def _refuel_readings(pairs) -> dict:
     return {k: v for k, v in refuel_readings(movs).items() if k in pairs}
 
 
+def guard_cm_estime() -> bool:
+    """Litres estimés (cm + cuve proposée, avec réserve) des fichiers de gardiennage admis comme stock (défaut : oui)."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_GUARD_CM_ESTIME", True))
+
+
 def guard_file_readings(pairs) -> dict:
     """(site, jour) → [relevé] des fichiers des sociétés de gardiennage (Loliforce / SCSS) importés, du jour exact. Litres
-    seulement s'ils sont connus (saisis ou convertis depuis les cm) ; plusieurs cuves le même jour : somme, sinon rien."""
+    connus (saisis, ou convertis depuis les cm avec une cuve validée) ; sinon, si toutes les cuves du jour ont une estimation
+    « avec réserve » (cm + cuve proposée, cf. guard_cm_estime), relevé ESTIMÉ (type gardien_fichier_estime) ; plusieurs cuves
+    le même jour : somme ; une cuve sans valeur : rien (jamais une somme partielle)."""
     from django.utils import timezone
 
     from fuel_tracking.models import FuelStockObservation as Obs
@@ -637,18 +650,26 @@ def guard_file_readings(pairs) -> dict:
     qs = (Obs.objects.filter(source_type__in=("LOLIFORCE", "SCSS"), site_id__in={s for s, _ in pairs},
                              observation_datetime__date__in={d for _, d in pairs})
           .exclude(validation_status="REJECTED")
-          .values("site_id", "observation_datetime", "level_liters", "hour_meter", "source_type", "source_reference"))
+          .values("site_id", "observation_datetime", "level_liters", "estimated_liters", "estimation_mode", "hour_meter",
+                  "source_type", "source_reference"))
     for o in qs:
         k = (o["site_id"], timezone.localtime(o["observation_datetime"]).date())
         if k in pairs:
             grouped.setdefault((*k, o["source_type"]), []).append(o)
     out: dict = {}
+    estime_ok = guard_cm_estime()
     for (site, day, src), obs in grouped.items():
-        litres = None if any(o["level_liters"] is None for o in obs) else round(sum(float(o["level_liters"]) for o in obs), 3)
+        typ, litres = "gardien_fichier", None
+        if all(o["level_liters"] is not None for o in obs):
+            litres = round(sum(float(o["level_liters"]) for o in obs), 3)
+        elif estime_ok and all(o["level_liters"] is not None or (o["estimated_liters"] is not None
+                                                                 and o["estimation_mode"] in GUARD_ESTIMATE_MODES) for o in obs):
+            typ = "gardien_fichier_estime"
+            litres = round(sum(float(o["level_liters"] if o["level_liters"] is not None else o["estimated_liters"]) for o in obs), 3)
         cpt = next((float(o["hour_meter"]) for o in obs if o["hour_meter"] is not None), None)
         if litres is None and cpt is None:
             continue
-        out.setdefault((site, day), []).append({"type": "gardien_fichier", "heure": day.isoformat(), "litres": litres, "compteur": cpt,
+        out.setdefault((site, day), []).append({"type": typ, "heure": day.isoformat(), "litres": litres, "compteur": cpt,
                                                 "ref": f"{src.title()} — {obs[0]['source_reference'] or ''}".strip(" —")})
     return out
 
@@ -664,7 +685,8 @@ def enoc_reading(guard: dict | None, refuels: list | None, files: list | None = 
     key = lambda x: (x.get("heure") or "", x.get("type") in ("apres", "apres_estime"))  # noqa: E731
     lit = max((x for x in cands if x.get("litres") is not None), key=key, default=None)
     cpt = max((x for x in cands if x.get("compteur") is not None), key=key, default=None)
-    label = lambda x: ({"gardien": SRC_GUARD, "gardien_fichier": SRC_GUARD_FILE}.get(x["type"], SRC_REFUEL)) if x else None  # noqa: E731
+    label = lambda x: ({"gardien": SRC_GUARD, "gardien_fichier": SRC_GUARD_FILE, "gardien_fichier_estime": SRC_GUARD_FILE_EST}  # noqa: E731
+                       .get(x["type"], SRC_REFUEL)) if x else None
     return {"litres": lit["litres"] if lit else None, "compteur": cpt["compteur"] if cpt else None, "source": label(lit), "source_compteur": label(cpt),
             "releve": lit, "releve_compteur": cpt, "nb_releves": len(cands),
             "ecartes": [x["motif"] for x in (refuels or []) if x.get("type") == "ecarte"] or None}
@@ -3000,7 +3022,7 @@ def enoc_litres_retenables(g: dict, terrain) -> tuple[float | None, str | None]:
     g = g or {}
     x = g.get("releve") or {}
     t = x.get("type")
-    if t in (None, "gardien", "gardien_fichier", "apres"):
+    if t in (None, "gardien", "gardien_fichier", "gardien_fichier_estime", "apres"):
         return g.get("litres"), None
     ref = x.get("ref") or ""
     cloture = bool(x.get("cloture")) or t == "apres" or (t == "apres_estime" and x.get("cloture"))

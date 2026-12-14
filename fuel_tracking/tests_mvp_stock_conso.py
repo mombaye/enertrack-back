@@ -1237,9 +1237,10 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertEqual((f["retenue_l"], f["source"]), (None, None))
         self.assertIn("85 % < 90 %", f["fms_ecarte_motif"])
 
+    @override_settings(FUEL_PARAM_END_WINDOW=(-15, 1))
     def test_r08_releve_de_fin_le_plus_proche_du_dernier_jour(self):
-        """Spec v1.2 R-08 : relevé admis le plus proche du 30/11 entre le 15/11 et le 01/12 ; à distance égale, celui du mois ;
-        sa date devient la Date de Relevé Finale. Rien dans la fenêtre : 30/11, n.d. avec la raison."""
+        """Spec v1.2 R-08 (fenêtre de la spec, J−15 à J+1) : relevé admis le plus proche du 30/11 entre le 15/11 et le 01/12 ; à
+        distance égale, celui du mois ; sa date devient la Date de Relevé Finale. Rien dans la fenêtre : 30/11, n.d. avec la raison."""
         from datetime import date
 
         from fuel_tracking.services import stock_initial_sources as S
@@ -1260,6 +1261,20 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-11-30", None, None))
         self.assertIn("du 15/11/2026 au 01/12/2026", f["retenue_motif"])
         self.assertEqual(r["ravitaillement"]["date_finale_source"], "CALCULEE")
+
+    def test_r08_fenetre_par_defaut_jusqu_a_j_plus_5(self):
+        """14/12/2026 : fenêtre par défaut portée à J+5 (relevés faits début décembre). Le plus proche du 30/11 reste prioritaire ;
+        au-delà du 05/12 : hors fenêtre."""
+        from datetime import date
+
+        r = self._nov_final(guard_days=[(date(2026, 11, 14), 530), (date(2026, 12, 2), 480)])
+        self.assertEqual((r["stock_final_sources"]["date"], r["stock_final_sources"]["retenue_l"]), ("2026-12-02", 480.0))
+        r = self._nov_final(guard_days=[(date(2026, 11, 28), 510), (date(2026, 12, 3), 480)])   # le plus proche du 30/11 gagne
+        self.assertEqual(r["stock_final_sources"]["date"], "2026-11-28")
+        r = self._nov_final(guard_days=[(date(2026, 11, 14), 530), (date(2026, 12, 6), 480)])   # J+6 : hors fenêtre
+        f = r["stock_final_sources"]
+        self.assertEqual((f["retenue_l"], f["source"]), (None, None))
+        self.assertIn("du 15/11/2026 au 05/12/2026", f["retenue_motif"])
 
     def test_r10_intervalle_hors_10_45_jours(self):
         """Spec v1.2 R-10 : relevés de début et de fin à moins de 10 jours → variation non validable (SE-02)."""

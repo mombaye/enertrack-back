@@ -527,6 +527,12 @@ FUEL_GENSET_DB_MONTH = os.getenv("FUEL_GENSET_DB_MONTH", "2026-09")
 FUEL_FINAL_STOCK_SOURCES = [x.strip() for x in os.getenv("FUEL_FINAL_STOCK_SOURCES", "ENOC_TERRAIN,ENOC_GARDIENNAGE,ENOC").split(",") if x.strip()]
 # Stock final (à partir de FUEL_APP_STOCK_START) : relevé ENOC accepté jusqu'à N jours APRÈS la fin de période, avec réserve (08/12/2026)
 FUEL_FINAL_STOCK_POST_DAYS = int(os.getenv("FUEL_FINAL_STOCK_POST_DAYS", "5"))
+# R-08 (tableau Suivi Carburant) : fenêtre du relevé de fin, en jours autour du dernier jour du mois (« avant,après »).
+# Porté de J+1 à J+5 le 14/12/2026 (décision de l'utilisateur) : relevés faits début du mois suivant, comme le moteur de bilan
+# (FUEL_FINAL_STOCK_POST_DAYS) ; la simulation de novembre donne +20 sites et un ratio variation / théorie plus proche de 1.
+FUEL_PARAM_END_WINDOW = tuple(int(x) for x in os.getenv("FUEL_PARAM_END_WINDOW", "-15,5").split(","))
+# Relevés Loliforce / SCSS saisis en cm (cuve seulement proposée) : litres estimés « avec réserve » admis comme stock (14/12/2026).
+FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.
 FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS = int(os.getenv("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", "6"))

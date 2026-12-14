@@ -592,7 +592,28 @@ def analyse_synthese(rows: list[dict]) -> dict:
                          "Variation négative": sum(1 for a in parts[k] if a.get("alerte") == "Variation négative"),
                          "sans conso théorique": sum(1 for a in parts[k] if a.get("conso_theorique_retenue_l") is None)}
         out.append(g)
-    return {"groupes": out, "total": {"libelle": "Tous les sites du tableau", **bloc([r.get("analyse_variation") or {} for r in rows])}}
+    tous = [r.get("analyse_variation") or {} for r in rows]
+    return {"groupes": out, "total": {"libelle": "Tous les sites du tableau", **bloc(tous)}, "comparaison": comparaison_significative(tous)}
+
+
+def comparaison_significative(items: list[dict]) -> dict:
+    """Variation de stock Vs conso théorique sur les sites COHÉRENTS (14/12/2026) : les deux valeurs connues et une variation
+    ≥ 0. Une variation négative (stock qui monte sans livraison enregistrée) est physiquement impossible : livraison absente
+    d'ENOC ou relevé faux. Gardée dans le total et le groupe « alerte », elle faisait tomber la somme à 57 % de la théorie en
+    novembre 2026 (118 % sans elle) : elle est ici comptée à part, à corriger, jamais mélangée à la comparaison.
+    Ratio global = Σ variations / Σ théoriques (jamais une moyenne de pourcentages) ; médiane des ratios par site en plus."""
+    both = [a for a in items if a.get("conso_theorique_retenue_l") is not None and a.get("variation_l") is not None]
+    ok = [a for a in both if float(a["variation_l"]) >= 0]
+    neg = [a for a in both if float(a["variation_l"]) < 0]
+    st = sum(float(a["conso_theorique_retenue_l"]) for a in ok)
+    sv = sum(float(a["variation_l"]) for a in ok)
+    ratios = sorted(float(a["variation_l"]) / float(a["conso_theorique_retenue_l"]) for a in ok if float(a["conso_theorique_retenue_l"]) > 0)
+    mid = len(ratios) // 2
+    mediane = None if not ratios else ratios[mid] if len(ratios) % 2 else (ratios[mid - 1] + ratios[mid]) / 2
+    return {"sites": len(ok), "conso_theorique_l": round(st, 1) if ok else None, "variation_l": round(sv, 1) if ok else None,
+            "variation_pct_theorique": round(100 * sv / st, 1) if st else None,
+            "ratio_median": round(mediane, 2) if mediane is not None else None,
+            "negatives": {"sites": len(neg), "variation_l": round(sum(float(a["variation_l"]) for a in neg), 1) if neg else None}}
 
 
 def backfill_file_kpis() -> int:

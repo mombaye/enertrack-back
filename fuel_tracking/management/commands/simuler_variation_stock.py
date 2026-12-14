@@ -21,7 +21,7 @@ from fuel_tracking.services.closing_kpis import analyse_synthese
 
 # Étapes CUMULATIVES (chaque étape garde les assouplissements des précédentes)
 ETAPES = [
-    ("E0  Règles actuelles (Fuel Sensor ≥ 90 %, relevé de fin du J-15 au J+1, intervalle 10–45 j)", {}),
+    ("E0  Règles actuelles (réglages du serveur : Fuel Sensor, fenêtre du relevé de fin, intervalle)", {}),
     ("E1  Fuel Sensor retenu dès 80 % de fiabilité", {"FUEL_FMS_SEUIL_AUTO_PCT": 80}),
     ("E2  + Fuel Sensor dès 70 %", {"FUEL_FMS_SEUIL_AUTO_PCT": 70}),
     ("E3  + relevé de fin cherché jusqu'au J+5 (relevés faits début du mois suivant)",
