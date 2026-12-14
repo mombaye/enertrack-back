@@ -798,12 +798,12 @@ def _final_nd_motif(r: dict) -> str:
 
 def fms_final_regle() -> str:
     """Règle du Fuel Sensor pour le stock FINAL des mois sans fichier de clôture (novembre et après) :
-      - « FICHIER » (défaut, décision de l'utilisateur du 14/12/2026) : comme octobre, statut de fiabilité DÉCLARÉ « Oui » dans le
-        dernier fichier « Fiabilité capteurs » importé (celui d'octobre, gardé pour novembre) ;
-      - « CALCUL » (règle du 10/12/2026) : fiabilité calculée 30 j ≥ FUEL_FMS_SEUIL_AUTO_PCT."""
+      - « CALCUL » (défaut, règle du 10/12/2026 confirmée par l'utilisateur le 14/12/2026) : fiabilité calculée ≥ FUEL_FMS_SEUIL_AUTO_PCT ;
+      - « FICHIER » : statut de fiabilité DÉCLARÉ « Oui » dans le dernier fichier « Fiabilité capteurs » importé (le fichier du
+        02/12/2026 n'a aucun « Oui » : aucun Fuel Sensor retenu avec cette règle)."""
     from django.conf import settings
-    v = str(getattr(settings, "FUEL_FMS_FINAL_REGLE", "FICHIER")).strip().upper()
-    return v if v in ("FICHIER", "CALCUL") else "FICHIER"
+    v = str(getattr(settings, "FUEL_FMS_FINAL_REGLE", "CALCUL")).strip().upper()
+    return v if v in ("FICHIER", "CALCUL") else "CALCUL"
 
 
 def fms_final_retenable(fiab: dict, site: str, d: date | None, has_fms: bool, statuts: dict | None) -> tuple[bool, str | None]:

@@ -532,10 +532,10 @@ FUEL_FINAL_STOCK_POST_DAYS = int(os.getenv("FUEL_FINAL_STOCK_POST_DAYS", "5"))
 # (FUEL_FINAL_STOCK_POST_DAYS) ; la simulation de novembre donne +20 sites et un ratio variation / théorie plus proche de 1.
 FUEL_PARAM_END_WINDOW = tuple(int(x) for x in os.getenv("FUEL_PARAM_END_WINDOW", "-15,5").split(","))
 # Relevés Loliforce / SCSS saisis en cm (cuve seulement proposée) : litres estimés « avec réserve » admis comme stock (14/12/2026).
-# Fuel Sensor retenu pour le stock FINAL des mois sans fichier de clôture : « FICHIER » = statut déclaré « Oui » du dernier fichier
-# « Fiabilité capteurs » (celui d'octobre, gardé pour novembre : décision de l'utilisateur du 14/12/2026) ; « CALCUL » = fiabilité
-# calculée ≥ FUEL_FMS_SEUIL_AUTO_PCT (règle du 10/12/2026).
-FUEL_FMS_FINAL_REGLE = os.getenv("FUEL_FMS_FINAL_REGLE", "FICHIER")
+# Fuel Sensor retenu pour le stock FINAL des mois sans fichier de clôture : « CALCUL » (défaut) = fiabilité calculée
+# ≥ FUEL_FMS_SEUIL_AUTO_PCT (règle du 10/12/2026, confirmée par l'utilisateur le 14/12/2026 : le fichier « Fiabilité capteurs » du
+# 02/12 ne déclare aucun Fuel Sensor « Oui ») ; « FICHIER » = statut déclaré « Oui » du dernier fichier « Fiabilité capteurs ».
+FUEL_FMS_FINAL_REGLE = os.getenv("FUEL_FMS_FINAL_REGLE", "CALCUL")
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.
