@@ -1,6 +1,6 @@
 from django.urls import path, include
 from .views import (
-    SiteImportView, ping, protected_ping, SiteViewSet, GridTargetRuleViewSet, GridTargetRuleImportView,
+    SiteImportView, ping, protected_ping, sync_freshness_view, SiteViewSet, GridTargetRuleViewSet, GridTargetRuleImportView,
     NotificationListView, NotificationMarkReadView, NotificationMarkAllReadView,
 )
 from rest_framework.routers import DefaultRouter
@@ -12,6 +12,7 @@ router.register(r"grid-target-rules", GridTargetRuleViewSet, basename="grid-targ
 urlpatterns = [
     path("ping/", ping),
     path("secure-ping/", protected_ping),
+    path("sync-freshness/", sync_freshness_view, name="sync-freshness"),
     path("import/", SiteImportView.as_view(), name='site-import'),
     path("grid-target-rules/import/", GridTargetRuleImportView.as_view(), name="grid-target-rule-import"),
 

@@ -104,8 +104,7 @@ def main():
 
     df_clean[FEATURES] = df_clean[FEATURES].replace([np.inf, -np.inf], np.nan).fillna(0)
 
-
-        X = df_clean[FEATURES]
+    X = df_clean[FEATURES]
     y = df_clean[TARGET].astype(float)
 
     periods = sorted(df_clean["period_int"].unique())

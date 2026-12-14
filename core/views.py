@@ -33,6 +33,14 @@ def protected_ping(request):
     return Response({"message": f"Bonjour {request.user.username}, accès autorisé."})
 
 
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def sync_freshness_view(request):
+    """Fraîcheur des synchronisations automatiques (lecture seule) — voir core/sync_freshness.py."""
+    from .sync_freshness import sync_freshness
+    return Response(sync_freshness())
+
+
 class SitePagination(PageNumberPagination):
     """Gestion des sites : pagination serveur, taille de page demandée par le client (max 1000)."""
     page_size = 20

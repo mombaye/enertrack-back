@@ -103,7 +103,7 @@ def build_training_dataframe() -> pd.DataFrame:
     df["month_days"] = df.apply(lambda r: _month_days(r["year"], r["month"]), axis=1)
     df["observed_month_ratio"] = (pd.to_numeric(df["nb_jours"], errors="coerce").fillna(30) / df["month_days"]).clip(0, 1)
     df["is_partial_billing"] = (df["observed_month_ratio"] < 0.85).astype(int)
-     df["conso_month_projected_kwh"] = df.apply(lambda r: _safe_month_projected(r["conso_kwh"], r["nb_jours"], r["year"], r["month"]), axis=1)
+    df["conso_month_projected_kwh"] = df.apply(lambda r: _safe_month_projected(r["conso_kwh"], r["nb_jours"], r["year"], r["month"]), axis=1)
 
     print(f"    → {len(df)} lignes billing · {df['site_id'].nunique()} sites")
 
@@ -152,7 +152,7 @@ def build_training_dataframe() -> pd.DataFrame:
     df = df.sort_values(["site_id", "year", "month"]).reset_index(drop=True)
     value_map = {(r.site_id, int(r.year), int(r.month)): float(r.conso_month_projected_kwh or 0) for r in df.itertuples()}
 
-        for lag in [1, 2, 3, 6, 12, 24]:
+    for lag in [1, 2, 3, 6, 12, 24]:
         vals = []
         for r in df.itertuples():
             y, m = _month_add(int(r.year), int(r.month), -lag)
@@ -178,7 +178,7 @@ def build_training_dataframe() -> pd.DataFrame:
         else 0,
         axis=1,
     )
-        df["period_key"] = df["year"] * 100 + df["month"]
+    df["period_key"] = df["year"] * 100 + df["month"]
     df["is_hivernage"] = df["month"].isin([6, 7, 8, 9, 10]).astype(int)
     df["marge_statut_bin"] = (df["marge_statut"] == "NOK").astype(int)
     df["recurrence_score"] = pd.to_numeric(df["recurrence_mois_nok"], errors="coerce").fillna(0)

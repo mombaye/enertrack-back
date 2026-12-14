@@ -301,6 +301,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'certification.watchdog_stalled_batches',
         'schedule': crontab(minute='*/10'),
     },
+    # Fraîcheur des synchronisations : une synchro qui ne réussit plus dans son délai est signalée dans les logs (ERROR).
+    'core-sync-freshness-hourly': {
+        'task': 'core.check_sync_freshness',
+        'schedule': crontab(minute=29),
+    },
     # 14/12/2026 : imports de facturation restés « En cours » après l'arrêt d'un worker → Échec (réimportables).
     'billing-import-watchdog-10min': {
         'task': 'billing.watchdog_stalled_imports',
