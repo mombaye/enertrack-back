@@ -2806,7 +2806,9 @@ def _releve_detail(g: dict) -> dict | None:
     """Détail du relevé ENOC affiché au survol de la colonne « Société de gardiennage / Refueling ENOC »."""
     if not g or (g.get("litres") is None and g.get("compteur") is None and not g.get("ecartes")):
         return None
-    keep = ("type", "heure", "ref", "quantite_l", "famille", "mouvement", "cloture", "approuve_l", "importe")
+    # « litres » (niveau lu) : nécessaire à refuel_double_count pour reconnaître un ticket non clôturé retenu comme niveau avant +
+    # quantité approuvée (sans lui, la livraison comprise dans le stock final n'était jamais ajoutée aux entrées, 14/12/2026)
+    keep = ("type", "heure", "ref", "litres", "quantite_l", "famille", "mouvement", "cloture", "approuve_l", "importe")
     return {"source": g.get("source"), "releve": {k: (g.get("releve") or {}).get(k) for k in keep} if g.get("releve") else None,
             "source_compteur": g.get("source_compteur"),
             "releve_compteur": {k: (g.get("releve_compteur") or {}).get(k) for k in keep} if g.get("releve_compteur") else None,

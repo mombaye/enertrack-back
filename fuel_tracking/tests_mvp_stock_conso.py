@@ -4569,6 +4569,29 @@ class EnocReadingRefuelTests(SimpleTestCase):
         # compteur 0 h et niveau absent : rien
         self.assertEqual(S.refuel_readings([self.mov(id=3, requested_at=t, generator_hourmeter_before_h=0)]), {})
 
+    def test_stock_final_ticket_non_cloture_livraison_ajoutee(self):
+        """14/12/2026 (KLK_0870) : stock final = ticket validé non clôturé, niveau avant 312 L + 1 688 L approuvés = 2 000 L. La
+        livraison est dans le stock final : elle doit être ajoutée aux entrées, par le même chemin que l'écran (_releve_detail)."""
+        from datetime import datetime
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        t = datetime(2026, 11, 19, 18, 14)
+        from datetime import timedelta
+
+        # refueling prévu deux jours plus tard : le jour du relevé n'a que le niveau AVANT du ticket (cas de la prod)
+        m = self.mov(id=9, enoc_reference="FUEL-261119-YG", type_family="TRUCK", raw_status="validated", requested_at=t,
+                     planned_at=t + timedelta(days=2), tank_level_before_l=312, tank_level_before_cm=40, approved_quantity_l=1688)
+        g = S.enoc_reading(None, S.refuel_readings([m])[("MBR_1018", t.date())])
+        self.assertEqual((g["releve"]["type"], g["releve"]["cloture"]), ("avant", False))
+        litres, motif = S.enoc_litres_retenables(g, None)
+        self.assertEqual((litres, motif), (2000.0, None))
+        r = {"ravitaillement": {"carte_total_l": 0.0, "eydon_l": 0.0},
+             "stock_final_sources": {"source": S.SRC_REFUEL, "retenue_l": litres, "releve_enoc": S._releve_detail(g)}}
+        S.refuel_double_count(r, {})
+        self.assertEqual(r["ravitaillement"]["eydon_l"], 1688.0)
+        self.assertEqual([c["delta_l"] for c in r["ravitaillement"]["corrections_refueling"]], [1688.0])
+
     def test_double_comptage(self):
         from fuel_tracking.services import stock_initial_sources as S
 

@@ -58,6 +58,16 @@ for t in (EQ.objects.filter(win, site_id_resolved__in=sites).exclude(type_family
                   "actual_operation_at", "integrated_quantity_l", "actual_quantity_l")):
     tickets[t["site_id_resolved"]].append(t)
 
+# Ponctions (transferts entre sites) où le site est destinataire (site de la demande) ou source (« Site source » ENOC)
+ponctions = defaultdict(list)
+for t in (EQ.objects.filter(win, type_family="PONCTION").filter(Q(site_id_resolved__in=sites) | Q(ponction_source_site_resolved__in=sites))
+          .values("site_id_resolved", "ponction_source_site_resolved", "enoc_reference", "raw_status", "transfer_status",
+                  "accounting_at", "approved_quantity_l", "tank_level_before_l", "tank_level_after_l", "source_level_before_l",
+                  "source_level_after_l")):
+    for sid_p, role in ((t["site_id_resolved"], "destinataire"), (t["ponction_source_site_resolved"], "source")):
+        if sid_p in sites:
+            ponctions[sid_p].append((role, t))
+
 causes = Counter()
 litres = Counter()
 lignes = []
@@ -124,4 +134,11 @@ for sid, v, d0, d1, si, li, sf, lf, cause, manque, entrees, corr, releve, autour
         print(f"        relevé de fin ENOC : {releve}")
     for x in autour:
         print(f"        ticket : {x}")
+    for role, t in ponctions.get(sid, []):
+        f = lambda v: f"{float(v):g}" if v is not None else "—"  # noqa: E731
+        print(f"        ponction : {t['enoc_reference']} « {t['raw_status']} » {t['transfer_status']} compta "
+              f"{loc(t['accounting_at']):%d/%m} " if t["accounting_at"] else f"        ponction : {t['enoc_reference']} compta — ", end="")
+        print(f"{f(t['approved_quantity_l'])} L ; ce site = {role} ; destinataire {t['site_id_resolved']} niveau {f(t['tank_level_before_l'])}"
+              f"→{f(t['tank_level_after_l'])} L ; source {t['ponction_source_site_resolved']} niveau {f(t['source_level_before_l'])}"
+              f"→{f(t['source_level_after_l'])} L")
 print("\nRien n'a été modifié.")
