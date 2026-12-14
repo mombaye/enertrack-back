@@ -1,7 +1,8 @@
 """Simulation LECTURE SEULE de la « Variation de stock » du Suivi Carburant > Consommations, étape par étape.
 
-Refait le calcul de l'écran pour un mois en assouplissant UNE règle de plus à chaque étape (seuil de fiabilité Fuel Sensor,
-fenêtre du relevé de fin R-08, intervalle R-10), pour voir combien de sites deviennent calculables et si la variation de stock
+Refait le calcul de l'écran pour un mois avec les règles actuelles (E0), puis avec des variantes qui changent UNE règle
+(Fuel Sensor selon la fiabilité calculée au lieu du fichier « Fiabilité capteurs », intervalle R-10) ; affiche aussi pourquoi
+le Fuel Sensor est écarté, pour voir combien de sites deviennent calculables et si la variation de stock
 reste cohérente avec la conso théorique. Rien n'est écrit (ni base, ni Snowflake, ni ENOC) ; les réglages ne sont changés que
 le temps du calcul (override_settings) : l'application n'est pas modifiée. Sert à préparer la décision du Fuel Manager.
 
@@ -19,15 +20,14 @@ from django.test import override_settings
 from fuel_tracking.services import stock_initial_sources as S
 from fuel_tracking.services.closing_kpis import analyse_synthese
 
-# Étapes CUMULATIVES (chaque étape garde les assouplissements des précédentes)
+# Variantes, chacune comparée aux règles actuelles (E0) ; une seule règle change par variante
 ETAPES = [
-    ("E0  Règles actuelles (réglages du serveur : Fuel Sensor, fenêtre du relevé de fin, intervalle)", {}),
-    ("E1  Fuel Sensor retenu dès 80 % de fiabilité", {"FUEL_FMS_SEUIL_AUTO_PCT": 80}),
-    ("E2  + Fuel Sensor dès 70 %", {"FUEL_FMS_SEUIL_AUTO_PCT": 70}),
-    ("E3  + relevé de fin cherché jusqu'au J+5 (relevés faits début du mois suivant)",
-     {"FUEL_FMS_SEUIL_AUTO_PCT": 70, "FUEL_PARAM_END_WINDOW": (-15, 5)}),
-    ("E4  + intervalle accepté de 7 à 60 j", {"FUEL_FMS_SEUIL_AUTO_PCT": 70, "FUEL_PARAM_END_WINDOW": (-15, 5),
-                                               "FUEL_PARAM_INTERVAL_MIN_D": 7, "FUEL_PARAM_INTERVAL_MAX_D": 60}),
+    ("E0  Règles actuelles (réglages du serveur)", {}),
+    ("E1  Fuel Sensor selon la fiabilité CALCULÉE ≥ 90 % (règle du 10/12) au lieu du fichier « Fiabilité capteurs »",
+     {"FUEL_FMS_FINAL_REGLE": "CALCUL", "FUEL_FMS_SEUIL_AUTO_PCT": 90}),
+    ("E2  Fuel Sensor selon la fiabilité calculée ≥ 80 %", {"FUEL_FMS_FINAL_REGLE": "CALCUL", "FUEL_FMS_SEUIL_AUTO_PCT": 80}),
+    ("E3  Fuel Sensor selon la fiabilité calculée ≥ 70 %", {"FUEL_FMS_FINAL_REGLE": "CALCUL", "FUEL_FMS_SEUIL_AUTO_PCT": 70}),
+    ("E4  Règles actuelles + intervalle accepté de 7 à 60 j", {"FUEL_PARAM_INTERVAL_MIN_D": 7, "FUEL_PARAM_INTERVAL_MAX_D": 60}),
 ]
 
 
@@ -61,6 +61,12 @@ def resume(titre, rows):
               f"Σ variation {sv_p:,.0f} L | {100 * sv_p / st_p:.0f} %".replace(",", " ") if st_p else "")
         if rat:
             print(f"  Ratio variation / théorique par site (hors négatives) : médiane {statistics.median(rat):.2f}")
+    avec_fs = [x for x in fin if x.get("fms_l") is not None]
+    print(f"  Fuel Sensor : niveau lu à la date de fin pour {len(avec_fs)} sites, retenu pour "
+          f"{sum(1 for x in fin if x.get('source') == S.SRC_FMS)} ; raisons d'écart :")
+    for m, n in Counter((x.get("fms_ecarte_motif") or "—").replace("Fuel Sensor écarté : ", "").split(" (règle")[0][:90]
+                        for x in avec_fs if x.get("source") != S.SRC_FMS).most_common(4):
+        print(f"    {n:5d}  {m}")
     print("  Principales raisons restantes du « non calculable » :")
     for m, n in Counter(court(a.get("variation_motif")) for a in av if a.get("variation_l") is None).most_common(5):
         print(f"    {n:5d}  {m}")
@@ -83,6 +89,16 @@ class Command(BaseCommand):
             raise CommandError("--mois attendu au format AAAA-MM") from exc
         base = _cached_build(a, b, {"date_debut": a.isoformat(), "date_fin": b.isoformat()})["rows"]
         print(f"Mois {a:%m/%Y} — sites du tableau : {len(base)}")
+        from django.conf import settings
+
+        from fuel_tracking.services import fiabilite_capteurs as FC
+
+        st = FC.statuts()
+        fichier = next(iter(st.values()), {}).get("fichier") if st else None
+        c = Counter({True: "Oui", False: "Non"}.get(v.get("fuel_sensor"), "vide") for v in st.values())
+        print(f"Fichier « Fiabilité capteurs » retenu : {fichier or 'aucun'} — {len(st)} sites (Oui {c['Oui']}, Non {c['Non']}, "
+              f"vide {c['vide']}) ; règle FUEL_FMS_FINAL_REGLE={S.fms_final_regle()}, "
+              f"FUEL_FMS_EXIGER_TAUX={bool(getattr(settings, 'FUEL_FMS_EXIGER_TAUX', False))}")
         for titre, cfg in ETAPES:
             rows = copy.deepcopy(base)
             with override_settings(**cfg):
