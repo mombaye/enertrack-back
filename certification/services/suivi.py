@@ -17,6 +17,7 @@ from django.db.models import Avg, Count, DurationField, ExpressionWrapper, F, Ma
 from django.db.models.functions import Abs
 from django.utils import timezone
 
+from billing.params import date_param, int_param
 from certification.models import CertificationBatch, CertificationResult, CertificationStatusHistory
 
 S = CertificationResult.Status
@@ -59,7 +60,7 @@ def _float(v):
 
 def apply_filters(qs, p):
     if p.get("cert_batch"):
-        qs = qs.filter(cert_batch_id=p["cert_batch"])
+        qs = qs.filter(cert_batch_id=int_param(p["cert_batch"], "cert_batch"))
     statuses = [s.strip().upper() for s in (p.get("status") or "").split(",") if s.strip()]
     if statuses:
         qs = qs.filter(status__in=statuses)
@@ -74,9 +75,9 @@ def apply_filters(qs, p):
     if p.get("invoice"):
         qs = qs.filter(invoice__numero_facture__icontains=p["invoice"])
     if p.get("date_from"):
-        qs = qs.filter(invoice__date_debut_periode__gte=p["date_from"])
+        qs = qs.filter(invoice__date_debut_periode__gte=date_param(p["date_from"], "date_from"))
     if p.get("date_to"):
-        qs = qs.filter(invoice__date_fin_periode__lte=p["date_to"])
+        qs = qs.filter(invoice__date_fin_periode__lte=date_param(p["date_to"], "date_to"))
     decision = (p.get("decision") or "").upper()
     if decision in ("APPROVED", "REJECTED"):
         qs = qs.filter(decision_validation=decision)

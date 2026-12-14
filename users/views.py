@@ -74,6 +74,10 @@ class UserViewSet(
     destroy  DELETE /api/users/{id}/
     toggle   POST   /api/users/{id}/toggle-active/
     """
+    # 14/12/2026 : liste complète (quelques dizaines de comptes) — la pagination globale de 20 masquait les suivants
+    # et faussait les compteurs Total / Admins / Actifs de la page Utilisateurs.
+    pagination_class = None
+
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):

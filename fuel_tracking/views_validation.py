@@ -35,8 +35,12 @@ class ValidationRunsView(APIView):
     def get(self, request):
         qs = FuelValidationRun.objects.all()
         if request.query_params.get("mois"):
-            y, m = map(int, request.query_params["mois"].split("-"))
-            qs = qs.filter(mois=date(y, m, 1))
+            try:   # 14/12/2026 : ?mois=2026 ou ?mois=abc → 400 au lieu d'une 500
+                y, m = map(int, request.query_params["mois"].split("-"))
+                mois = date(y, m, 1)
+            except ValueError:
+                return Response({"detail": "mois AAAA-MM requis"}, status=status.HTTP_400_BAD_REQUEST)
+            qs = qs.filter(mois=mois)
         return Response({"runs": [_run(r) for r in qs[:50]], "peut_valider": _validator(request)})
 
     def post(self, request):
@@ -48,9 +52,24 @@ class ValidationRunsView(APIView):
             date(y, m, 1)
         except ValueError:
             return Response({"detail": "mois AAAA-MM requis"}, status=status.HTTP_400_BAD_REQUEST)
-        from fuel_tracking.tasks import validation_conso_v12_run
+        from django.core.cache import cache
 
-        t = validation_conso_v12_run.delay(mois, request.user.username, request.data.get("sites") or None)
+        from fuel_tracking.tasks import VALIDATION_V12_LOCK, VALIDATION_V12_LOCK_TTL, validation_conso_v12_run
+
+        mois = f"{y:04d}-{m:02d}"
+        key = VALIDATION_V12_LOCK.format(mois=mois)
+        try:   # 14/12/2026 : un double clic ne lance plus deux runs complets du même mois en parallèle
+            acquired = cache.add(key, request.user.username or "écran", timeout=VALIDATION_V12_LOCK_TTL)
+        except Exception:
+            acquired = None
+        if acquired is False:
+            return Response({"detail": f"Un run de validation {mois} est déjà en cours."}, status=status.HTTP_409_CONFLICT)
+        try:
+            t = validation_conso_v12_run.delay(mois, request.user.username, request.data.get("sites") or None)
+        except Exception:
+            if acquired:
+                cache.delete(key)
+            raise
         return Response({"task_id": t.id, "mois": mois}, status=status.HTTP_202_ACCEPTED)
 
 

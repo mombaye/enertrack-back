@@ -1,4 +1,4 @@
-from venv import logger
+import logging
 from celery import shared_task
 import pandas as pd
 from io import BytesIO
@@ -6,6 +6,19 @@ from .models import Facture
 from core.models import Site
 from invoices.utils.parsers import safe_date, safe_decimal, safe_float, safe_int, safe_str
 from django.db import transaction
+
+logger = logging.getLogger(__name__)
+
+IMPORT_FIELDS = [
+    'site', 'police_number', 'contrat_number', 'typologie', 'categorie', 'societe', 'type_police',
+    'date_facture', 'date_echeance', 'montant_ht', 'montant_tco', 'montant_redevance', 'montant_tva',
+    'montant_ttc', 'montant_htva', 'montant_energie', 'montant_cosphi', 'date_ai', 'date_ni',
+    'index_ai_k1', 'index_ai_k2', 'index_ni_k1', 'index_ni_k2', 'consommation_kwh', 'rappel_majoration',
+    'nb_jours', 'ps', 'max_relevee', 'statut', 'observation', 'prime_fixe', 'conso_reactif', 'cos_phi',
+    'mois_echeance', 'annee_echeance', 'mois_business', 'annee_business', 'type_tarif', 'type_compte',
+    'numero_compteur',
+]
+
 
 @shared_task(name="invoices.import_factures")
 def import_factures_task(file_bytes):
@@ -37,8 +50,6 @@ def import_factures_task(file_bytes):
                 skipped += 1
                 errors.append(f"Ligne {idx+2}: numéro de facture vide")
                 continue
-        
-            print(row.get('CONS FACTURÉE'))
 
             data = {
                 'site': site,
@@ -83,6 +94,16 @@ def import_factures_task(file_bytes):
                 'numero_compteur': safe_str(row.get('N° COMPTEUR')),
             }
 
+            # 14/12/2026 : champs obligatoires en base — une seule ligne incomplète faisait échouer tout l'import
+            # (IntegrityError du bulk_create). La ligne est ignorée et signalée.
+            manquants = [lib for lib, k in (("N° POLICE", "police_number"), ("N°COMPTE CONTRAT", "contrat_number"),
+                                            ("DATE FACTURE", "date_facture"), ("MONTANT HT", "montant_ht"))
+                         if data[k] in (None, "")]
+            if manquants:
+                skipped += 1
+                errors.append(f"Ligne {idx+2}: {', '.join(manquants)} manquant(s)")
+                continue
+
             if facture_number in factures_existantes:
                 f = factures_existantes[facture_number]
                 for k, v in data.items():
@@ -94,15 +115,15 @@ def import_factures_task(file_bytes):
                 created += 1
 
         except Exception as e:
-            print(e)
             skipped += 1
             errors.append(f"Ligne {idx+2}: {str(e)}")
 
     logger.warning(f"Avant transaction: créer {len(to_create)}, MAJ {len(to_update)}")
     with transaction.atomic():
         Facture.objects.bulk_create(to_create, batch_size=1000)
-        Facture.objects.bulk_update(to_update, fields=data.keys(), batch_size=1000)
-    logger.warning(f"Avant transaction: créer {len(to_create)}, MAJ {len(to_update)}")
+        if to_update:   # 14/12/2026 : liste de champs constante (`data` n'existait pas si aucune ligne valide)
+            Facture.objects.bulk_update(to_update, fields=IMPORT_FIELDS, batch_size=1000)
+    logger.warning(f"Après transaction: créées {len(to_create)}, MAJ {len(to_update)}")
 
     return {
         "message": f"{created} créées, {updated} modifiées",

@@ -158,6 +158,48 @@ def filtered(params):
     return qs
 
 
+FACETS_TTL_S = 5 * 60
+
+
+def enoc_facets() -> dict:
+    """Listes des filtres de l'écran ENOC (valeurs distinctes de toute la table). 14/12/2026 : DISTINCT en base au lieu de
+    rapatrier chaque colonne entière à chaque page, et résultat en cache 5 min (codes d'alerte lus dans le JSON)."""
+    from django.core.cache import cache
+
+    from fuel_tracking.models import FuelEnocQualifiedMovement as M
+
+    key = "fuel_tracking:enoc:facettes:v1"
+    try:
+        cached = cache.get(key)
+    except Exception:
+        cached = None
+    if cached is not None:
+        return cached
+
+    def distinct(field):
+        return sorted(v for v in M.objects.order_by().values_list(field, flat=True).distinct() if v)
+
+    facets = {
+        "types_bruts": distinct("raw_movement_type"),
+        "statuts_enoc": distinct("raw_status"),
+        "qualifications": [{"key": k, "label": lbl} for k, lbl in M.ExecutionState.choices],
+        "classifications": distinct("business_classification"),
+        "anomalies": sorted({a.get("code") for al in M.objects.exclude(alerts=[]).exclude(alerts__isnull=True)
+                             .values_list("alerts", flat=True) for a in (al or []) if a.get("code")}),
+        "zones": distinct("zone"),
+        "pays": distinct("country"),
+        "integrations": [{"key": k, "label": lbl} for k, lbl in M.IntegrationStatus.choices],
+        "qualites": distinct("quality_status"),
+        "causes": [{"key": k, "label": CAUSE_LABEL[k]} for k in CAUSE_LABEL
+                   if M.objects.filter(non_integration_cause=k).exists()],
+    }
+    try:
+        cache.set(key, facets, FACETS_TTL_S)
+    except Exception:
+        pass
+    return facets
+
+
 class EnocMovementListView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -178,19 +220,7 @@ class EnocMovementListView(APIView):
         total = qs.count()
         start = (page - 1) * limit
         data = [row(q) for q in qs.order_by("-actual_operation_at", "-requested_at", "-id")[start:start + limit]]
-        facets = {
-            "types_bruts": sorted({v for v in M.objects.values_list("raw_movement_type", flat=True) if v}),
-            "statuts_enoc": sorted({v for v in M.objects.values_list("raw_status", flat=True) if v}),
-            "qualifications": [{"key": k, "label": lbl} for k, lbl in M.ExecutionState.choices],
-            "classifications": sorted(set(M.objects.values_list("business_classification", flat=True))),
-            "anomalies": sorted({a.get("code") for al in M.objects.values_list("alerts", flat=True) for a in (al or []) if a.get("code")}),
-            "zones": sorted({v for v in M.objects.values_list("zone", flat=True) if v}),
-            "pays": sorted({v for v in M.objects.values_list("country", flat=True) if v}),
-            "integrations": [{"key": k, "label": lbl} for k, lbl in M.IntegrationStatus.choices],
-            "qualites": sorted({v for v in M.objects.values_list("quality_status", flat=True) if v}),
-            "causes": [{"key": k, "label": CAUSE_LABEL[k]} for k in CAUSE_LABEL
-                       if M.objects.filter(non_integration_cause=k).exists()],
-        }
+        facets = enoc_facets()
         return Response({"data": data, "pagination": _pagination(page, limit, total), "totaux": totals, "facettes": facets,
                          "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,
                          "regles": [

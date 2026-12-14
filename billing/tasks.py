@@ -36,7 +36,27 @@ from .views import (
 from .utils import parse_decimal_fr
 
 
+# 14/12/2026 — progression publiée AUSSI en cache : l'import tourne dans une seule transaction (tout ou rien),
+# donc les écritures en base de la progression ne sont visibles qu'au commit (écran figé à 5 %). Le cache, lui,
+# est visible tout de suite ; /task-status/ et le watchdog le lisent en priorité.
+PROGRESS_TTL_S = 3 * 3600
+STALL_AFTER_S = 2 * 3600 + 15 * 60          # au-delà de la limite dure Celery (2 h) : la tâche est forcément morte
+
+
+def progress_key(batch_id: int) -> str:
+    return f"billing:import:{batch_id}:progress"
+
+
+def cached_progress(batch_id: int) -> Optional[dict]:
+    from django.core.cache import cache
+    try:
+        return cache.get(progress_key(batch_id))
+    except Exception:
+        return None
+
+
 def _save_progress(batch, pct, message="", meta=None):
+    from django.core.cache import cache
     batch.task_progress = min(pct, 99)
     batch.task_message = message
     batch.task_updated_at = timezone.now()
@@ -45,6 +65,13 @@ def _save_progress(batch, pct, message="", meta=None):
         batch.task_meta = meta
         fields.append("task_meta")
     batch.save(update_fields=fields)
+    try:
+        cache.set(progress_key(batch.pk), {
+            "task_progress": batch.task_progress, "task_message": message,
+            "task_meta": batch.task_meta, "task_updated_at": batch.task_updated_at.isoformat(),
+        }, timeout=PROGRESS_TTL_S)
+    except Exception:
+        pass
 
 
 # ─── Mapping statut certification (colonne "Statut") ─────────────────────────
@@ -447,15 +474,6 @@ def import_status_update_task(
 
 
 
-def _save_progress(batch: ImportBatch, pct: int, message: str = "", meta: dict = None):
-    batch.task_progress = min(pct, 99)
-    batch.task_message = message
-    batch.task_updated_at = timezone.now()
-    fields = ["task_progress", "task_message", "task_updated_at"]
-    if meta is not None:
-        batch.task_meta = meta
-        fields.append("task_meta")
-    batch.save(update_fields=fields)
 
 
 @shared_task(bind=True, name="billing.import_invoices")
@@ -880,3 +898,35 @@ def _delete_stale_contract_months(keys: Set[Tuple[str, int, int]]) -> int:
     if not ids_to_delete:
         return 0
     return ContractMonth.objects.filter(id__in=ids_to_delete).delete()[0]
+
+
+
+@shared_task(name="billing.watchdog_stalled_imports", soft_time_limit=120, time_limit=180)
+def watchdog_stalled_imports() -> dict:
+    """
+    14/12/2026 — Un import tué en cours de route (déploiement, mémoire, limite dure Celery) n'exécute ni son
+    `except` ni son `finally` : le lot restait « En cours » pour toujours et bloquait la certification (409).
+    Passe en Échec les lots en attente / en cours sans signe de vie depuis STALL_AFTER_S.
+    """
+    from datetime import datetime, timedelta
+
+    limite = timezone.now() - timedelta(seconds=STALL_AFTER_S)
+    echoues = []
+    for b in ImportBatch.objects.filter(task_status__in=[ImportBatch.TaskStatus.PENDING, ImportBatch.TaskStatus.RUNNING]):
+        derniere = b.task_updated_at or b.imported_at
+        p = cached_progress(b.pk)
+        if p and p.get("task_updated_at"):
+            try:
+                derniere = max(derniere, datetime.fromisoformat(p["task_updated_at"]))
+            except (TypeError, ValueError):
+                pass
+        if derniere and derniere >= limite:
+            continue
+        n = ImportBatch.objects.filter(pk=b.pk, task_status__in=[ImportBatch.TaskStatus.PENDING,
+                                                                 ImportBatch.TaskStatus.RUNNING]).update(
+            task_status=ImportBatch.TaskStatus.FAILURE,
+            task_message="Interrompu (worker arrêté), réimportez",
+            task_updated_at=timezone.now())
+        if n:
+            echoues.append(b.pk)
+    return {"echoues": echoues}

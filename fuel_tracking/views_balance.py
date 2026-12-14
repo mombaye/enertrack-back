@@ -136,8 +136,10 @@ class StockBalanceListView(APIView):
         if not (start and end):
             used = default_period()  # dernière période complète pour laquelle un bilan existe
             if used:
-                start, end = day_bounds(*used)
-                qs = balances_for_days(*used)
+                # 14/12/2026 : période par défaut ET filtres (zone, statut, alerte…) — avant, les filtres étaient perdus ici.
+                params = request.query_params.copy()
+                params["debut"], params["fin"] = used[0].isoformat(), used[1].isoformat()
+                qs, start, end = filtered(params)
         else:
             from fuel_tracking.services.period_utils import period_from_params
             used = period_from_params(request.query_params.get("debut"), request.query_params.get("fin"))

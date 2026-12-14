@@ -19,8 +19,10 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    # 14/12/2026 : Redis (sans mot de passe) n'est plus joignable depuis le réseau — seulement depuis le serveur
+    # lui-même ; les conteneurs passent par le réseau Docker (redis:6379).
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -38,6 +40,13 @@ services:
       - .env
     environment:
       GRID_SITES_LIST_DIR: "/code/data_imports/grid_sites"
+    # 14/12/2026 : l'API répond-elle vraiment ? (docker compose ps affiche « healthy » / « unhealthy »)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/core/ping/', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
     volumes:
       - ./data_imports:/code/data_imports
       # Volume partagé web↔celery pour les fichiers uploadés (imports billing, etc.)

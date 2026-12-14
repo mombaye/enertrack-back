@@ -12,10 +12,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-4z%jl$rp-=z8swn1&9lhej9gd!suod(@fwga(ozd%*8lh%#7+m'
+# 14/12/2026 : clé lue dans l'environnement (DJANGO_SECRET_KEY) ; la valeur historique ne reste qu'en repli,
+# pour ne pas couper la prod tant que la variable n'est pas posée. Elle signe aussi les jetons de connexion (JWT).
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or 'django-insecure-4z%jl$rp-=z8swn1&9lhej9gd!suod(@fwga(ozd%*8lh%#7+m'
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# 14/12/2026 : DEBUG désactivé par défaut (les pages d'erreur exposaient pile, SQL et configuration).
+# En développement local : DJANGO_DEBUG=True.
+DEBUG = os.environ.get("DJANGO_DEBUG", "False").strip().lower() == "true"
 
 ALLOWED_HOSTS = [
     "localhost",
@@ -180,6 +184,10 @@ REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ),
+    # 14/12/2026 : connexion exigée par défaut (sans cela DRF ouvrait à tous les vues sans permission_classes :
+    # imports energy / pq / rectifiers / pwm / grid outages, création de sites, factures…). Restent publics :
+    # connexion et rafraîchissement du jeton (simplejwt), et /api/core/ping/.
+    "DEFAULT_PERMISSION_CLASSES": ("rest_framework.permissions.IsAuthenticated",),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
 }
@@ -293,6 +301,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'certification.watchdog_stalled_batches',
         'schedule': crontab(minute='*/10'),
     },
+    # 14/12/2026 : imports de facturation restés « En cours » après l'arrêt d'un worker → Échec (réimportables).
+    'billing-import-watchdog-10min': {
+        'task': 'billing.watchdog_stalled_imports',
+        'schedule': crontab(minute='*/10'),
+    },
     'fuel-balances-nightly': {
         'task': 'fuel_tracking.auto_compute_stock_balances',
         'schedule': crontab(hour=3, minute=11),
@@ -341,6 +354,7 @@ _BEAT_EXPIRES_S = {
     'fuel-balances-nightly': 6 * 3600,
     'fuel-cph-health-daily': 6 * 3600,
     'certification-watchdog-10min': 9 * 60,
+    'billing-import-watchdog-10min': 9 * 60,
 }
 for _name, _entry in CELERY_BEAT_SCHEDULE.items():
     _entry.setdefault('options', {}).setdefault('expires', _BEAT_EXPIRES_S.get(_name, 3600))

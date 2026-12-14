@@ -97,6 +97,15 @@ class SonatelBillingComputeView(APIView):
         if not tr:
             return Response({"detail": "Aucun tarif trouvé pour cette catégorie/période."}, status=404)
 
+        # 14/12/2026 : tarif incomplet (cellule vide à l'import) → 422 explicite, aucun 0 inventé (évitait un 500).
+        manquants = [c for c in ("energie_k1", "energie_k2", "prime_fixe") if getattr(tr, c) is None]
+        if manquants:
+            return Response(
+                {"detail": f"Tarif {tr.category} incomplet ({', '.join(manquants)} non renseigné) : calcul impossible.",
+                 "tariff_id": tr.id, "champs_manquants": manquants},
+                status=422,
+            )
+
         # ✅ calcul
         unit_k1 = Decimal(tr.energie_k1)
         unit_k2 = Decimal(tr.energie_k2)

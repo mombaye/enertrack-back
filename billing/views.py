@@ -6,6 +6,7 @@ from datetime import datetime, date as _date, datetime as _dt
 from typing import Set, Tuple, Optional, Dict
 
 from datetime import date
+from billing.params import int_param
 from rest_framework.exceptions import ValidationError
 from django.db.models import Q
 
@@ -657,6 +658,15 @@ class ImportBatchViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
         if severity:
             qs = qs.filter(severity=severity.upper())
 
+        # 14/12/2026 : avec ?page= → réponse paginée (+ compteurs par gravité sur tout le lot) ; un import de
+        # plusieurs milliers de lignes produisait sinon une réponse de plusieurs Mo. Sans ?page= : liste (inchangé).
+        if "page" in request.query_params:
+            from django.db.models import Count as _Count
+            counts = {r["severity"]: r["n"] for r in batch.issues.values("severity").annotate(n=_Count("id"))}
+            page = self.paginate_queryset(qs.order_by("row_number", "id"))
+            resp = self.get_paginated_response(ImportIssueSerializer(page, many=True).data)
+            resp.data["counts"] = {k: counts.get(k, 0) for k in ("ERROR", "WARN", "INFO")}
+            return resp
         return Response(ImportIssueSerializer(qs, many=True).data)
 
    
@@ -684,6 +694,7 @@ class ImportBatchViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
             task_status=ImportBatch.TaskStatus.PENDING,
             task_message="En file d'attente…",
             task_meta={"storage_key": storage_key},
+            imported_by=request.user if request.user.is_authenticated else None,   # 14/12/2026 : traçabilité
         )
     
         from .tasks import import_invoices_task
@@ -916,15 +927,18 @@ class ImportBatchViewSet(viewsets.GenericViewSet, mixins.ListModelMixin):
         GET /sonatel-billing/batches/{id}/task-status/
         """
         batch = self.get_object()
-        from .serializers import ImportBatchSerializer
+        from .tasks import cached_progress
+        live = {}
+        if batch.task_status in (ImportBatch.TaskStatus.PENDING, ImportBatch.TaskStatus.RUNNING):
+            live = cached_progress(batch.pk) or {}       # progression visible avant le commit de la transaction
         return Response({
             "id":            batch.id,
             "task_id":       batch.task_id,
             "task_status":   batch.task_status,
-            "task_progress": batch.task_progress,
-            "task_message":  batch.task_message,
-            "task_meta":     batch.task_meta,
-            "task_updated_at": batch.task_updated_at.isoformat() if batch.task_updated_at else None,
+            "task_progress": live.get("task_progress", batch.task_progress),
+            "task_message":  live.get("task_message", batch.task_message),
+            "task_meta":     live.get("task_meta", batch.task_meta),
+            "task_updated_at": live.get("task_updated_at") or (batch.task_updated_at.isoformat() if batch.task_updated_at else None),
             "source_filename": batch.source_filename,
             "imported_at":   batch.imported_at.isoformat() if batch.imported_at else None,
         })
@@ -989,9 +1003,9 @@ class ContractMonthViewSet(viewsets.ReadOnlyModelViewSet):
             raise ValidationError({"end": "end < start"})
 
         if year:
-            qs = qs.filter(year=int(year))
+            qs = qs.filter(year=int_param(year, "year"))
         if month:
-            qs = qs.filter(month=int(month))
+            qs = qs.filter(month=int_param(month, "month"))
         if account:
             qs = qs.filter(numero_compte_contrat=account)
 
@@ -1451,7 +1465,7 @@ class SonatelInvoiceViewSet(viewsets.ReadOnlyModelViewSet):
 
         if status_ is not None:
             valid = {s.value for s in SonatelInvoice.Status}
-            if status_.upper() not in valid:
+            if not isinstance(status_, str) or status_.upper() not in valid:
                 return Response({"detail": f"Statut invalide: {status_!r}. Acceptés: {sorted(valid)}"}, status=400)
             invoice.status = status_.upper()
             invoice.status_updated_at = timezone.now()
@@ -1459,7 +1473,7 @@ class SonatelInvoiceViewSet(viewsets.ReadOnlyModelViewSet):
 
         if payment_status is not None:
             valid = {s.value for s in SonatelInvoice.PaymentStatus}
-            if payment_status.upper() not in valid:
+            if not isinstance(payment_status, str) or payment_status.upper() not in valid:
                 return Response({"detail": f"Payment status invalide: {payment_status!r}. Acceptés: {sorted(valid)}"}, status=400)
             invoice.payment_status = payment_status.upper()
             invoice.payment_status_updated_at = timezone.now()
@@ -1501,9 +1515,9 @@ class MonthlySynthesisViewSet(viewsets.ReadOnlyModelViewSet):
             raise ValidationError({"end": "end < start"})
 
         if year:
-            qs = qs.filter(year=int(year))
+            qs = qs.filter(year=int_param(year, "year"))
         if month:
-            qs = qs.filter(month=int(month))
+            qs = qs.filter(month=int_param(month, "month"))
         if account:
             qs = qs.filter(numero_compte_contrat=account)
         if facture:
@@ -2542,7 +2556,7 @@ class FNPSitesAPIView(APIView):
                 "est_nrj":         _fmt(_avg(hist, "energie_calculee")),
                 "history_months":  len(hist),
                 "last_invoice_period": last_period,
-                "typology": link.site.typology if hasattr(link.site, 'typology') else None,
+                "typology": getattr(link.site, "billing_typology", None),   # 14/12/2026 : Site n'a pas de champ « typology »
             })
 
         # ── 7) Résumé ─────────────────────────────────────────────────────────

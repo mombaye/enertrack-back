@@ -710,6 +710,8 @@ def _prefetch_and_dispatch(cert_batch, result_ids: list[int]) -> dict:
     result = finalize_certification_batch([], cert_batch_id)
     if left_pending:
         # Des factures n'ont pas pu être préchargées : « Échec » rend la reprise visible, rien n'est inventé.
+        # (Une facture en erreur au calcul laisse la campagne « Terminée » : l'écran propose alors « Reprendre le
+        # calcul » tant qu'il reste des factures en attente — comportement voulu, cf. tests_prefetch_fallback.)
         CertificationBatch.objects.filter(pk=cert_batch_id).update(status=CertificationBatch.Status.FAILED)
         result["status"] = "FAILED"
         _set_progress(cert_batch_id, phase="failed", pending=left_pending, error=last_error)

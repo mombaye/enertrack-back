@@ -204,6 +204,10 @@ class FuelConsommationListView(APIView):
             if not available_months:
                 return Response({"month_year": None, "data": [], "pagination": None, "available_months": [], "kpis": None, "sources": sources, "ge_detection": None})
             month = available_months[0]
+        import re as _re
+
+        if not _re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):   # 14/12/2026 : 400 au lieu d'une 500 (?month=202609)
+            return Response({"detail": "month au format AAAA-MM requis."}, status=400)
 
         # Suivis Consommation (2026-08) — périmètre à nouveau TOUT le réseau
         # (retour arrière explicite sur la restriction "sites du fichier
@@ -365,8 +369,8 @@ class FuelConsommationListView(APIView):
             "sites_avec_conso": agg["sites_avec_conso"],
             "sites_avec_donnees_brutes": agg["sites_avec_donnees_brutes"],
             "sites_avec_estimation": agg["sites_avec_estimation"],
-            "total_conso_snowflake_l": float(agg["total_conso_snowflake_l"] or 0),
-            "total_enoc_qte_ajoutee_l": float(agg["total_enoc_qte_ajoutee_l"] or 0),
+            "total_conso_snowflake_l": float(agg["total_conso_snowflake_l"]) if agg["total_conso_snowflake_l"] is not None else None,   # absent ≠ 0 (14/12/2026)
+            "total_enoc_qte_ajoutee_l": float(agg["total_enoc_qte_ajoutee_l"]) if agg["total_enoc_qte_ajoutee_l"] is not None else None,   # absent ≠ 0 (14/12/2026)
             "total_enoc_nb_demandes": agg["total_enoc_nb_demandes"] or 0,
             "configuration_counts": configuration_counts,
             "factures_payees": invoice_summary["paid"] or 0,
@@ -563,8 +567,8 @@ class FuelConsommationDashboardView(APIView):
             "nb_sites_ge": agg["nb_sites_ge"],
             "nb_sites_avec_conso": agg["nb_sites_avec_conso"],
             "nb_sites_monitored": agg["nb_sites_monitored"],
-            "total_conso_snowflake_l": float(agg["total_conso_snowflake_l"] or 0),
-            "total_enoc_qte_ajoutee_l": float(agg["total_enoc_qte_ajoutee_l"] or 0),
+            "total_conso_snowflake_l": float(agg["total_conso_snowflake_l"]) if agg["total_conso_snowflake_l"] is not None else None,   # absent ≠ 0 (14/12/2026)
+            "total_enoc_qte_ajoutee_l": float(agg["total_enoc_qte_ajoutee_l"]) if agg["total_enoc_qte_ajoutee_l"] is not None else None,   # absent ≠ 0 (14/12/2026)
             "total_enoc_nb_demandes": agg["total_enoc_nb_demandes"] or 0,
             "nb_sites_enoc_ajoutee": agg["nb_sites_enoc_ajoutee"],
             "conso_specifique_moy_l_kwh": conso_specifique,

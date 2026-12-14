@@ -260,9 +260,42 @@ def process_bytes(data: bytes, file_name: str, source_type: str, *, origin: str 
     return batch
 
 
+PROCESSING_MAX_S = 2 * 3600   # un lot « En traitement » depuis plus longtemps a été interrompu (worker tué, limite de temps)
+
+
+def recover_stale_processing(r: Path | None = None) -> list:
+    """14/12/2026 — lots restés PROCESSING (worker tué pendant le traitement) : passés FAILED (« Échec technique », ce qui
+    ne bloque plus le retrait ni un réimport du même fichier) et fichier remis dans incoming/<dossier> pour être retraité."""
+    from datetime import timedelta
+
+    from fuel_tracking.models import FuelImportBatch as B
+
+    r = r or ensure_dirs()
+    folder_of = {v: k for k, v in INCOMING.items()}
+    recovered = []
+    stale = B.objects.filter(status=B.Status.PROCESSING, received_at__lt=timezone.now() - timedelta(seconds=PROCESSING_MAX_S))
+    for batch in stale:
+        n = B.objects.filter(pk=batch.pk, status=B.Status.PROCESSING).update(
+            status=B.Status.FAILED, processed_at=timezone.now(),
+            status_message="Échec technique : traitement interrompu (worker arrêté) — fichier remis dans le dossier d'entrée.")
+        if not n:
+            continue
+        name = Path(batch.file_name or "")
+        folder = folder_of.get(batch.source_type)
+        if folder and name.name:
+            for cand in sorted((r / "processing").iterdir()):   # pas de glob : noms de fichiers avec [ ] ou *
+                if cand.is_file() and cand.suffix == name.suffix and (cand.name == name.name or cand.stem.startswith(f"{name.stem}__")):
+                    shutil.move(str(cand), _unique(r / "incoming" / folder / name.name))
+                    break
+        logger.warning("[stock_registry] lot #%s (%s) interrompu : passé en échec technique", batch.pk, batch.file_name)
+        recovered.append(batch.pk)
+    return recovered
+
+
 def scan_incoming(user=None) -> list:
     """Traite tous les fichiers déposés dans incoming/* (ordre alphabétique)."""
     r = ensure_dirs()
+    recover_stale_processing(r)
     batches = []
     for folder, source_type in INCOMING.items():
         for path in sorted((r / "incoming" / folder).iterdir()):

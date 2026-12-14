@@ -143,7 +143,8 @@ def declare_month(batch, mois: str) -> dict:
     return info
 
 
-RECALC_KEY = "recalcul_bilans"  # avancement du recalcul, enregistré dans FuelImportBatch.summary (suivi à l'écran)
+RECALC_KEY = "recalcul_bilans"
+RECALC_MAX_S = 2 * 3600   # au-delà, un recalcul encore « EN_COURS » a été interrompu (worker tué) : affiché en échec  # avancement du recalcul, enregistré dans FuelImportBatch.summary (suivi à l'écran)
 
 
 def _set_progress(batches, data: dict) -> None:
@@ -163,12 +164,18 @@ def recompute_months(months: list[tuple[date, date]], track) -> list[dict]:
     started = timezone.now().isoformat()
     res = []
     _set_progress(track, {"statut": "EN_COURS", "debut": started, "mois_total": len(months), "mois_faits": 0, "mois": []})
-    for start, end in months:
-        s, e = day_bounds(start, end)
-        rows = SB.compute_balances(s, e)
-        res.append({"debut": start.isoformat(), "fin": end.isoformat(), "sites": len(rows),
-                    "calculables": sum(1 for r in rows if r.get("consommation_reelle_l") is not None)})
-        _set_progress(track, {"statut": "EN_COURS", "debut": started, "mois_total": len(months), "mois_faits": len(res), "mois": res})
+    try:
+        for start, end in months:
+            s, e = day_bounds(start, end)
+            rows = SB.compute_balances(s, e)
+            res.append({"debut": start.isoformat(), "fin": end.isoformat(), "sites": len(rows),
+                        "calculables": sum(1 for r in rows if r.get("consommation_reelle_l") is not None)})
+            _set_progress(track, {"statut": "EN_COURS", "debut": started, "mois_total": len(months), "mois_faits": len(res), "mois": res})
+    except Exception as exc:
+        # 14/12/2026 : un recalcul en erreur ne laisse plus l'écran Configuration bloqué sur « RECALCUL » pour toujours.
+        _set_progress(track, {"statut": "ECHEC", "debut": started, "fin": timezone.now().isoformat(), "mois_total": len(months),
+                              "mois_faits": len(res), "mois": res, "erreur": str(exc)[:500]})
+        raise
     _set_progress(track, {"statut": "TERMINE", "debut": started, "fin": timezone.now().isoformat(), "mois_total": len(months),
                           "mois_faits": len(res), "mois": res})
     return res

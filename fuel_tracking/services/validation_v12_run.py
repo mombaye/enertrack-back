@@ -179,7 +179,9 @@ def force_site(run, site_id: str, user, motif: str, piece: str = "") -> dict:
         raise PermissionError("Forçage réservé à l'Energy Desk (rôles admin / manager).")
     if run.statut == run.Statut.VERROUILLE:
         raise ValueError("Run verrouillé : toute correction va en ajustement sur M+1 (R-53).")
-    r = run.resultats.get(site_id=site_id)
+    r = run.resultats.filter(site_id=site_id).first()
+    if r is None:   # 14/12/2026 : site absent du run → 400 (ValueError) au lieu d'une 500
+        raise ValueError(f"Site {site_id} absent de ce run de validation.")
     if r.statut not in (V.A_SURVEILLER, V.A_INSTRUIRE):
         raise ValueError(f"Seul un site A_SURVEILLER ou A_INSTRUIRE peut être forcé (statut actuel : {r.statut}).")
     motif = (motif or "").strip()

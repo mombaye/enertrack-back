@@ -4,7 +4,8 @@ from rest_framework import viewsets, status
 
 
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.parsers import MultiPartParser
@@ -21,6 +22,7 @@ from .serializers import SiteSerializer, GridTargetRuleSerializer
 
 
 @api_view(['GET'])
+@permission_classes([AllowAny])          # contrôle de santé (healthcheck Docker, deploy.sh) : public, ne renvoie aucune donnée
 def ping(request):
     return Response({"status": "OK", "message": "EnerTrack API is up"})
 
@@ -38,10 +40,22 @@ class SitePagination(PageNumberPagination):
     max_page_size = 1000
 
 
+def _admin_seulement(user):
+    if getattr(user, "role", None) != "admin":
+        raise PermissionDenied("Suppression réservée aux administrateurs.")
+
+
 class SiteViewSet(viewsets.ModelViewSet):
     queryset = Site.objects.all()
     serializer_class = SiteSerializer
     pagination_class = SitePagination
+    permission_classes = [IsAuthenticated]
+
+    def perform_destroy(self, instance):
+        # 14/12/2026 : la suppression d'un site part en cascade (charges, évaluations financières, liens contrat,
+        # factures…) — réservée aux administrateurs.
+        _admin_seulement(self.request.user)
+        instance.delete()
 
     def _base_queryset(self):
         return Site.objects.filter(country=self.request.user.pays)
@@ -345,6 +359,10 @@ class GridTargetRuleViewSet(viewsets.ModelViewSet):
     queryset = GridTargetRule.objects.all().order_by("configuration", "site_type", "load_band")
     serializer_class = GridTargetRuleSerializer
     permission_classes = [IsAuthenticated]
+
+    def perform_destroy(self, instance):
+        _admin_seulement(self.request.user)
+        instance.delete()
 
 
 class GridTargetRuleImportView(APIView):

@@ -249,6 +249,9 @@ def compute_conso(params) -> dict:
 
     to_month = (params.get("to_month") or "").strip() or all_months[-1]
     from_month = (params.get("from_month") or "").strip() or _shift_month(to_month, -5)
+    for _mv in (to_month, from_month, (params.get("month") or "").strip()):   # 14/12/2026 : « 2026-xx » → 400, pas une page vide
+        if _mv and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", _mv):
+            raise ValueError("Mois au format AAAA-MM requis.")
     if from_month > to_month:
         from_month, to_month = to_month, from_month
     # Filtre « un seul mois » : on n'affiche que ce mois, sans comparaison à une période précédente.
@@ -661,13 +664,18 @@ class BiSiteView(APIView):
             return Response(compute_site(site_id, request.query_params))
         except _SiteNotFound:
             return Response({"detail": f"Site {site_id} introuvable dans le périmètre {SCOPE_LABEL}."}, status=404)
+        except ValueError:   # 14/12/2026 : mois mal formé → 400 au lieu d'une 500
+            return Response({"detail": "Mois au format AAAA-MM requis (month, from_month, to_month)."}, status=400)
 
 
 class BiConsoView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        data = compute_conso(request.query_params)
+        try:
+            data = compute_conso(request.query_params)
+        except ValueError:   # 14/12/2026 : mois mal formé → 400 au lieu d'une 500
+            return Response({"detail": "Mois au format AAAA-MM requis (month, from_month, to_month)."}, status=400)
         data.pop("sites", None)  # liste complète réservée à l'export Excel
         return Response(data)
 
@@ -697,6 +705,10 @@ def compute_stock(params) -> dict:
         nb_stock_connu=Count("id", filter=Q(stock_snowflake_l__isnull=False) | Q(stock_enoc_l__isnull=False)),
         nb_stock_capteur=Count("id", filter=Q(stock_snowflake_l__isnull=False)),
         stock_l=Sum("stock_snowflake_l"), capacite_l=Sum("capacity_snowflake_l", filter=Q(stock_snowflake_l__isnull=False)),
+        # 14/12/2026 : remplissage = stock ÷ capacité sur les MÊMES sites (stock ET capacité connus) — sinon le stock d'un site
+        # sans capacité connue gonflait le taux (2 sites à 1 000 L dont un seul de 2 000 L de capacité → 100 % au lieu de 50 %).
+        stock_l_cap=Sum("stock_snowflake_l", filter=Q(capacity_snowflake_l__isnull=False)),
+        capacite_l_cap=Sum("capacity_snowflake_l", filter=Q(stock_snowflake_l__isnull=False, capacity_snowflake_l__isnull=False)),
         critique=Count("id", filter=Q(stock_snowflake_pct__lt=15)),
         alerte=Count("id", filter=Q(stock_snowflake_pct__gte=15, stock_snowflake_pct__lt=40)),
         moyen=Count("id", filter=Q(stock_snowflake_pct__gte=40, stock_snowflake_pct__lt=70)),
@@ -713,7 +725,8 @@ def compute_stock(params) -> dict:
     if ref_month:
         for sid, c, j in FuelConsommationMonthly.objects.filter(month_year=ref_month, conso_snowflake_l__gt=0) \
                 .values_list("site_id", "conso_snowflake_l", "nb_jours_data"):
-            daily[sid] = float(c) / (j or _days_in(ref_month))
+            if j:   # 14/12/2026 : nb de jours mesurés inconnu (0) → autonomie non calculable, pas de repli sur les jours du mois
+                daily[sid] = float(c) / j
 
     today = timezone.localdate()
     sites = []
@@ -734,14 +747,17 @@ def compute_stock(params) -> dict:
     with_auto = [s for s in sites if s["autonomie_j"] is not None]
     auto_buckets = [("< 3 j", 0, 3), ("3–7 j", 3, 7), ("7–15 j", 7, 15), ("15–30 j", 15, 30), ("> 30 j", 30, None)]
     age_buckets = [("≤ 1 j", 0, 2), ("2–3 j", 2, 4), ("4–7 j", 4, 8), ("8–15 j", 8, 16), ("> 15 j", 16, None)]
-    by_zone = defaultdict(lambda: {"nb_sites": 0, "stock_l": 0.0, "capacite_l": 0.0, "nb_critique": 0, "nb_autonomie_moins_3j": 0, "has": False})
+    by_zone = defaultdict(lambda: {"nb_sites": 0, "stock_l": 0.0, "capacite_l": 0.0, "stock_cap_l": 0.0, "nb_critique": 0,
+                                   "nb_autonomie_moins_3j": 0, "has": False})
     for s in sites:
         b = by_zone[s["zone"] or "Non renseigné"]
         b["nb_sites"] += 1
         if s["stock_l"] is not None:
             b["has"] = True
             b["stock_l"] += s["stock_l"]
-            b["capacite_l"] += s["capacite_l"] or 0
+            if s["capacite_l"] is not None:   # numérateur et dénominateur sur les mêmes sites
+                b["stock_cap_l"] += s["stock_l"]
+                b["capacite_l"] += s["capacite_l"]
         if s["remplissage_pct"] is not None and s["remplissage_pct"] < 15:
             b["nb_critique"] += 1
         if s["autonomie_j"] is not None and s["autonomie_j"] < 3:
@@ -754,7 +770,8 @@ def compute_stock(params) -> dict:
         "nb_sites": a["nb_sites"], "nb_stock_connu": a["nb_stock_connu"],
         "stock_connu_pct": round(a["nb_stock_connu"] / a["nb_sites"] * 100, 1) if a["nb_sites"] else None,
         "stock_total_l": _f(a["stock_l"]), "capacite_l": _f(a["capacite_l"]),
-        "remplissage_pct": round(float(a["stock_l"]) / float(a["capacite_l"]) * 100, 1) if a["stock_l"] is not None and a["capacite_l"] else None,
+        "remplissage_pct": round(float(a["stock_l_cap"]) / float(a["capacite_l_cap"]) * 100, 1)
+        if a["stock_l_cap"] is not None and a["capacite_l_cap"] else None,
         "nb_critique": a["critique"], "nb_alerte": a["alerte"], "nb_autonomie_moins_3j": nb_auto3,
         "autonomie_mediane_j": mediane, "nb_releves_anciens": anciens,
         "derniere_mesure": last_date, "mois_reference_autonomie": ref_month,
@@ -812,7 +829,7 @@ def compute_stock(params) -> dict:
         ] + [{"label": "Aucun relevé", "nb_sites": sum(1 for s in sites if s["age_releve_j"] is None)}],
         "by_zone": sorted([{
             "label": k, "nb_sites": b["nb_sites"], "stock_l": round(b["stock_l"], 1) if b["has"] else None,
-            "remplissage_pct": round(b["stock_l"] / b["capacite_l"] * 100, 1) if b["has"] and b["capacite_l"] else None,
+            "remplissage_pct": round(b["stock_cap_l"] / b["capacite_l"] * 100, 1) if b["has"] and b["capacite_l"] else None,
             "nb_critique": b["nb_critique"], "nb_autonomie_moins_3j": b["nb_autonomie_moins_3j"]} for k, b in by_zone.items()], key=lambda x: -x["nb_sites"]),
         "top_critique": sorted(with_pct, key=lambda s: s["remplissage_pct"])[:TOP_N],
         "top_autonomie_faible": sorted(with_auto, key=lambda s: s["autonomie_j"])[:TOP_N],
@@ -863,16 +880,18 @@ def compute_cph(params) -> dict:
         if r.get("cph_status") != "COMPLET":
             motifs[((r.get("motif_cph") or {}).get("code")) or "AUTRE"] += 1
         k = r.get("zone") or "Non renseigné"
-        b = by_zone.setdefault(k, {"label": k, "nb_sites": 0, "nb_cph_complet": 0, "conso_theorique_l": 0.0, "runtime_h": 0.0})
+        b = by_zone.setdefault(k, {"label": k, "nb_sites": 0, "nb_cph_complet": 0, "conso_theorique_l": 0.0, "runtime_h": 0.0,
+                                   "nb_runtime": 0})
         b["nb_sites"] += 1
         if r.get("conso_theorique_l") is not None:
             b["nb_cph_complet"] += 1
             b["conso_theorique_l"] += float(r["conso_theorique_l"])
         if r.get("runtime_total_h") is not None:
             b["runtime_h"] += float(r["runtime_total_h"])
+            b["nb_runtime"] += 1
     for b in by_zone.values():
         b["conso_theorique_l"] = round(b["conso_theorique_l"], 1) if b["nb_cph_complet"] else None
-        b["runtime_h"] = round(b["runtime_h"], 1)
+        b["runtime_h"] = round(b["runtime_h"], 1) if b.pop("nb_runtime") else None   # absent ≠ 0 h (14/12/2026)
 
     sites = []
     for r in ge:

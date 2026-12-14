@@ -936,7 +936,9 @@ class CphMappingValidateView(APIView):
             return Response({"detail": f"La courbe {curve_id} n'est pas candidate pour « {m.inventory_label} »."}, status=400)
         if not comment:
             return Response({"detail": "Commentaire de validation requis (ex. référence de plaque signalétique)."}, status=400)
-        curve = CphCurve.objects.get(curve_id=curve_id)
+        curve = CphCurve.objects.filter(curve_id=curve_id).first()
+        if curve is None:   # 14/12/2026 : courbe disparue après un réimport de l'abaque → 404 au lieu d'une 500
+            return Response({"detail": f"Courbe {curve_id} introuvable (abaque réimporté ?)."}, status=404)
         old_status, old_curve = m.match_status, m.validated_curve.curve_id if m.validated_curve else None
         # Correction manuelle : prioritaire sur l'automatique, le statut d'origine de la courbe est inchangé.
         m.validated_curve = curve

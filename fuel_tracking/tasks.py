@@ -379,11 +379,23 @@ def sync_fact_days(self, days: list):
     return done
 
 
+VALIDATION_V12_LOCK = "fuel_tracking:lock:validation_v12:{mois}"   # pris par l'écran au lancement, libéré en fin de run
+VALIDATION_V12_LOCK_TTL = 50 * 60                                      # > limite dure de la tâche : jamais bloqué au-delà
+
+
 @shared_task(bind=True, name="fuel_tracking.validation_conso_v12_run", soft_time_limit=40 * 60, time_limit=45 * 60)
 def validation_conso_v12_run(self, mois: str, username: str = "", sites=None):
     """Run de validation v1.2 lancé depuis l'écran (spec §4, G9 : ≤ 30 min)."""
+    from django.core.cache import cache
+
     from fuel_tracking.services import validation_v12_run as R
 
     y, m = map(int, mois.split("-"))
-    run = R.run_month(date(y, m, 1), username or "écran", sites or None)
+    try:
+        run = R.run_month(date(y, m, 1), username or "écran", sites or None)
+    finally:
+        try:
+            cache.delete(VALIDATION_V12_LOCK.format(mois=f"{y:04d}-{m:02d}"))
+        except Exception:
+            pass
     return {"run_id": run.pk, "duree_s": run.duree_s}

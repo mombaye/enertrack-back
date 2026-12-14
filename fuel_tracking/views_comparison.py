@@ -25,6 +25,10 @@ def _period(p):
     if d_from and d_to:
         if d_to < d_from:
             raise ValueError("date_fin est antérieure à date_debut.")
+        from fuel_tracking.services import cph_engine as E
+
+        if (d_to - d_from).days + 1 > E.MAX_PERIOD_DAYS:   # 14/12/2026 : 400 au lieu d'une 500 dans le calcul CPH
+            raise ValueError(f"Période limitée à {E.MAX_PERIOD_DAYS} jours.")
         return d_from, d_to, False
     dflt = default_period()
     if dflt is None:
@@ -296,10 +300,16 @@ def _cached_build(d_from, d_to, p):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne", "seuil", "seuil_target", "seuil_mensuel")}
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version()], default=str)
     key = "fuel-conso-build-v7:" + hashlib.sha1(raw.encode()).hexdigest()
-    data = cache.get(key)
+    try:   # 14/12/2026 : Redis indisponible → calcul direct, l'écran ne tombe pas en 500
+        data = cache.get(key)
+    except Exception:
+        data = None
     if data is None:
         data = C.build(d_from, d_to, params)
-        cache.set(key, data, BUILD_TTL)
+        try:
+            cache.set(key, data, BUILD_TTL)
+        except Exception:
+            pass
     data = copy.deepcopy(data)
     if not (data.get("periode") or {}).get("bilan_disponible", True):
         # période personnalisée (aucun bilan) : relevés à la veille du début et à la date de fin (règles du 27/11/2026)

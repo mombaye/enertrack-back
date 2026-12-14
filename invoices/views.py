@@ -2,6 +2,7 @@ import datetime
 import math
 from celery.result import AsyncResult
 from rest_framework import viewsets
+from rest_framework.permissions import IsAuthenticated
 
 from invoices.tasks import import_factures_task
 from invoices.utils.parsers import safe_date, safe_decimal, safe_float, safe_int, safe_str
@@ -13,7 +14,7 @@ from rest_framework.parsers import MultiPartParser
 from django.utils.dateparse import parse_date
 from rest_framework import status
 from rest_framework.decorators import action
-from django.db.models import Avg, Count
+from django.db.models import Avg, Count, Q
 import pandas as pd
 from core.models import Site
 import decimal
@@ -24,10 +25,11 @@ from django.utils import timezone
 class FactureViewSet(viewsets.ModelViewSet):
     queryset = Facture.objects.all().order_by('-date_facture')
     serializer_class = FactureSerializer
+    permission_classes = [IsAuthenticated]                     # 14/12/2026 : l'API était ouverte aux anonymes
 
     def get_queryset(self):
         user_country = self.request.user.pays
-        qs = Facture.objects.filter(site__country=user_country).order_by('-date_facture')
+        qs = Facture.objects.filter(site__country=user_country).select_related("site").order_by('-date_facture')
         start_date = self.request.query_params.get("start_date")
         end_date = self.request.query_params.get("end_date")
         if start_date:
@@ -53,41 +55,21 @@ class FactureViewSet(viewsets.ModelViewSet):
         prev_year_start = (today.replace(year=today.year - 1, month=1, day=1))
         prev_year_end = start_year - datetime.timedelta(days=1)
 
-        # Prépare le résultat
+        # 14/12/2026 : une seule requête agrégée (au lieu de 9 requêtes par site). Sortie inchangée.
+        periodes = {
+            "kpi_last_3_months": Q(factures__date_facture__gte=start_3_months, factures__date_facture__lte=today),
+            "kpi_current_year": Q(factures__date_facture__gte=start_year, factures__date_facture__lte=today),
+            "kpi_previous_year": Q(factures__date_facture__gte=prev_year_start, factures__date_facture__lte=prev_year_end),
+        }
+        champs = {"avg_montant_ht": "montant_ht", "avg_montant_ttc": "montant_ttc", "avg_consommation_kwh": "consommation_kwh"}
+        annotations = {f"{p}__{k}": Avg(f"factures__{c}", filter=q) for p, q in periodes.items() for k, c in champs.items()}
         results = []
-        sites = Site.objects.filter(country=user_country)
+        for row in Site.objects.filter(country=user_country).values("id", "name").annotate(**annotations):
+            item = {"site_id": row["id"], "site_name": row["name"]}
+            for p in periodes:
+                item[p] = {k: row[f"{p}__{k}"] or 0 for k in champs}
+            results.append(item)
 
-        for site in sites:
-            qs = Facture.objects.filter(site=site)
-
-            # 3 derniers mois
-            last_3m = qs.filter(date_facture__gte=start_3_months, date_facture__lte=today)
-            # Année en cours
-            current_year = qs.filter(date_facture__gte=start_year, date_facture__lte=today)
-            # Année précédente
-            previous_year = qs.filter(date_facture__gte=prev_year_start, date_facture__lte=prev_year_end)
-
-            results.append({
-                "site_id": site.id,
-                "site_name": site.name,
-                "kpi_last_3_months": {
-                    "avg_montant_ht": last_3m.aggregate(avg=Avg("montant_ht"))["avg"] or 0,
-                    "avg_montant_ttc": last_3m.aggregate(avg=Avg("montant_ttc"))["avg"] or 0,
-                    "avg_consommation_kwh": last_3m.aggregate(avg=Avg("consommation_kwh"))["avg"] or 0,
-                },
-                "kpi_current_year": {
-                    "avg_montant_ht": current_year.aggregate(avg=Avg("montant_ht"))["avg"] or 0,
-                    "avg_montant_ttc": current_year.aggregate(avg=Avg("montant_ttc"))["avg"] or 0,
-                    "avg_consommation_kwh": current_year.aggregate(avg=Avg("consommation_kwh"))["avg"] or 0,
-                },
-                "kpi_previous_year": {
-                    "avg_montant_ht": previous_year.aggregate(avg=Avg("montant_ht"))["avg"] or 0,
-                    "avg_montant_ttc": previous_year.aggregate(avg=Avg("montant_ttc"))["avg"] or 0,
-                    "avg_consommation_kwh": previous_year.aggregate(avg=Avg("consommation_kwh"))["avg"] or 0,
-                },
-            })
-
-      
         return Response(results)
 
 
@@ -135,7 +117,7 @@ class FactureViewSet(viewsets.ModelViewSet):
             qs = qs.filter(date_facture__gte=parse_date(start_date))
         if end_date:
             qs = qs.filter(date_facture__lte=parse_date(end_date))
-        qs = qs.order_by('site__name', '-date_facture')  # <---- ici le tri !
+        qs = qs.select_related("site").order_by('site__name', '-date_facture')
         data = FactureSerializer(qs, many=True).data
         return Response(data)
 
@@ -145,6 +127,7 @@ class FactureViewSet(viewsets.ModelViewSet):
 
 
 class FactureImportView(APIView):
+    permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser]
 
     def post(self, request, format=None):
@@ -219,6 +202,7 @@ class FactureImportView(APIView):
 
 
 class FactureAsyncImportView(APIView):
+    permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser]
 
     def post(self, request):
@@ -231,6 +215,7 @@ class FactureAsyncImportView(APIView):
 
 
 class ImportStatusView(APIView):
+    permission_classes = [IsAuthenticated]
     def get(self, request, task_id):
         result = AsyncResult(task_id)
         if result.ready():

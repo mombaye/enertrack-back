@@ -55,7 +55,9 @@ echo "Collecte des fichiers statiques..."
 python manage.py collectstatic --no-input
 
 echo "Import auto fichier Stan (data_imports/stan/)..."
-python manage.py auto_import_stan
+# 14/12/2026 : un fichier Stan en erreur ne bloque plus le démarrage de l'API (set -e → redémarrage en boucle) ;
+# la tâche planifiée stan-auto-import-15min reprend l'import.
+python manage.py auto_import_stan || echo "  Import Stan en échec — repris par la tâche planifiée."
 
 echo "Synchronisation carburant initiale en arrière-plan (3 derniers mois)..."
 python manage.py sync_recent_months --months 3 &
@@ -64,7 +66,11 @@ echo "Tâches post-déploiement en arrière-plan (tables Pilotage Grid, bilans o
 python manage.py fuel_post_deploy &
 
 echo "Démarrage de Gunicorn..."
+# 14/12/2026 : 3 processus × 4 fils (gthread) — les lectures lentes (Snowflake, ENOC, gros exports) n'occupent plus
+# chacune un processus entier : 12 requêtes simultanées au lieu de 3 avant que l'API (connexion comprise) ne se fige.
 exec gunicorn enertrack_backend.wsgi:application \
     --bind 0.0.0.0:8000 \
     --workers 3 \
-    --timeout 120
+    --worker-class gthread \
+    --threads 4 \
+    --timeout 180

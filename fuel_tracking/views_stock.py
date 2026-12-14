@@ -851,11 +851,29 @@ class ImportProcessIncomingView(APIView):
 
         from fuel_tracking.services import stock_import_pipeline as P
 
+        from django.core.cache import cache
+
+        # 14/12/2026 : même verrou que la tâche des 15 min et l'envoi du Closing — sinon les deux lisent le même fichier
+        # (FileNotFoundError, ou lot importé deux fois avant que l'empreinte anti-doublon ne voie le premier).
+        key = "fuel_tracking:lock:process_fuel_import_incoming"
+        try:
+            acquired = cache.add(key, timezone.now().isoformat(), timeout=65 * 60)
+        except Exception:
+            acquired = None
+        if acquired is False:
+            return Response({"detail": "Un traitement du dossier d'import est déjà en cours : réessayez dans quelques minutes."},
+                            status=409)
         try:
             r = P.ensure_dirs()
             batches = P.scan_incoming(user=request.user)
         except OSError as e:
             return Response({"detail": f"Répertoire d'import indisponible ({e.__class__.__name__}) : vérifier le montage FUEL_IMPORT_ROOT."}, status=503)
+        finally:
+            if acquired:
+                try:
+                    cache.delete(key)
+                except Exception:
+                    pass
         out = []
         for b in batches:
             d = _batch(b)
@@ -870,13 +888,32 @@ class ImportProcessIncomingView(APIView):
                          "statuts": {st: sum(1 for x in out if x["status"] == st) for st in sorted({x["status"] for x in out})}})
 
 
+def _recalc_interrompu(recalc) -> bool:
+    """Recalcul « EN_COURS » commencé il y a plus de RECALC_MAX_S : interrompu."""
+    from datetime import datetime
+
+    from fuel_tracking.services.closing_upload import RECALC_MAX_S
+
+    try:
+        debut = datetime.fromisoformat((recalc or {}).get("debut") or "")
+    except ValueError:
+        return False
+    if timezone.is_naive(debut):
+        debut = timezone.make_aware(debut)
+    return (timezone.now() - debut).total_seconds() > RECALC_MAX_S
+
+
 def _upload_step(b, recalc) -> str:
     """Étape d'un import de fichier de clôture, pour le suivi à l'écran :
     IMPORT (lecture du fichier) → RECALCUL (bilans des mois couverts) → TERMINE ; ECHEC ; DOUBLON (fichier déjà reçu) ;
     IMPORTE (lot importé sans recalcul suivi — dépôt direct dans le partage : recalcul au passage de nuit) ;
     RETRAIT_RECALCUL / RETIRE (fichier retiré depuis la rubrique Configuration, puis bilans recalculés)."""
     st = (recalc or {}).get("statut")
+    if st == "EN_COURS" and _recalc_interrompu(recalc):
+        st = "ECHEC"   # 14/12/2026 : recalcul interrompu (worker tué, limite de temps) → échec, jamais « en cours » pour toujours
     if "annulation" in (b.summary or {}):
+        if st == "ECHEC":
+            return "ECHEC"
         return "RETRAIT_RECALCUL" if st == "EN_COURS" else "RETIRE"
     if b.status in ("RECEIVED", "PROCESSING"):
         return "IMPORT"

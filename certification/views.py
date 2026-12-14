@@ -8,6 +8,7 @@ import logging
 from enertrack_backend.pagination import PageSizePagination
 from datetime import timedelta
 from django.utils import timezone
+from billing.params import int_param
 from rest_framework import viewsets, mixins, status
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -120,9 +121,9 @@ class CertificationBatchViewSet(
         if batch_status:
             qs = qs.filter(status=batch_status.upper())
         if year:
-            qs = qs.filter(echeance_year=int(year))
+            qs = qs.filter(echeance_year=int_param(year, "year"))
         if month:
-            qs = qs.filter(echeance_month=int(month))
+            qs = qs.filter(echeance_month=int_param(month, "month"))
 
         return qs
 
@@ -232,7 +233,11 @@ class CertificationBatchViewSet(
         )
 
         if not created:
-            if cert_batch.status == CertificationBatch.Status.RUNNING:
+            # 14/12/2026 : une campagne « En attente » lancée il y a peu (tâche encore en file) est aussi en cours :
+            # la relancer supprimait ses résultats et démarrait un second calcul en parallèle.
+            en_attente_recente = (cert_batch.status == CertificationBatch.Status.PENDING and cert_batch.launched_at
+                                  and timezone.now() - cert_batch.launched_at < STUCK_RUNNING_AFTER)
+            if cert_batch.status == CertificationBatch.Status.RUNNING or en_attente_recente:
                 return Response(
                     {
                         "detail": "Une certification est déjà en cours pour ce batch.",
@@ -250,11 +255,13 @@ class CertificationBatchViewSet(
             cert_batch.launched_by     = request.user if request.user.is_authenticated else None
             cert_batch.echeance_year   = echeance_year
             cert_batch.echeance_month  = echeance_month
+            # 14/12/2026 : la relance repart de maintenant (garde-fous « bloquée » de la reprise et du watchdog).
+            cert_batch.launched_at     = timezone.now()
 
             cert_batch.save(
                 update_fields=[
                     "status", "finished_at", "celery_task_id", "total", *STATUS_COUNTER_FIELDS.values(),
-                    "launched_by", "echeance_year", "echeance_month",
+                    "launched_by", "echeance_year", "echeance_month", "launched_at",
                 ]
             )
 
@@ -411,8 +418,12 @@ class EfmsHealthCheckView(APIView):
         efms    = EfmsService()
         verbose = request.query_params.get("verbose") in ("1", "true", "yes")
 
-        if verbose:
+        # 14/12/2026 : plus aucun identifiant de connexion (compte Snowflake, utilisateur, base) ni texte d'erreur brut
+        # dans la réponse (CLAUDE.md §3). Le diagnostic détaillé reste réservé aux administrateurs, sans identifiants.
+        if verbose and getattr(request.user, "role", None) == "admin":
             result = efms.diagnose()
+            if result.get("error"):
+                logger.warning("[efms-health] diagnostic en échec : %s", result["error"])
             return Response(
                 {
                     "efms_reachable": result["query_ok"],
@@ -420,12 +431,7 @@ class EfmsHealthCheckView(APIView):
                     "odbc_connected": result["odbc_connected"],
                     "query_ok":       result["query_ok"],
                     "row_count_test": result["row_count_test"],
-                    "host":           result["host"],
-                    "port":           result["port"],
-                    "db":             result["db"],
-                    "user":           result["user"],
-                    "driver":         result["driver"],
-                    "error":          result["error"],
+                    "error":          "Échec de la connexion (détail dans les logs serveur)" if result.get("error") else None,
                     "checked_at":     timezone.now().isoformat(),
                 },
                 status=status.HTTP_200_OK if result["query_ok"] else status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -435,8 +441,6 @@ class EfmsHealthCheckView(APIView):
         return Response(
             {
                 "efms_reachable": ok,
-                "host":           efms.sf.account,
-                "port":           None,
                 "checked_at":     timezone.now().isoformat(),
             },
             status=status.HTTP_200_OK if ok else status.HTTP_503_SERVICE_UNAVAILABLE,

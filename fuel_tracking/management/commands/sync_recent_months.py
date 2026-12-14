@@ -12,8 +12,48 @@ Usage:
     python manage.py sync_recent_months --months 3   # M-2, M-1 et M courant
     python manage.py sync_recent_months --months 1   # M courant seulement
 """
+import time
+from contextlib import contextmanager
 from datetime import date
+
 from django.core.management.base import BaseCommand
+
+# 14/12/2026 : lancée au démarrage du conteneur web pendant que beat lance les mêmes synchros toutes les 5 min —
+# chaque étape prend désormais le même verrou que la tâche planifiée correspondante (écritures concurrentes,
+# connexions Snowflake en double). Si le verrou est pris, on attend au plus VERROU_ATTENTE_S puis l'étape est sautée.
+VERROU_ATTENTE_S = 10 * 60
+VERROU_TTL_S = 2 * 3600
+VERROUS = {
+    "enoc": "fuel_tracking:lock:sync_enoc_fuel_movements",
+    "conso": "fuel_tracking:lock:sync_fuel_consommation",
+    "faits": "fuel_tracking:daily_facts_sync_lock",
+    "stock": "fuel_tracking:lock:sync_fuel_stock",
+}
+
+
+@contextmanager
+def verrou(nom: str, attente_s: int = VERROU_ATTENTE_S):
+    """Rend True si le verrou est pris (ou si le cache est indisponible), False si l'étape doit être sautée."""
+    from django.core.cache import cache
+
+    key, fin = VERROUS[nom], time.monotonic() + attente_s
+    acquired = None
+    while True:
+        try:
+            acquired = cache.add(key, "sync_recent_months", timeout=VERROU_TTL_S)
+        except Exception:
+            acquired = None                       # cache indisponible : on exécute quand même
+        if acquired is not False or time.monotonic() >= fin:
+            break
+        time.sleep(15)
+    try:
+        yield acquired is not False
+    finally:
+        if acquired:
+            try:
+                cache.delete(key)
+            except Exception:
+                pass
 
 
 def _months_back(n: int) -> list[str]:
@@ -58,41 +98,56 @@ class Command(BaseCommand):
 
         # 1. ENOC (mois par mois — sync_enoc_fuel_movements n'accepte qu'un seul mois)
         self.stdout.write("  ── ENOC fuel movements ──")
-        for m in months:
-            try:
-                call_command("sync_enoc_fuel_movements", month=m)
-            except Exception as e:
-                self.stdout.write(self.style.WARNING(f"  ENOC {m} : {e}"))
+        with verrou("enoc") as ok:
+            for m in (months if ok else []):
+                try:
+                    call_command("sync_enoc_fuel_movements", month=m)
+                except Exception as e:
+                    self.stdout.write(self.style.WARNING(f"  ENOC {m} : {e}"))
+            if not ok:
+                self.stdout.write(self.style.WARNING("  ENOC sautée : synchro planifiée en cours"))
 
         # 2. Consommation Snowflake (plage from → to en une seule commande)
         self.stdout.write("  ── Consommation Snowflake ──")
-        try:
-            call_command("sync_fuel_consommation", from_month=from_month, to_month=to_month)
-        except Exception as e:
-            self.stdout.write(self.style.WARNING(f"  Conso Snowflake : {e}"))
+        with verrou("conso") as ok:
+            try:
+                if ok:
+                    call_command("sync_fuel_consommation", from_month=from_month, to_month=to_month)
+                else:
+                    self.stdout.write(self.style.WARNING("  Conso sautée : synchro planifiée en cours"))
+            except Exception as e:
+                self.stdout.write(self.style.WARNING(f"  Conso Snowflake : {e}"))
 
         # 3. Faits journaliers CPH (Snowflake, lecture seule) du 1er jour de la
         # fenêtre à aujourd'hui — le calcul CPH se fait ensuite à la demande.
         self.stdout.write("  ── Faits journaliers CPH ──")
-        try:
-            call_command("sync_fuel_daily_facts", start=date.fromisoformat(f"{from_month}-01"), end=date.today())
-        except Exception as e:
-            self.stdout.write(self.style.WARNING(f"  Faits journaliers CPH : {e}"))
+        with verrou("faits") as ok:
+            try:
+                if ok:
+                    call_command("sync_fuel_daily_facts", start=date.fromisoformat(f"{from_month}-01"), end=date.today())
+                else:
+                    self.stdout.write(self.style.WARNING("  Faits journaliers sautés : synchro planifiée en cours"))
+            except Exception as e:
+                self.stdout.write(self.style.WARNING(f"  Faits journaliers CPH : {e}"))
 
         # 4. Snapshot stock mensuel fin-de-mois (stock_initial M-1 / stock_final M)
         self.stdout.write("  ── Snapshots stock mensuels ──")
-        for m in months:
-            try:
-                call_command("sync_fuel_stock", month=m)
-            except Exception as e:
-                self.stdout.write(self.style.WARNING(f"  Stock snapshot {m} : {e}"))
+        with verrou("stock") as ok:
+            if not ok:
+                self.stdout.write(self.style.WARNING("  Stock sauté : synchro planifiée en cours"))
+            for m in (months if ok else []):
+                try:
+                    call_command("sync_fuel_stock", month=m)
+                except Exception as e:
+                    self.stdout.write(self.style.WARNING(f"  Stock snapshot {m} : {e}"))
 
-        # 5. Stock courant (état présent, sans argument mois)
-        self.stdout.write("  ── Stock courant ──")
-        try:
-            call_command("sync_fuel_stock")
-        except Exception as e:
-            self.stdout.write(self.style.WARNING(f"  Stock courant : {e}"))
+            # 5. Stock courant (état présent, sans argument mois)
+            self.stdout.write("  ── Stock courant ──")
+            try:
+                if ok:
+                    call_command("sync_fuel_stock")
+            except Exception as e:
+                self.stdout.write(self.style.WARNING(f"  Stock courant : {e}"))
 
         # 6. Réévaluation financière sur la même fenêtre
         if not options["skip_financial"]:

@@ -64,6 +64,11 @@ def active(key: str) -> PilotageDataset | None:
     return PilotageDataset.objects.filter(key=key, is_active=True).first()
 
 
+def active_meta_rows() -> dict:
+    """14/12/2026 : versions actives SANS leur contenu JSON (jusqu'à 40 Mo chacun) — pour la liste des jeux."""
+    return {d.key: d for d in PilotageDataset.objects.filter(is_active=True).defer("data").select_related("imported_by")}
+
+
 @transaction.atomic
 def save_version(key: str, data, *, user=None, source: str = "import", source_file: str = "", note: str = "") -> tuple[PilotageDataset, bool]:
     """Crée une nouvelle version active. Contenu identique à la version active → aucune nouvelle version (False)."""
@@ -86,12 +91,19 @@ def save_version(key: str, data, *, user=None, source: str = "import", source_fi
 
 def _sync_tables(key: str) -> None:
     """Les tables relationnelles suivent toujours la version active (import, restauration)."""
+    from django.db import IntegrityError
+
     from pilotage_grid.services import tables
 
-    if key == "paiements":
-        tables.rebuild_paiements()
-    elif key == "sites":
-        tables.rebuild_sites()
+    # 14/12/2026 : un fichier qui passe validate() mais dont le contenu est incohérent (indice hors liste, ligne trop
+    # courte, site en double) faisait une erreur 500 sans message. → DatasetError (400) ; la transaction annule tout.
+    try:
+        if key == "paiements":
+            tables.rebuild_paiements()
+        elif key == "sites":
+            tables.rebuild_sites()
+    except (IndexError, KeyError, TypeError, ValueError, IntegrityError) as e:
+        raise DatasetError(f"Contenu du fichier « {key} » incohérent : {type(e).__name__} {e}") from e
 
 
 @transaction.atomic

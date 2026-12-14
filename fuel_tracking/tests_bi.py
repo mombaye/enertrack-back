@@ -74,7 +74,7 @@ class BiStockTests(TestCase):
         FuelStockSnapshot.objects.create(site_id="A", has_genset=True, snapshot_year=2026, snapshot_month=10, stock_snowflake_l=900)
         FuelStockSnapshot.objects.create(site_id="B", has_genset=True)
         FuelStockSnapshot.objects.create(site_id="M", country="Mali", has_genset=True, stock_snowflake_l=5, capacity_snowflake_l=1000, stock_snowflake_pct=1)
-        conso("2026-10", "A", conso_snowflake_l=D("310"))
+        conso("2026-10", "A", conso_snowflake_l=D("310"), nb_jours_data=31)
         b = api().get("/api/fuel-tracking/bi/stock/", {"month": "2026-10"}).json()
         self.assertEqual(b["kpis"]["nb_sites"], 2)
         self.assertEqual(b["kpis"]["nb_critique"], 1)

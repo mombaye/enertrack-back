@@ -2,6 +2,7 @@
 # estimation/views.py
 # ─────────────────────────────────────────────────────────────────────────────
 
+from billing.params import int_param
 from rest_framework import viewsets, mixins, status
 from enertrack_backend.pagination import PageSizePagination
 from rest_framework.decorators import action
@@ -192,8 +193,8 @@ class EstimationBatchViewSet(
         qs = EstimationBatch.objects.all().order_by("-year", "-month")
         year  = self.request.query_params.get("year")
         month = self.request.query_params.get("month")
-        if year:  qs = qs.filter(year=int(year))
-        if month: qs = qs.filter(month=int(month))
+        if year:  qs = qs.filter(year=int_param(year, "year"))
+        if month: qs = qs.filter(month=int_param(month, "month"))
         return qs
 
     @action(detail=False, methods=["post"], url_path="launch")
@@ -328,8 +329,8 @@ class EstimationResultViewSet(
         if source:         qs = qs.filter(source_utilisee=source.upper())
         if site:           qs = qs.filter(site__site_id=site)
         if fiabilite_grid: qs = qs.filter(fiabilite_grid=fiabilite_grid.upper())
-        if year:           qs = qs.filter(batch__year=int(year))
-        if month:          qs = qs.filter(batch__month=int(month))
+        if year:           qs = qs.filter(batch__year=int_param(year, "year"))
+        if month:          qs = qs.filter(batch__month=int_param(month, "month"))
         etape      = self.request.query_params.get("etape")
         confiance  = self.request.query_params.get("confiance")
         indicateur = self.request.query_params.get("indicateur")
@@ -525,7 +526,8 @@ class EstimationCompareView(APIView):
                 "total_external":   total_ext,
                 "comparable":       comparable,
                 "matched":          matched,
-                "match_pct":        round(matched / comparable * 100, 1) if comparable else 0,
+                # 14/12/2026 : aucun site comparable → non calculable (null), pas « 0 % de correspondance »
+                "match_pct":        round(matched / comparable * 100, 1) if comparable else None,
                 "threshold_pct":    self.MATCH_THRESHOLD_PCT,
             },
             "rows": rows,

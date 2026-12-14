@@ -52,7 +52,8 @@ class DatasetListView(APIView):
 
     def get(self, request):
         role = getattr(request.user, "role", None)
-        return Response({"datasets": [S.meta(S.active(k), k) for k in S.SPECS], "can_import": role in WRITE_ROLES})
+        rows = S.active_meta_rows()
+        return Response({"datasets": [S.meta(rows.get(k), k) for k in S.SPECS], "can_import": role in WRITE_ROLES})
 
 
 class DatasetDetailView(APIView):
