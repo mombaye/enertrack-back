@@ -400,6 +400,16 @@ class SubprocessRunTests(TestCase):
             self.assertEqual(T.launch_certification_batch(self.batch.id)["status"], "OK")
         self.assertEqual(run.call_args[0][0][-2:], ["--action", "lancer"])
 
+    def test_sous_processus_ok_cause_d_echec_visible_dans_les_journaux(self):
+        from certification import tasks as T
+
+        sortie = "[Snowflake-eFMS prefetch] campagne lot 1/1 en échec : Connexion Snowflake échouée\nCampagne : FAILED"
+        with mock.patch.object(T, "_use_subprocess", return_value=True), \
+                mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stderr=sortie, stdout="")), \
+                self.assertLogs("certification.tasks", level="INFO") as logs:
+            T.launch_certification_batch(self.batch.id)
+        self.assertTrue(any("Connexion Snowflake échouée" in l for l in logs.output))
+
     def test_jamais_pendant_les_tests(self):
         from certification import tasks as T
 

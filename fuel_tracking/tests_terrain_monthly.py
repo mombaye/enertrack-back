@@ -59,9 +59,12 @@ class TerrainMonthlyTests(TmpRootMixin, TestCase):
         self.assertFalse(FuelMovement.objects.filter(quantity_l__lt=0).exists())
 
     def test_reimport_is_idempotent_and_never_overwrites(self):
-        b1 = self.run_file([row(delivery=200)], name="a.xlsx")
+        # Mêmes octets envoyés deux fois : openpyxl horodate chaque génération, donc regénérer le fichier pouvait changer
+        # son empreinte (test instable quand les deux générations tombaient sur deux secondes différentes).
+        fichier = xlsx({"Octobre": [HEAD, row(delivery=200)]})
+        b1 = P.process_bytes(fichier, "a.xlsx", "TERRAIN_MENSUEL", origin="UPLOAD")
         n_obs, n_mv = Obs.objects.count(), FuelMovement.objects.count()
-        b2 = self.run_file([row(delivery=200)], name="a.xlsx")            # même fichier : refusé par empreinte, rien réimporté
+        b2 = P.process_bytes(fichier, "a.xlsx", "TERRAIN_MENSUEL", origin="UPLOAD")   # même fichier : refusé par empreinte, rien réimporté
         self.assertEqual((b2.status, b2.duplicate_of_id), ("REJECTED", b1.pk))
         self.assertEqual((Obs.objects.count(), FuelMovement.objects.count()), (n_obs, n_mv))
         b3 = self.run_file([row(delivery=200), row(site="DKR_0002", o=(80, "L"), c=(60, "L"))], name="b.xlsx")   # fichier cumulé : ancienne ligne = doublon

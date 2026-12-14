@@ -129,7 +129,7 @@ class SnowflakeEfmsService(EfmsService):
         try:
             conn = self.sf._connect()
         except SnowflakeConnectionError as e:
-            raise EfmsConnectionError(f"Connexion Snowflake échouée: {e}") from e
+            raise EfmsConnectionError(str(e)) from e
 
         db_schema = f"{self.sf.database}.{self.sf.schema}"
         n = self.BULK_PAIRS_PER_QUERY
@@ -305,7 +305,7 @@ class SnowflakeEfmsService(EfmsService):
         try:
             conn = self.sf._connect()
         except SnowflakeConnectionError as e:
-            raise EfmsConnectionError(f"Connexion Snowflake échouée: {e}") from e
+            raise EfmsConnectionError(str(e)) from e
 
         try:
             cursor = conn.cursor()
@@ -514,7 +514,7 @@ class SnowflakeEfmsService(EfmsService):
         try:
             conn = self.sf._connect()
         except SnowflakeConnectionError as e:
-            raise EfmsConnectionError(f"Connexion Snowflake échouée: {e}") from e
+            raise EfmsConnectionError(str(e)) from e
 
         try:
             cursor = conn.cursor()
@@ -575,7 +575,7 @@ class SnowflakeEfmsService(EfmsService):
         try:
             conn = self.sf._connect()
         except SnowflakeConnectionError as e:
-            raise EfmsConnectionError(f"Connexion Snowflake échouée: {e}") from e
+            raise EfmsConnectionError(str(e)) from e
 
         try:
             cursor = conn.cursor()
@@ -628,7 +628,7 @@ class SnowflakeEfmsService(EfmsService):
         try:
             conn = self.sf._connect()
         except SnowflakeConnectionError as e:
-            raise EfmsConnectionError(f"Connexion Snowflake échouée: {e}") from e
+            raise EfmsConnectionError(str(e)) from e
 
         try:
             cursor = conn.cursor()

@@ -17,6 +17,17 @@ class SnowflakeConnectionError(Exception):
     pass
 
 
+def message_connexion(exc: Exception) -> str:
+    """Message de connexion échouée lisible à l'écran, sans le texte brut du pilote.
+
+    Le texte du pilote peut contenir l'adresse du compte Snowflake (jamais affichée : CLAUDE.md §3) et n'aide pas
+    l'utilisateur. On garde la nature de l'erreur et son code, que l'exploitation retrouve dans la doc du pilote.
+    """
+    code = getattr(exc, "errno", None)
+    nature = type(exc).__name__
+    return f"Connexion Snowflake échouée : Snowflake injoignable ({nature}{f' {code}' if code else ''})."
+
+
 class SnowflakeService:
 
     def __init__(self):
@@ -57,10 +68,12 @@ class SnowflakeService:
         from django.conf import settings as _st
         kwargs["login_timeout"] = int(getattr(_st, "SNOWFLAKE_LOGIN_TIMEOUT", 60))
         kwargs["network_timeout"] = int(getattr(_st, "SNOWFLAKE_NETWORK_TIMEOUT", 600))
+        if not (self.account and self.user):
+            raise SnowflakeConnectionError("Connexion Snowflake échouée : compte ou utilisateur non configuré.")
         try:
             return snowflake.connector.connect(**kwargs)
         except Exception as e:
-            raise SnowflakeConnectionError(f"Connexion Snowflake échouée: {e}") from e
+            raise SnowflakeConnectionError(message_connexion(e)) from e
 
     def check_connection(self) -> bool:
         try:

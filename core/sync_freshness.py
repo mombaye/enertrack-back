@@ -14,6 +14,8 @@ Lecture seule : rien n'est relancé ni corrigé ici.
 """
 from __future__ import annotations
 
+import re
+
 from django.conf import settings
 from django.utils import timezone
 
@@ -28,6 +30,18 @@ SOURCES = (
     ("fuel_daily_facts", "Faits journaliers GE (Snowflake)", "fuel_tracking", "FuelDailyFactsSyncRun", "toutes les heures", 180),
     ("financial_conso", "Suivi Conso GRID / ACM / solaire (Snowflake)", "financial", "FinancialConsoSyncRun", "toutes les 30 min", 150),
 )
+
+
+def masquer_identifiants(texte: str | None) -> str | None:
+    """Retire d'un message d'erreur le compte et l'utilisateur Snowflake (jamais affichés : CLAUDE.md §3)."""
+    if not texte:
+        return texte
+    texte = re.sub(r"[\w.-]+\.snowflakecomputing\.com", "[compte Snowflake]", texte)
+    for nom in ("SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER"):
+        valeur = str(getattr(settings, nom, "") or "")
+        if len(valeur) >= 3:
+            texte = texte.replace(valeur, f"[{nom.split('_')[1].lower()} Snowflake]")
+    return texte
 
 
 def _max_age(cle: str, defaut: int) -> int:
@@ -52,7 +66,7 @@ def sync_freshness(now=None) -> dict:
             "dernier_succes": quand, "age_minutes": age, "age_max_minutes": max_age,
             "derniere_execution": {
                 "statut": dernier.status, "debut": dernier.started_at, "fin": dernier.finished_at,
-                "erreur": (getattr(dernier, "error_message", None) or "")[:300] or None,
+                "erreur": masquer_identifiants((getattr(dernier, "error_message", None) or "")[:300]) or None,
             } if dernier else None,
         })
     en_alerte = [l for l in lignes if l["etat"] != A_JOUR]

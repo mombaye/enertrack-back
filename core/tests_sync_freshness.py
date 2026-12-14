@@ -60,3 +60,42 @@ class SyncFreshnessTests(TestCase):
             out = check_sync_freshness()
         self.assertEqual(out["nb_en_alerte"], 5)
         self.assertTrue(any("Mouvements ENOC" in l and "JAMAIS" in l for l in logs.output))
+
+
+class CompressionTests(TestCase):
+    def test_reponse_json_compressee_si_le_client_l_accepte(self):
+        c = APIClient()
+        c.force_authenticate(get_user_model().objects.create_user(username="g", password="x"))
+        r = c.get("/api/core/sync-freshness/", HTTP_ACCEPT_ENCODING="gzip")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("Content-Encoding"), "gzip")
+        self.assertIn("Accept-Encoding", r.headers.get("Vary", ""))
+
+
+class MasquageTests(TestCase):
+    @override_settings(SNOWFLAKE_ACCOUNT="ab12345.eu-west-1", SNOWFLAKE_USER="SVC_ENERTRACK")
+    def test_compte_et_utilisateur_snowflake_jamais_affiches(self):
+        run(FuelEnocSyncRun, "FAILED", 2, error_message=(
+            "250001: Could not connect to ab12345.eu-west-1.snowflakecomputing.com:443 as SVC_ENERTRACK"))
+        erreur = next(s for s in sync_freshness()["sources"] if s["cle"] == "fuel_enoc")["derniere_execution"]["erreur"]
+        self.assertNotIn("ab12345", erreur)
+        self.assertNotIn("SVC_ENERTRACK", erreur)
+        self.assertIn("[compte Snowflake]", erreur)
+
+
+class MessageConnexionSnowflakeTests(TestCase):
+    def test_message_lisible_sans_texte_du_pilote(self):
+        from certification.services.snowflake_service import message_connexion
+
+        class OperationalError(Exception):
+            errno = 250001
+
+        msg = message_connexion(OperationalError("Could not connect to ab12345.snowflakecomputing.com"))
+        self.assertEqual(msg, "Connexion Snowflake échouée : Snowflake injoignable (OperationalError 250001).")
+
+    @override_settings(SNOWFLAKE_ACCOUNT="", SNOWFLAKE_USER="")
+    def test_snowflake_non_configure(self):
+        from certification.services.snowflake_service import SnowflakeConnectionError, SnowflakeService
+
+        with self.assertRaisesMessage(SnowflakeConnectionError, "compte ou utilisateur non configuré"):
+            SnowflakeService()._connect()

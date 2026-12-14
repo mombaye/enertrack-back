@@ -84,13 +84,18 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # Réponses JSON compressées (listes, tableaux de bord, exports) : 5 à 10 fois moins de données sur le réseau.
+    # L'API s'authentifie par jeton dans l'en-tête (pas de secret dans le corps) : pas d'exposition de type BREACH.
+    'django.middleware.gzip.GZipMiddleware',
+    # CORS avant CommonMiddleware (documentation django-cors-headers) : les réponses produites par CommonMiddleware
+    # (redirections, 404) portent aussi les en-têtes CORS.
+    'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    'corsheaders.middleware.CorsMiddleware',
 ]
 
 
@@ -126,6 +131,10 @@ DATABASES = {
         'PASSWORD': os.environ.get("POSTGRES_PASSWORD"),
         'HOST': os.environ.get("POSTGRES_HOST"),
         'PORT': os.environ.get("POSTGRES_PORT"),
+        # Connexions réutilisées d'une requête à l'autre (au lieu d'en ouvrir une par requête) ; vérifiées avant
+        # réutilisation pour ne jamais servir une connexion coupée par un redémarrage de Postgres.
+        'CONN_MAX_AGE': int(os.environ.get("POSTGRES_CONN_MAX_AGE", "60")),
+        'CONN_HEALTH_CHECKS': True,
     }
 }
 

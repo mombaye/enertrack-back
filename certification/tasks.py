@@ -844,6 +844,11 @@ def _run_in_subprocess(action: str, cert_batch_id: int) -> dict:
                 status=CertificationBatch.Status.FAILED, finished_at=timezone.now()):
             _set_progress(cert_batch_id, phase="failed", error=f"processus de calcul arrêté (code {proc.returncode}) : {tail[-300:]}")
         return {"cert_batch_id": cert_batch_id, "status": "FAILED", "returncode": proc.returncode}
+    # Le processus a fini normalement mais la campagne peut être en échec (Snowflake indisponible : factures laissées
+    # en attente). Ses avertissements partaient dans sa sortie et n'atteignaient pas les journaux du worker.
+    for ligne in ((proc.stderr or "") + (proc.stdout or "")).splitlines()[-20:]:
+        if ligne.strip():
+            logger.info("[certify] campagne #%s : %s", cert_batch_id, ligne[:500])
     return {"cert_batch_id": cert_batch_id, "status": "OK"}
 
 
