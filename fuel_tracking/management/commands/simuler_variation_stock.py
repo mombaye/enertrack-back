@@ -28,6 +28,9 @@ ETAPES = [
     ("E2  Fuel Sensor selon la fiabilité calculée ≥ 80 %", {"FUEL_FMS_FINAL_REGLE": "CALCUL", "FUEL_FMS_SEUIL_AUTO_PCT": 80}),
     ("E3  Fuel Sensor selon la fiabilité calculée ≥ 70 %", {"FUEL_FMS_FINAL_REGLE": "CALCUL", "FUEL_FMS_SEUIL_AUTO_PCT": 70}),
     ("E4  Règles actuelles + intervalle accepté de 7 à 60 j", {"FUEL_PARAM_INTERVAL_MIN_D": 7, "FUEL_PARAM_INTERVAL_MAX_D": 60}),
+    ("E5  A : ponction comptée seulement une fois faite (statut « done »)", {"FUEL_PONCTION_FAITES_SEULEMENT": True}),
+    ("E6  B : relevé estimé (cm converti) écarté s'il rend la variation négative (> 50 L)", {"FUEL_ESTIME_INCOHERENT_ECARTE": True}),
+    ("E7  A + B", {"FUEL_PONCTION_FAITES_SEULEMENT": True, "FUEL_ESTIME_INCOHERENT_ECARTE": True}),
 ]
 
 
@@ -61,6 +64,9 @@ def resume(titre, rows):
               f"Σ variation {sv_p:,.0f} L | {100 * sv_p / st_p:.0f} %".replace(",", " ") if st_p else "")
         if rat:
             print(f"  Ratio variation / théorique par site (hors négatives) : médiane {statistics.median(rat):.2f}")
+    ecartes = sum(1 for r in rows for k in ("stock_initial_sources", "stock_final_sources") if (r.get(k) or {}).get("estime_ecarte_l") is not None)
+    if ecartes:
+        print(f"  Relevés estimés écartés (option B) : {ecartes}")
     avec_fs = [x for x in fin if x.get("fms_l") is not None]
     print(f"  Fuel Sensor : niveau lu à la date de fin pour {len(avec_fs)} sites, retenu pour "
           f"{sum(1 for x in fin if x.get('source') == S.SRC_FMS)} ; raisons d'écart :")

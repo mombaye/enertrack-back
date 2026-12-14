@@ -1395,6 +1395,53 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
             S.ravitaillement(rows)
         self.assertEqual((rows[0]["ravitaillement"]["ajout_l"], rows[0]["ravitaillement"]["retrait_l"]), (0.0, 80.0))
 
+    def test_option_a_ponction_comptee_une_fois_faite(self):
+        """14/12/2026, option A (désactivée par défaut) : une ponction seulement validée n'est ni un retrait ni un ajout ;
+        faite (« done ») : comptée. Sans l'option : comptée dès la validation (règle actuelle)."""
+        from unittest import mock
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        rows, _, _ = self._rav_rows()
+        FuelMovement.objects.filter(movement_type="TRANSFERT_INTERSITE_ENTRANT").update(source_status="done")
+        FuelMovement.objects.filter(movement_type="TRANSFERT_INTERSITE_SORTANT").update(source_status="validated")
+        with mock.patch("fuel_tracking.services.stock_enoc.check_transfer_balance", return_value=[]):
+            S.ravitaillement(rows)
+            self.assertEqual((rows[0]["ravitaillement"]["ajout_l"], rows[0]["ravitaillement"]["retrait_l"]), (120.0, 80.0))
+            with override_settings(FUEL_PONCTION_FAITES_SEULEMENT=True):
+                S.ravitaillement(rows)
+        self.assertEqual((rows[0]["ravitaillement"]["ajout_l"], rows[0]["ravitaillement"]["retrait_l"]), (120.0, 0.0))
+
+    def test_option_b_releve_estime_incoherent_ecarte(self):
+        """14/12/2026, option B : relevé final ESTIMÉ (cm converti) qui fait monter le stock sans entrée (variation −1 679 L,
+        KLK_1826) → écarté, n.d. avec la raison, variation n.d. ; relevé mesuré : jamais écarté ; petite négative (≤ 50 L) gardée."""
+        from fuel_tracking.services import stock_initial_sources as S
+
+        def row(src_fin, fin):
+            return {"site_id": "KLK_1826", "periode": {"debut": "2026-10-01", "fin": "2026-10-31"},
+                    "estimation_theorique": {"conso_retenue_l": 300.0},
+                    "ravitaillement": {"source": "ENOC", "eydon_l": 0.0, "carte_total_l": 0.0, "ajout_l": 0.0, "retrait_l": 1040.0,
+                                       **{k: 0.0 for k in S.RAV_PERTES_CALCUL}},
+                    "stock_initial_sources": {"source": S.SRC_GUARD_FILE_EST, "retenue_l": 2270.0},
+                    "stock_final_sources": {"source": src_fin, "retenue_l": fin}}
+
+        r = row(S.SRC_GUARD_FILE_EST, 2909.0)
+        r["analyse_variation"] = S.stock_vs_theoretical(r)
+        self.assertAlmostEqual(r["analyse_variation"]["variation_l"], -1679.0)
+        S.ecarter_estime_incoherent(r)
+        f = r["stock_final_sources"]
+        self.assertEqual((f["retenue_l"], f["source"], f["estime_ecarte_l"]), (None, None, 2909.0))
+        self.assertIn("option B", f["retenue_motif"])
+        self.assertIsNone(r["analyse_variation"]["variation_l"])
+        r = row(S.SRC_FMS, 2909.0)                      # initial estimé, final mesuré : seul l'estimé est écarté
+        r["analyse_variation"] = S.stock_vs_theoretical(r)
+        S.ecarter_estime_incoherent(r)
+        self.assertEqual((r["stock_initial_sources"]["retenue_l"], r["stock_final_sources"]["retenue_l"]), (None, 2909.0))
+        r = row(S.SRC_GUARD_FILE_EST, 1260.0)          # −30 L : dans la tolérance, rien n'est écarté
+        r["analyse_variation"] = S.stock_vs_theoretical(r)
+        S.ecarter_estime_incoherent(r)
+        self.assertEqual(r["stock_final_sources"]["retenue_l"], 1260.0)
+
     def test_ravitaillement_empty_without_balance(self):
         from fuel_tracking.services import stock_initial_sources as S
 

@@ -536,6 +536,12 @@ FUEL_PARAM_END_WINDOW = tuple(int(x) for x in os.getenv("FUEL_PARAM_END_WINDOW",
 # ≥ FUEL_FMS_SEUIL_AUTO_PCT (règle du 10/12/2026, confirmée par l'utilisateur le 14/12/2026 : le fichier « Fiabilité capteurs » du
 # 02/12 ne déclare aucun Fuel Sensor « Oui ») ; « FICHIER » = statut déclaré « Oui » du dernier fichier « Fiabilité capteurs ».
 FUEL_FMS_FINAL_REGLE = os.getenv("FUEL_FMS_FINAL_REGLE", "CALCUL")
+# Options à l'étude (simulation du 14/12/2026, désactivées tant que le Fuel Manager ne les a pas validées) :
+#   A : ponction comptée seulement une fois faite (statut ENOC « done ») ;
+#   B : relevé estimé (cm converti avec réserve) écarté s'il rend la variation négative au-delà de FUEL_ESTIME_TOLERANCE_L.
+FUEL_PONCTION_FAITES_SEULEMENT = os.getenv("FUEL_PONCTION_FAITES_SEULEMENT", "0").lower() in ("1", "true", "yes", "on")
+FUEL_ESTIME_INCOHERENT_ECARTE = os.getenv("FUEL_ESTIME_INCOHERENT_ECARTE", "0").lower() in ("1", "true", "yes", "on")
+FUEL_ESTIME_TOLERANCE_L = float(os.getenv("FUEL_ESTIME_TOLERANCE_L", "50"))
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.

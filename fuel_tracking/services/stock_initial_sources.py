@@ -983,6 +983,47 @@ def _date_finale(r: dict, details: dict) -> dict:
     return {"date_finale_fichier": None, "date_finale_source": None}
 
 
+PONCTION_FAITE = {"done", "closed", "termine", "terminé", "terminee", "terminée"}
+
+
+def ponctions_faites_seulement() -> bool:
+    """Option A (simulation du 14/12/2026, à valider par le Fuel Manager) : une ponction n'est comptée (retrait au site source,
+    ajout au destinataire) qu'une fois FAITE (statut ENOC « done »), pas dès sa validation. Défaut : non (règle actuelle)."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_PONCTION_FAITES_SEULEMENT", False))
+
+
+def estime_incoherent_ecarte() -> bool:
+    """Option B (simulation du 14/12/2026, à valider par le Fuel Manager) : un relevé ESTIMÉ (cm converti avec une cuve proposée)
+    est écarté quand il contredit les mouvements ENOC, c'est-à-dire quand le stock final dépasse le stock initial + entrées − sorties
+    de plus de FUEL_ESTIME_TOLERANCE_L (le stock ne peut pas monter sans entrée). Défaut : non (règle actuelle)."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_ESTIME_INCOHERENT_ECARTE", False))
+
+
+def ecarter_estime_incoherent(r: dict, seuil: str | None = None) -> None:
+    """Option B : variation négative au-delà de la tolérance et l'un des deux stocks retenus est un relevé estimé (cm converti
+    avec réserve) → ce relevé est écarté (n.d. avec la raison), jamais remplacé par une valeur inventée ; la variation est recalculée
+    (n.d. si un stock manque). Les deux estimés : les deux sont écartés (on ne sait pas lequel se trompe)."""
+    from django.conf import settings
+
+    v = (r.get("analyse_variation") or {}).get("variation_l")
+    tol = float(getattr(settings, "FUEL_ESTIME_TOLERANCE_L", 50))
+    if v is None or v >= -tol:
+        return
+    touche = False
+    for bloc in ("stock_initial_sources", "stock_final_sources"):
+        b = r.get(bloc) or {}
+        if b.get("source") == SRC_GUARD_FILE_EST and b.get("retenue_l") is not None:
+            b["estime_ecarte_l"] = b["retenue_l"]
+            b["retenue_l"], b["source"] = None, None
+            b["retenue_motif"] = (f"relevé estimé (cm converti avec réserve) écarté : il rend la variation négative de {abs(v):.0f} L, "
+                                  "alors que le stock ne peut pas monter sans entrée enregistrée dans ENOC (option B)")
+            touche = True
+    if touche:
+        r["analyse_variation"] = stock_vs_theoretical(r, seuil)
+
+
 def ravitaillement(rows: list[dict]) -> None:
     """Ajoute à chaque ligne le bloc « ravitaillement » : 6 totaux lus dans ENOC sur la plage de dates du fichier du site."""
     from django.utils import timezone
@@ -1021,12 +1062,16 @@ def ravitaillement(rows: list[dict]) -> None:
             add(sid, acc or real, "carte_total_l" if fam == "TOTAL_CARD" else "eydon_l", qty, pk)
         # Ponctions (Ajout / Retrait), vols, vidanges : registre des mouvements ENOC retenus, jamais rejetés
         unbalanced = {b["transfer_id"] for b in check_transfer_balance()}
-        for sid, mtype, when, qty, impact, tid in (MV.objects.filter(source_type="ENOC", site_id__in=sites, movement_type__in=list(ENOC_MOVE_KEY),
-                                                                      retained_in_stock=True, movement_datetime__gt=lo, movement_datetime__lte=hi)
-                                                   .exclude(status="REJECTED")
-                                                   .values_list("site_id", "movement_type", "movement_datetime", "quantity_l", "impact_stock_l", "transfer_id")):
+        faites = ponctions_faites_seulement()
+        for sid, mtype, when, qty, impact, tid, st in (MV.objects.filter(source_type="ENOC", site_id__in=sites, movement_type__in=list(ENOC_MOVE_KEY),
+                                                                          retained_in_stock=True, movement_datetime__gt=lo, movement_datetime__lte=hi)
+                                                       .exclude(status="REJECTED")
+                                                       .values_list("site_id", "movement_type", "movement_datetime", "quantity_l", "impact_stock_l",
+                                                                    "transfer_id", "source_status")):
             if mtype.startswith("TRANSFERT") and tid in unbalanced:
                 continue
+            if faites and mtype.startswith("TRANSFERT") and str(st or "").strip().lower() not in PONCTION_FAITE:
+                continue   # option A : ponction seulement validée (pas encore faite) → ni retrait ni ajout
             add(sid, when, ENOC_MOVE_KEY[mtype], impact if mtype.startswith("TRANSFERT") and impact is not None else qty)
     for r in rows:
         t = tot.get(r["site_id"])
@@ -2785,6 +2830,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         e.update(retained_estimation(e))
         refuel_double_count(r, counted or {})   # niveau après refueling retenu : refueling aligné sur le relevé
         r["analyse_variation"] = stock_vs_theoretical(r, seuil)
+        if estime_incoherent_ecarte():
+            ecarter_estime_incoherent(r, seuil)
         r["analyse_mensuelle"] = monthly_analysis(r, lines, seuil=seuil_mensuel)
         pm = period_month(r)
         mk = pm.strftime("%Y-%m") if pm else None
