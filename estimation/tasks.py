@@ -32,6 +32,44 @@ logger = logging.getLogger(__name__)
 D0 = Decimal("0")
 CACHE_TTL = 6 * 3600
 
+# 14/12/2026 — un lot ne doit plus pouvoir rester « En cours » indéfiniment :
+#  - limites de temps : préparation (lecture FMS groupée) 30 min souples / 40 min dures, un site 2 / 3 min ;
+#  - « signe de vie » en cache renouvelé à chaque étape : sans signe de vie depuis HEARTBEAT_TTL, le lot est
+#    considéré bloqué (worker redémarré pendant la préparation, tâches perdues) et peut être relancé ou arrêté ;
+#  - un lot arrêté n'est plus traité : les tâches déjà en file pour ce lot se terminent sans rien calculer.
+LAUNCH_SOFT_S, LAUNCH_HARD_S = 30 * 60, 40 * 60
+SITE_SOFT_S, SITE_HARD_S = 120, 180
+HEARTBEAT_TTL = 45 * 60
+ACTIFS = (EstimationBatch.Status.PENDING, EstimationBatch.Status.RUNNING)
+
+
+def _hb_key(batch_id: int) -> str:
+    return f"estimation:batch:{batch_id}:vivant"
+
+
+def signe_de_vie(batch_id: int) -> None:
+    cache.set(_hb_key(batch_id), timezone.now().isoformat(), timeout=HEARTBEAT_TTL)
+
+
+def est_bloque(batch: EstimationBatch) -> bool:
+    """Lot « En attente » / « En cours » sans aucune activité depuis HEARTBEAT_TTL."""
+    if batch.status not in ACTIFS:
+        return False
+    if cache.get(_hb_key(batch.id)):
+        return False
+    limite = timezone.now() - timedelta(seconds=HEARTBEAT_TTL)
+    return not batch.results.filter(computed_at__gte=limite).exists()
+
+
+def arreter_batch(batch: EstimationBatch, motif: str) -> bool:
+    """Passe un lot actif en « Échoué » (relançable). Les tâches encore en file l'ignoreront."""
+    n = EstimationBatch.objects.filter(pk=batch.pk, status__in=ACTIFS).update(
+        status=EstimationBatch.Status.FAILED, finished_at=timezone.now())
+    cache.delete(_hb_key(batch.pk))
+    if n:
+        logger.warning("[estimation] batch #%s arrêté : %s", batch.pk, motif)
+    return bool(n)
+
 COMPTEUR_PAR_SOURCE = {
     EstimationResult.Source.ACM: "count_acm",
     EstimationResult.Source.GRID: "count_grid",
@@ -497,6 +535,8 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     bind=True,
     max_retries=2,
     default_retry_delay=60,
+    soft_time_limit=SITE_SOFT_S,
+    time_limit=SITE_HARD_S,
     name="estimation.estimate_single_site",
 )
 def estimate_single_site(self, result_id: int) -> dict:
@@ -505,6 +545,9 @@ def estimate_single_site(self, result_id: int) -> dict:
     except EstimationResult.DoesNotExist:
         logger.error(f"[estimation] EstimationResult #{result_id} introuvable.")
         return {"result_id": result_id, "status": "ERROR"}
+    if result.batch.status != EstimationBatch.Status.RUNNING:      # lot arrêté ou relancé : rien à calculer
+        return {"result_id": result_id, "status": "SKIPPED"}
+    signe_de_vie(result.batch_id)
 
     try:
         estimer_site(result)
@@ -517,7 +560,15 @@ def estimate_single_site(self, result_id: int) -> dict:
         return {"result_id": result_id, "source": result.source_utilisee, "etape": result.etape}
     except Exception as exc:
         logger.exception(f"[estimation] Erreur inattendue result #{result_id}: {exc}")
-        raise self.retry(exc=exc)
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc)
+        # Plus d'essai : le site reste non calculable, avec l'erreur, et le lot va jusqu'à sa finalisation
+        # (une exception ici empêcherait la finalisation de tout le lot).
+        EstimationResult.objects.filter(pk=result_id).update(
+            source_utilisee=EstimationResult.Source.NC, etape="NC", conso_estimee_kwh=None, montant_estime=None,
+            error_message=f"Erreur de calcul : {exc}"[:1000])
+        EstimationBatch.objects.filter(pk=result.batch_id).update(count_nc=F("count_nc") + 1)
+        return {"result_id": result_id, "status": "ERROR"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -530,6 +581,8 @@ def finalize_estimation_batch(results: list, batch_id: int) -> dict:
         batch = EstimationBatch.objects.get(id=batch_id)
     except EstimationBatch.DoesNotExist:
         return {"error": "batch_not_found"}
+    if batch.status == EstimationBatch.Status.FAILED:              # arrêté entre-temps : il reste « Échoué »
+        return {"batch_id": batch_id, "status": batch.status}
 
     batch.refresh_counters()
     batch.repartition_etapes = {
@@ -543,6 +596,7 @@ def finalize_estimation_batch(results: list, batch_id: int) -> dict:
         "count_theorique", "count_histo", "count_nc", "count_hors_scope", "repartition_etapes",
     ])
     cache.delete(_cache_key(batch_id))
+    cache.delete(_hb_key(batch_id))
     return {"batch_id": batch_id, "status": "DONE", "total": batch.total}
 
 
@@ -595,15 +649,14 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
                 batch.id, k, k_orig, k_n, s, s_orig, s_n)
 
 
-@shared_task(name="estimation.launch_estimation_batch")
+@shared_task(name="estimation.launch_estimation_batch", soft_time_limit=LAUNCH_SOFT_S, time_limit=LAUNCH_HARD_S)
 def launch_estimation_batch(batch_id: int) -> None:
-    try:
-        batch = EstimationBatch.objects.get(id=batch_id)
-    except EstimationBatch.DoesNotExist:
+    # Démarre seulement un lot « En attente » : un lot arrêté entre-temps n'est pas relancé par une tâche restée en file.
+    if not EstimationBatch.objects.filter(pk=batch_id, status=EstimationBatch.Status.PENDING).update(
+            status=EstimationBatch.Status.RUNNING):
         return
-
-    batch.status = EstimationBatch.Status.RUNNING
-    batch.save(update_fields=["status"])
+    batch = EstimationBatch.objects.get(id=batch_id)
+    signe_de_vie(batch_id)
 
     try:
         from billing.models import ContractSiteLink
@@ -672,9 +725,13 @@ def launch_estimation_batch(batch_id: int) -> None:
             batch.status      = EstimationBatch.Status.DONE
             batch.finished_at = timezone.now()
             batch.save(update_fields=["status", "finished_at"])
+            cache.delete(_hb_key(batch_id))
             return
 
         preparer_batch(batch, sites)
+        signe_de_vie(batch_id)
+        if not EstimationBatch.objects.filter(pk=batch_id, status=EstimationBatch.Status.RUNNING).exists():
+            return                                                  # arrêté pendant la préparation
 
         chord(
             group([estimate_single_site.s(rid) for rid in result_ids]),
@@ -686,6 +743,5 @@ def launch_estimation_batch(batch_id: int) -> None:
 
     except Exception as exc:
         logger.exception(f"[estimation] Erreur critique batch #{batch_id}: {exc}")
-        batch.status = EstimationBatch.Status.FAILED
-        batch.save(update_fields=["status"])
+        arreter_batch(batch, f"erreur critique : {exc}")
         raise

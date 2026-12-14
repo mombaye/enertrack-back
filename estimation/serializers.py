@@ -6,11 +6,17 @@ from .models import EstimationBatch, EstimationResult
 
 class EstimationBatchSerializer(serializers.ModelSerializer):
     label = serializers.ReadOnlyField()
+    bloque = serializers.SerializerMethodField()
+
+    def get_bloque(self, obj) -> bool:
+        """En attente / en cours sans aucune activité depuis 45 min (worker redémarré, tâches perdues)."""
+        from .tasks import est_bloque
+        return est_bloque(obj)
 
     class Meta:
         model  = EstimationBatch
         fields = [
-            "id", "year", "month", "label", "status",
+            "id", "year", "month", "label", "status", "bloque",
             "created_by", "created_at", "finished_at", "celery_task_id",
             "total", "count_acm", "count_grid", "count_histo",
             "count_nc", "count_hors_scope", "count_senelec", "count_target", "count_theorique",

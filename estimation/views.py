@@ -11,20 +11,38 @@ from django.utils import timezone
 from rest_framework.views import APIView
 from .models import EstimationBatch, EstimationResult, ExternalEstimationUpload
 from .serializers import EstimationBatchSerializer, EstimationResultSerializer
-from .tasks import launch_estimation_batch
+from .tasks import ACTIFS, arreter_batch, est_bloque, launch_estimation_batch
 from rest_framework.parsers import MultiPartParser
 
 
+def _lot_actif_en_cours(exclure_id=None):
+    """Lot « En attente » / « En cours » qui avance réellement (les lots bloqués ne comptent pas)."""
+    for b in EstimationBatch.objects.filter(status__in=ACTIFS).exclude(pk=exclure_id):
+        if not est_bloque(b):
+            return b
+    return None
+
+
 def _reset_and_launch(year: int, month: int, user):
-    """(Re)lance l'estimation programme d'un mois. Retourne (batch, created, already_running)."""
+    """(Re)lance l'estimation programme d'un mois. Retourne (batch, created, already_running).
+
+    14/12/2026 : un seul lot calculé à la fois (≈ 1 900 tâches par lot) ; un lot bloqué (sans activité depuis
+    45 min) est arrêté puis relancé au lieu de refuser la relance indéfiniment.
+    """
     user = user if user and user.is_authenticated else None
+    existant = EstimationBatch.objects.filter(year=year, month=month).first()
+    autre = _lot_actif_en_cours(exclure_id=existant.pk if existant else None)
+    if autre:
+        return autre, False, True
     batch, created = EstimationBatch.objects.get_or_create(
         year=year, month=month,
         defaults={"created_by": user, "status": EstimationBatch.Status.PENDING},
     )
     if not created:
-        if batch.status == EstimationBatch.Status.RUNNING:
-            return batch, False, True
+        if batch.status in ACTIFS:
+            if not est_bloque(batch):
+                return batch, False, True
+            arreter_batch(batch, "bloqué, relancé depuis la page")
         batch.results.all().delete()
         batch.status      = EstimationBatch.Status.PENDING
         batch.finished_at = None
@@ -194,8 +212,11 @@ class EstimationBatchViewSet(
 
         batch, created, already_running = _reset_and_launch(year, month, request.user)
         if already_running:
+            meme_mois = (batch.year, batch.month) == (year, month)
             return Response(
-                {"detail": "Une estimation est déjà en cours pour ce mois.", "batch_id": batch.id},
+                {"detail": "Une estimation est déjà en cours pour ce mois." if meme_mois else
+                           f"Une estimation est déjà en cours ({batch.label}) : attendez sa fin ou arrêtez-la.",
+                 "batch_id": batch.id},
                 status=status.HTTP_409_CONFLICT,
             )
 
@@ -210,6 +231,18 @@ class EstimationBatchViewSet(
             status=status.HTTP_202_ACCEPTED,
         )
 
+    @action(detail=True, methods=["post"], url_path="arreter")
+    def arreter(self, request, pk=None):
+        """Arrête un lot « En attente » / « En cours » : il passe « Échoué » et peut être relancé."""
+        batch = self.get_object()
+        if batch.status not in ACTIFS:
+            return Response({"detail": "Ce lot n'est pas en cours."}, status=status.HTTP_409_CONFLICT)
+        user = request.user if request.user and request.user.is_authenticated else None
+        arreter_batch(batch, f"arrêté par {getattr(user, 'email', None) or 'un utilisateur'}")
+        batch.refresh_from_db()
+        return Response({"batch_id": batch.id, "label": batch.label, "status": batch.status,
+                         "detail": f"Estimation {batch.label} arrêtée."})
+
     @action(methods=["get"], detail=True, url_path="status")
     def batch_status(self, request, pk=None):
         batch = self.get_object()
@@ -217,6 +250,7 @@ class EstimationBatchViewSet(
             "batch_id":     batch.id,
             "label":        batch.label,
             "status":       batch.status,
+            "bloque":       est_bloque(batch),
             "created_at":   batch.created_at,
             "finished_at":  batch.finished_at,
            "counters": {

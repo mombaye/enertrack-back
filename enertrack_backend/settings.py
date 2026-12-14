@@ -239,7 +239,9 @@ CELERY_TASK_ROUTES = {
     # file « celery », qui reste à la certification et à l'estimation GRID (sous-tâches par facture / par site) et aux autres modules.
     "fuel_tracking.*": {"queue": "fuel_sync"},
     # GRID : lancement d'une campagne = action utilisateur (file interactive) ; sous-tâches par site et clôture sur la file « celery »
-    "estimation.launch_estimation_batch": {"queue": "interactive"},
+    # 14/12/2026 : la préparation d'un lot lit Snowflake jusqu'à 30 min — hors de la file « interactive »,
+    # pour ne jamais retarder une certification ou un import lancés depuis l'écran.
+    "estimation.launch_estimation_batch": {"queue": "celery"},
     "estimation.estimate_single_site": {"queue": "celery"},
     "estimation.finalize_estimation_batch": {"queue": "celery"},
     "billing.*": {"queue": "interactive"},

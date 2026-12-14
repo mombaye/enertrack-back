@@ -61,7 +61,7 @@ class WorkerOrganisationTests(TestCase):
             self.assertEqual(q(name), "fuel_sync", name)
         self.assertEqual(q("certification.launch_certification_batch"), "interactive")
         self.assertEqual(q("certification.certify_single_invoice"), "celery")
-        self.assertEqual(q("estimation.launch_estimation_batch"), "interactive")
+        self.assertEqual(q("estimation.launch_estimation_batch"), "celery")
         self.assertEqual(q("estimation.estimate_single_site"), "celery")
         self.assertEqual(q("billing.import_invoices"), "interactive")
 
