@@ -110,7 +110,7 @@ class Command(BaseCommand):
             n_rel = max(nb_cuves_releve(r["level_raw"]) for r in rs)
             cats = Counter(_cat((r["estimation_detail"] or {}).get("refus"), r["conversion_status"], multi, r["tank_id"]) for r in rs)
             cat = min(cats, key=lambda k: (-cats[k], k))
-            manque = n_rel > len(ts)   # le relevé donne plus de cuves que le référentiel n'en connaît
+            manque = n_rel > 1 and n_rel > len(ts)   # le relevé donne 2 cuves, le référentiel en connaît moins (un site sans cuve à 1 valeur reste « Sans cuve »)
             if manque:
                 cat = "3"
             note_cuves = (f"Le relevé donne {n_rel} cuves, le référentiel EnerTrack en a {len(ts)} : décrire la (les) cuve(s) "
