@@ -78,6 +78,8 @@ class Command(BaseCommand):
         parser.add_argument("--mois", default="2026-11", help="Mois AAAA-MM (défaut 2026-11)")
         parser.add_argument("--jours-apres", type=int, default=5)
         parser.add_argument("--sortie", default=None, help="Chemin du fichier (défaut MEDIA_ROOT/exports/cuves_a_corriger_AAAA-MM.xlsx)")
+        parser.add_argument("--terminal", action="store_true",
+                            help="Affiche la liste dans le terminal (à copier-coller) au lieu d'écrire le fichier Excel")
 
     def handle(self, *args, **o):
         try:
@@ -140,6 +142,10 @@ class Command(BaseCommand):
                                       _n(full), (cal or {}).get("gap_pct"), getattr(t.tank_model, "tank_model_id", None),
                                       t.compat_score, motif, rem])
 
+        if o["terminal"]:
+            self._terminal(lignes, a, b + timedelta(days=o["jours_apres"]), len(obs), len(sites))
+            return
+
         wb = Workbook()
         ws = wb.active
         ws.title = "Notice"
@@ -190,3 +196,29 @@ class Command(BaseCommand):
             if n:
                 print(f"   {s} : {n} sites")
         print("Aucune donnée n'a été modifiée (seul le fichier Excel a été écrit).")
+
+
+    @staticmethod
+    def _terminal(lignes, a, fin, n_obs, n_sites):
+        """Liste lisible à copier-coller : un bloc par catégorie, une ligne par site et par cuve."""
+        print(f"CUVES À CORRIGER — relevés en cm sans litres du {a:%d/%m/%Y} au {fin:%d/%m/%Y} : {n_obs} relevés sur {n_sites} sites")
+        print("Valeurs EnerTrack actuelles ; « — » = inconnu. Cotes en cm, capacités en litres.")
+        for k, s, d in CATEGORIES:
+            ls = [x for x in lignes if x[0] == s]
+            if not ls:
+                continue
+            print(f"\n=== {s.upper()} — {len({x[1] for x in ls})} sites ===")
+            print(d)
+            for x in ls:
+                (cat, sid, nom, n, src, dte, cm, cuve, statut, forme, c1, c2, c3, fonds, plaque, plein, ecart, modele, score, motif, rem) = x
+                v = lambda z: "—" if z in (None, "") else (f"{z:g}" if isinstance(z, float) else str(z))  # noqa: E731
+                cotes = " × ".join(v(c) for c in (c1, c2, c3) if c is not None) or "—"
+                quand = dte.strftime("%d/%m") if hasattr(dte, "strftime") else v(dte)
+                txt = (f"- {sid} ({v(nom)}) : {n} relevés, dernier le {quand} = « {v(cm)} »"
+                       + (f" | cuve {v(cuve)} {v(statut)}, {v(forme)} {cotes}, plaque {v(plaque) + ' L' if plaque is not None else 'inconnue'}, calculé {v(plein) + ' L' if plein is not None else '—'}"
+                          + (f" (écart {v(ecart)} %)" if ecart is not None else "") if cuve is not None else " | aucune cuve connue"))
+                print(txt)
+                if rem:
+                    print(f"    → {rem}")
+                if k == "6" and motif:
+                    print(f"    → motif EnerTrack : {motif}")
