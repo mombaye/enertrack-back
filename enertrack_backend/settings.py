@@ -557,6 +557,9 @@ FUEL_ENOC_PLUS_RECENT_VALABLE = os.getenv("FUEL_ENOC_PLUS_RECENT_VALABLE", "0").
 FUEL_ENOC_AVANT_PLUS_LIVRE = os.getenv("FUEL_ENOC_AVANT_PLUS_LIVRE", "0").lower() in ("1", "true", "yes", "on")
 FUEL_ENOC_CM_GEOMETRIQUE = os.getenv("FUEL_ENOC_CM_GEOMETRIQUE", "0").lower() in ("1", "true", "yes", "on")
 FUEL_ENOC_CM_ECART_PLAQUE_MAX = float(os.getenv("FUEL_ENOC_CM_ECART_PLAQUE_MAX", "0.15"))
+# Option F (proposée le 15/12/2026, DÉSACTIVÉE, simulée en E14) : stock du Fuel Sensor écarté quand il rend la variation négative
+# au-delà de FUEL_ESTIME_TOLERANCE_L (même règle que l'option B pour les relevés estimés).
+FUEL_FMS_INCOHERENT_ECARTE = os.getenv("FUEL_FMS_INCOHERENT_ECARTE", "0").lower() in ("1", "true", "yes", "on")
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.
 FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS = int(os.getenv("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", "6"))

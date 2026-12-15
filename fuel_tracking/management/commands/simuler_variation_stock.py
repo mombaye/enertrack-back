@@ -38,6 +38,8 @@ ETAPES = [
     ("E11 P1 : ticket clôturé, niveau avant + quantité livrée (estimé avec réserve)", {"FUEL_ENOC_AVANT_PLUS_LIVRE": True}),
     ("E12 P3 : cm des tickets convertis, volume géométrique si plaque inconnue ou écart ≤ 15 %", {"FUEL_ENOC_CM_GEOMETRIQUE": True}),
     ("E13 P1 + P3 (validées par le Fuel Manager le 15/12/2026)", {"FUEL_ENOC_AVANT_PLUS_LIVRE": True, "FUEL_ENOC_CM_GEOMETRIQUE": True}),
+    ("E14 F : stock du Fuel Sensor écarté s'il rend la variation négative (stock qui monte sans livraison)",
+     {"FUEL_FMS_INCOHERENT_ECARTE": True}),
 ]
 
 
@@ -74,6 +76,16 @@ def resume(titre, rows):
     ecartes = sum(1 for r in rows for k in ("stock_initial_sources", "stock_final_sources") if (r.get(k) or {}).get("estime_ecarte_l") is not None)
     if ecartes:
         print(f"  Relevés estimés écartés (option B) : {ecartes}")
+    fms_ko = [(r, b) for r in rows for k in ("stock_initial_sources", "stock_final_sources")
+              for b in [(r.get(k) or {})] if b.get("fms_incoherent_ecarte_l") is not None]
+    if fms_ko:
+        print(f"  Stocks Fuel Sensor écartés (option F) : {len(fms_ko)} — site : stock initial / entrées ENOC / Fuel Sensor écarté")
+        for r, b in sorted(fms_ko, key=lambda x: x[0]["site_id"]):
+            rv = r.get("ravitaillement") or {}
+            ent = sum(float(rv.get(k) or 0) for k in ("eydon_l", "carte_total_l", "ajout_l"))
+            ini = (r.get("stock_initial_sources") or {}).get("retenue_l")
+            print(f"    {r['site_id']:10} : {('n.d.' if ini is None else f'{float(ini):.0f}'):>6} / {ent:6.0f} / "
+                  f"{float(b['fms_incoherent_ecarte_l']):6.0f} L")
     avec_fs = [x for x in fin if x.get("fms_l") is not None]
     print(f"  Fuel Sensor : niveau lu à la date de fin pour {len(avec_fs)} sites, retenu pour "
           f"{sum(1 for x in fin if x.get('source') == S.SRC_FMS)} ; raisons d'écart :")

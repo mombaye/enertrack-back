@@ -1131,6 +1131,38 @@ def ecarter_estime_incoherent(r: dict, seuil: str | None = None) -> None:
         r["analyse_variation"] = stock_vs_theoretical(r, seuil)
 
 
+def fms_incoherent_ecarte() -> bool:
+    """Option F (proposée le 15/12/2026 après la comparaison octobre / novembre, à valider par le Fuel Manager) : comme l'option B,
+    mais pour un stock retenu du Fuel Sensor : écarté quand il rend la variation négative au-delà de FUEL_ESTIME_TOLERANCE_L
+    (le stock ne peut pas monter sans entrée enregistrée dans ENOC : capteur qui lit trop haut, ou livraison absente d'ENOC).
+    Défaut : non."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_FMS_INCOHERENT_ECARTE", False))
+
+
+def ecarter_fms_incoherent(r: dict, seuil: str | None = None) -> None:
+    """Option F : variation négative au-delà de la tolérance et un stock retenu vient du Fuel Sensor → ce stock est écarté (n.d.
+    avec la raison), jamais remplacé par une valeur inventée ; la variation est recalculée (n.d.)."""
+    from django.conf import settings
+
+    v = (r.get("analyse_variation") or {}).get("variation_l")
+    tol = float(getattr(settings, "FUEL_ESTIME_TOLERANCE_L", 50))
+    if v is None or v >= -tol:
+        return
+    touche = False
+    for bloc in ("stock_initial_sources", "stock_final_sources"):
+        b = r.get(bloc) or {}
+        if b.get("source") == SRC_FMS and b.get("retenue_l") is not None:
+            b["fms_incoherent_ecarte_l"] = b["retenue_l"]
+            b["retenue_l"], b["source"] = None, None
+            b["retenue_motif"] = (f"stock Fuel Sensor écarté : il rend la variation négative de {abs(v):.0f} L, alors que le stock "
+                                  "ne peut pas monter sans entrée enregistrée dans ENOC (capteur qui lit trop haut ou livraison "
+                                  "absente d'ENOC, option F)")
+            touche = True
+    if touche:
+        r["analyse_variation"] = stock_vs_theoretical(r, seuil)
+
+
 def ravitaillement(rows: list[dict]) -> None:
     """Ajoute à chaque ligne le bloc « ravitaillement » : 6 totaux lus dans ENOC sur la plage de dates du fichier du site."""
     from django.utils import timezone
@@ -2939,6 +2971,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         r["analyse_variation"] = stock_vs_theoretical(r, seuil)
         if estime_incoherent_ecarte():
             ecarter_estime_incoherent(r, seuil)
+        if fms_incoherent_ecarte():
+            ecarter_fms_incoherent(r, seuil)
         r["analyse_mensuelle"] = monthly_analysis(r, lines, seuil=seuil_mensuel)
         pm = period_month(r)
         mk = pm.strftime("%Y-%m") if pm else None

@@ -155,3 +155,41 @@ class OptionP3Tests(SimpleTestCase):
     @override_settings(FUEL_ENOC_CM_GEOMETRIQUE=True, FUEL_GUARD_CM_ESTIME=False)
     def test_p3_hauteur_0_cm_rien(self):
         self.assertIsNone(S._cm_litres([HC], 0))
+
+
+class OptionFTests(SimpleTestCase):
+    """Option F (15/12/2026) : stock Fuel Sensor écarté quand il rend la variation négative au-delà de la tolérance."""
+
+    def row(self, fin, src_ini=None):
+        return {"site_id": "KLK_2203", "periode": {"debut": "2026-11-01", "fin": "2026-11-30"},
+                "estimation_theorique": {"conso_retenue_l": 13.0},
+                "ravitaillement": {"source": "ENOC", "eydon_l": 0.0, "carte_total_l": 0.0, "ajout_l": 0.0, "retrait_l": 0.0,
+                                   **{k: 0.0 for k in S.RAV_PERTES_CALCUL}},
+                "stock_initial_sources": {"source": src_ini or S.SRC_TERRAIN,
+                                          "retenue_l": 101.0, "date": "2026-10-31"},
+                "stock_final_sources": {"source": S.SRC_FMS, "retenue_l": fin, "date": "2026-11-30"}}
+
+    def test_stock_qui_monte_sans_livraison_ecarte(self):
+        r = self.row(791.0)
+        r["analyse_variation"] = S.stock_vs_theoretical(r)
+        self.assertAlmostEqual(r["analyse_variation"]["variation_l"], -690.0)
+        S.ecarter_fms_incoherent(r)
+        f = r["stock_final_sources"]
+        self.assertEqual((f["retenue_l"], f["source"], f["fms_incoherent_ecarte_l"]), (None, None, 791.0))
+        self.assertIn("option F", f["retenue_motif"])
+        self.assertIsNone(r["analyse_variation"]["variation_l"])
+
+    def test_dans_la_tolerance_garde(self):
+        r = self.row(130.0)   # −29 L
+        r["analyse_variation"] = S.stock_vs_theoretical(r)
+        S.ecarter_fms_incoherent(r)
+        self.assertEqual(r["stock_final_sources"]["retenue_l"], 130.0)
+
+    def test_variation_positive_garde(self):
+        r = self.row(50.0)
+        r["analyse_variation"] = S.stock_vs_theoretical(r)
+        S.ecarter_fms_incoherent(r)
+        self.assertEqual(r["stock_final_sources"]["retenue_l"], 50.0)
+
+    def test_desactivee_par_defaut(self):
+        self.assertFalse(S.fms_incoherent_ecarte())
