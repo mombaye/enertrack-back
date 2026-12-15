@@ -548,6 +548,15 @@ FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "
 #   D : relevé ENOC du jour = le plus récent qui donne une valeur utilisable (gardiennage, gardien, refueling).
 FUEL_ENOC_CM_CONVERTI = os.getenv("FUEL_ENOC_CM_CONVERTI", "0").lower() in ("1", "true", "yes", "on")
 FUEL_ENOC_PLUS_RECENT_VALABLE = os.getenv("FUEL_ENOC_PLUS_RECENT_VALABLE", "0").lower() in ("1", "true", "yes", "on")
+# Règles validées par le Fuel Manager le 15/12/2026 (DÉSACTIVÉES jusqu'à décision d'activation, mesurées par simuler_variation_stock
+# E11 à E13) :
+#   P1 : ticket clôturé sans niveau après utilisable (absent, 0 L, = quantité livrée) mais niveau avant utilisable → stock après
+#        ravitaillement = niveau avant + quantité livrée, estimé avec réserve ;
+#   P3 : hauteur en cm des tickets convertie avec la cuve (comme C), volume géométrique accepté si plaque inconnue ou écart
+#        plaque / géométrie ≤ FUEL_ENOC_CM_ECART_PLAQUE_MAX (15 %).
+FUEL_ENOC_AVANT_PLUS_LIVRE = os.getenv("FUEL_ENOC_AVANT_PLUS_LIVRE", "0").lower() in ("1", "true", "yes", "on")
+FUEL_ENOC_CM_GEOMETRIQUE = os.getenv("FUEL_ENOC_CM_GEOMETRIQUE", "0").lower() in ("1", "true", "yes", "on")
+FUEL_ENOC_CM_ECART_PLAQUE_MAX = float(os.getenv("FUEL_ENOC_CM_ECART_PLAQUE_MAX", "0.15"))
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.
 FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS = int(os.getenv("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", "6"))

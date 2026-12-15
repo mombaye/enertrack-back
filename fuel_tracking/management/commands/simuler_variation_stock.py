@@ -35,6 +35,9 @@ ETAPES = [
     ("E8  C : cm des tickets ENOC convertis avec la cuve (litres inutilisables ou = quantité livrée)", {"FUEL_ENOC_CM_CONVERTI": True}),
     ("E9  D : relevé ENOC le plus récent UTILISABLE (gardiennage / refueling)", {"FUEL_ENOC_PLUS_RECENT_VALABLE": True}),
     ("E10 C + D", {"FUEL_ENOC_CM_CONVERTI": True, "FUEL_ENOC_PLUS_RECENT_VALABLE": True}),
+    ("E11 P1 : ticket clôturé, niveau avant + quantité livrée (estimé avec réserve)", {"FUEL_ENOC_AVANT_PLUS_LIVRE": True}),
+    ("E12 P3 : cm des tickets convertis, volume géométrique si plaque inconnue ou écart ≤ 15 %", {"FUEL_ENOC_CM_GEOMETRIQUE": True}),
+    ("E13 P1 + P3 (validées par le Fuel Manager le 15/12/2026)", {"FUEL_ENOC_AVANT_PLUS_LIVRE": True, "FUEL_ENOC_CM_GEOMETRIQUE": True}),
 ]
 
 

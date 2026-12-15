@@ -550,6 +550,7 @@ def refuel_readings(movs, tanks: dict | None = None) -> dict:
     out: dict = {}
     movs = list(movs)
     conv = enoc_cm_converti()
+    p1 = enoc_avant_plus_livre()
     if conv and tanks is None:
         from fuel_tracking.services import stock_registry as R
         tanks = R.site_tanks({m.get("site_id_resolved") for m in movs if m.get("site_id_resolved")})
@@ -592,6 +593,8 @@ def refuel_readings(movs, tanks: dict | None = None) -> dict:
                 if apres_cm is not None:
                     apres = apres_cm
             tol = max(REFUEL_COHERENCE_L, estime_tolerance_l()) if (apres_cm is not None or avant_cm is not None) else REFUEL_COHERENCE_L
+            # P1 : niveau après = quantité livrée (quantité saisie à la place du niveau), sans hauteur convertie
+            apres_eq_qte = apres is not None and apres_cm is None and qty is not None and abs(apres - qty) < 0.5
             if apres is not None and avant is not None and qty is not None and abs(apres - (avant + qty)) > tol:
                 put(site, t_op, type="ecarte", motif=(f"niveau après {apres:g} L ≠ avant {avant:g} L + ajoutée {qty:g} L ({ref}) : "
                                                      "niveau après écarté"), **base)
@@ -613,7 +616,10 @@ def refuel_readings(movs, tanks: dict | None = None) -> dict:
                     **({"cm_converti": True} if apres_cm is not None else {}))
             if apres is None and sans_mesure and avant is not None and q_est is not None:
                 put(site, t_op, type="apres_estime", litres=round(avant + q_est, 3), compteur=None, quantite_l=q_est, cloture=True,
-                    importe=importe, **base)
+                    importe=importe, **base, **({"avant_plus_livre": True} if p1 and qty else {}))
+            elif p1 and apres is None and apres_eq_qte and avant is not None and qty:
+                put(site, t_op, type="apres_estime", litres=round(avant + qty, 3), compteur=None, quantite_l=qty, cloture=True,
+                    importe=importe, avant_plus_livre=True, **base)
         elif str(m.get("raw_status") or "").lower() in REFUEL_APPROVED and avant is not None and _approuve(m) is not None:
             appr = _approuve(m)
             put(site, loc(m.get("planned_at") or m.get("approved_at")), type="apres_estime", litres=round(avant + appr, 3), compteur=None,
@@ -652,7 +658,23 @@ def enoc_cm_converti() -> bool:
     hauteur recopiée dans le champ litres) ou, pour le niveau APRÈS, égaux à la quantité livrée (quantité saisie à la place
     du niveau, ex. FUEL-261119-GV : 100 L / 13,5 cm). Mêmes règles de conversion que les fichiers de gardiennage. Défaut : non."""
     from django.conf import settings
-    return bool(getattr(settings, "FUEL_ENOC_CM_CONVERTI", False))
+    return bool(getattr(settings, "FUEL_ENOC_CM_CONVERTI", False)) or enoc_cm_geometrique()
+
+
+def enoc_cm_geometrique() -> bool:
+    """P3 (validée par le Fuel Manager le 15/12/2026) : comme l'option C, plus le volume géométrique de la cuve (avec réserve)
+    quand la plaque est inconnue ou que l'écart plaque / géométrie ne dépasse pas FUEL_ENOC_CM_ECART_PLAQUE_MAX (15 % : écart
+    normal des cuves à fond bombé, ex. HC-5000 à 9 %). Défaut : non."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_ENOC_CM_GEOMETRIQUE", False))
+
+
+def enoc_avant_plus_livre() -> bool:
+    """P1 (validée par le Fuel Manager le 15/12/2026) : ticket clôturé dont le niveau après est inutilisable (absent, 0 L, ou
+    égal à la quantité livrée = quantité saisie à la place du niveau) mais dont le niveau avant est utilisable → stock après
+    ravitaillement = niveau avant + quantité livrée, estimé avec réserve. Un relevé de terrain passe devant. Défaut : non."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_ENOC_AVANT_PLUS_LIVRE", False))
 
 
 def enoc_plus_recent_valable() -> bool:
@@ -685,6 +707,14 @@ def _cm_litres(tanks: list, cm) -> float | None:
         est, _ = TC.estimate_cm(v, tanks[0], R.proposed_tank_min_score())
         if est is not None:
             return round(est.liters, 3)
+    if len(tanks) == 1 and enoc_cm_geometrique() and res.status == TC.GEOMETRIC_ONLY:
+        from django.conf import settings
+        codes = {m.get("code") for m in (res.messages or [])}
+        if "PLATE_MISSING" in codes and res.geometric_l is not None:
+            return round(res.geometric_l, 3)
+        ecart = float(getattr(settings, "FUEL_ENOC_CM_ECART_PLAQUE_MAX", 0.15))
+        if "PLATE_INCOHERENT" in codes and res.k and abs(1 / res.k - 1) <= ecart and res.calibrated_l is not None:
+            return round(res.calibrated_l, 3)
     return None
 
 
@@ -763,7 +793,7 @@ def _releve_valable(x: dict) -> bool:
     if t in ("gardien", "gardien_fichier", "gardien_fichier_estime", "apres"):
         return True
     if x.get("cloture"):
-        return False
+        return t == "apres_estime" and bool(x.get("avant_plus_livre")) and enoc_avant_plus_livre()
     if t == "avant":
         return x.get("approuve_l") is not None
     return t == "apres_estime"
@@ -3169,6 +3199,11 @@ def enoc_litres_retenables(g: dict, terrain) -> tuple[float | None, str | None]:
         return g.get("litres"), None
     ref = x.get("ref") or ""
     cloture = bool(x.get("cloture")) or t == "apres" or (t == "apres_estime" and x.get("cloture"))
+    if cloture and t == "apres_estime" and x.get("avant_plus_livre") and enoc_avant_plus_livre():
+        # P1 (Fuel Manager, 15/12/2026) : niveau avant + quantité livrée, estimé avec réserve ; le relevé de terrain passe devant
+        if terrain is not None:
+            return None, f"ticket ENOC {ref} clôturé (niveau avant + livré, estimé) : relevé de terrain retenu".replace("  ", " ")
+        return g.get("litres"), None
     if cloture:
         quoi = ("saisi après coup par l'import du suivi refueling, sans niveau après mesuré par le technicien" if x.get("importe")
                 else "clôturé sans niveau après ravitaillement déclaré")

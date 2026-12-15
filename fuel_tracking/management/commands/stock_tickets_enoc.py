@@ -49,13 +49,14 @@ class Command(BaseCommand):
         parser.add_argument("--excel", action="store_true",
                             help="Écrire aussi le détail par site et par ticket dans MEDIA_ROOT/exports/tickets_enoc_stock_AAAA-MM.xlsx")
         parser.add_argument("--sortie", default=None, help="Chemin du fichier Excel (avec --excel)")
-        parser.add_argument("--regles", default="", help="Options à simuler : C (cm des tickets convertis), D (plus récent utilisable), ex. C,D")
+        parser.add_argument("--regles", default="", help="Options à simuler : C (cm des tickets convertis), D (plus récent utilisable), P1 (avant + livré), P3 (cm, géométrie ≤ 15 %%), ex. P1,P3")
 
     def handle(self, *args, **o):
         from django.test import override_settings
 
         r = {x.strip().upper() for x in o["regles"].split(",") if x.strip()}
-        cfg = {k: True for x, k in (("C", "FUEL_ENOC_CM_CONVERTI"), ("D", "FUEL_ENOC_PLUS_RECENT_VALABLE")) if x in r}
+        cfg = {k: True for x, k in (("C", "FUEL_ENOC_CM_CONVERTI"), ("D", "FUEL_ENOC_PLUS_RECENT_VALABLE"),
+                                          ("P1", "FUEL_ENOC_AVANT_PLUS_LIVRE"), ("P3", "FUEL_ENOC_CM_GEOMETRIQUE")) if x in r}
         if r:
             print(f"Simulation avec les options : {', '.join(sorted(r))} (rien n'est modifié)")
         with override_settings(**cfg):
