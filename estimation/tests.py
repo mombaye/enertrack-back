@@ -204,3 +204,64 @@ class ControleAPosterioriTests(Base):
         self.assertEqual(c["par_etape"]["1"]["nb_sites"], 1)
         self.assertAlmostEqual(c["c25"]["ecart"], 0.0101, places=4)
         self.assertFalse(c["c25"]["conforme"])                           # > ±1 %
+
+
+class ComparaisonFichierExterneTests(Base):
+    """Deux comparaisons face à la facture certifiée : EnerTrack et fichier estimé importé."""
+
+    def _setup(self, avec_fichier=True):
+        from certification.models import CertificationBatch, CertificationResult
+        from estimation.models import ExternalEstimationUpload
+
+        eb = EstimationBatch.objects.create(year=2026, month=7)
+        EstimationResult.objects.create(batch=eb, site=self.site, etape="1", confiance="A",
+                                        conso_estimee_kwh=D("3300"), montant_estime=D("500000"))
+        s2 = Site.objects.create(site_id="DKR_0002", name="S2")
+        EstimationResult.objects.create(batch=eb, site=s2, etape="2b", confiance="B",
+                                        conso_estimee_kwh=D("1000"), montant_estime=D("200000"))
+        inv = self.facture("PGP", n="JUIL", d1=date(2026, 7, 1), d2=date(2026, 7, 31), conso="3100",
+                           montant_hors_tva=D("495000"))
+        inv2 = SonatelInvoice.objects.create(
+            batch=self.batch, numero_compte_contrat="C2", numero_facture="JUIL2", site=s2, type_de_tarif="PGP",
+            date_debut_periode=date(2026, 7, 1), date_fin_periode=date(2026, 7, 31), nb_jour_facturation=31,
+            conso_facturee=D("1200"), montant_hors_tva=D("240000"))
+        cb = CertificationBatch.objects.create(import_batch=self.batch, echeance_year=2026, echeance_month=8)
+        for i, s in ((inv, self.site), (inv2, s2)):
+            CertificationResult.objects.create(cert_batch=cb, invoice=i, site=s,
+                                               status=CertificationResult.Status.CERTIFIED_FMS)
+        if avec_fichier:
+            # Fichier : DKR_0001 par code seul (site non rattaché), DKR_0002 absent du fichier
+            ExternalEstimationUpload.objects.create(year=2026, month=7, site_id_raw="dkr_0001 ",
+                                                    conso_kwh=D("3131"), montant=D("480000"))
+            ExternalEstimationUpload.objects.create(year=2026, month=7, site_id_raw="AUTRE_9",
+                                                    conso_kwh=D("50"), montant=D("1"))
+        return eb
+
+    def test_sans_fichier(self):
+        from estimation.services.controle import controle_a_posteriori
+        c = controle_a_posteriori(self._setup(avec_fichier=False))
+        self.assertEqual(c["comparaison_facture"], {"fichier_importe": False})
+
+    def test_deux_pourcentages(self):
+        from estimation.services.controle import controle_a_posteriori
+        c = controle_a_posteriori(self._setup())["comparaison_facture"]
+        self.assertTrue(c["fichier_importe"])
+        self.assertEqual(c["sites_fichier"], 2)
+        # Sites communs : DKR_0001 seul. EnerTrack +6,5 % (hors ±5 %), fichier +1,0 % (dans ±5 %)
+        com = c["sites_communs"]
+        self.assertEqual((com["enertrack"]["nb_sites"], com["externe"]["nb_sites"]), (1, 1))
+        self.assertEqual(com["enertrack"]["part_5pct"], 0.0)
+        self.assertEqual(com["externe"]["part_5pct"], 1.0)
+        self.assertAlmostEqual(com["externe"]["biais"], 0.01, places=4)
+        self.assertAlmostEqual(com["montants"]["externe"]["ecart"], 480000 / 495000 - 1, places=4)
+        # Par source : EnerTrack mesuré sur ses 2 sites facturés, le fichier sur 1
+        self.assertEqual(c["par_source"]["enertrack"]["nb_sites"], 2)
+        self.assertEqual(c["par_source"]["externe"]["nb_sites"], 1)
+        self.assertEqual(c["par_source"]["montants"]["enertrack"]["nb_sites"], 2)
+
+    def test_detail_site(self):
+        from estimation.services.controle import controle_a_posteriori
+        sites = {s["site_id"]: s for s in controle_a_posteriori(self._setup())["sites"]}
+        self.assertEqual(sites["DKR_0001"]["externe_kwh"], 3131.0)
+        self.assertAlmostEqual(sites["DKR_0001"]["ecart_externe"], 0.01, places=4)
+        self.assertIsNone(sites["DKR_0002"]["externe_kwh"])

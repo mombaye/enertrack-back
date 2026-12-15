@@ -20,6 +20,7 @@ from statistics import median
 
 D0 = Decimal("0")
 TOLERANCE_SITE = Decimal("0.10")
+TOLERANCE_CORRESPONDANCE = Decimal("0.05")   # seuil « correspondance » de l'onglet Comparaison
 TOLERANCE_C25 = Decimal("0.01")
 STATUTS_CERTIFIES = ("CERTIFIED_FMS", "CERTIFIED_SENELEC", "CERTIFIED_WITH_GAP")
 
@@ -32,7 +33,7 @@ def agreger(lignes: list[dict]) -> dict:
     """``lignes`` = [{"estime": kWh, "facture": kWh}] (facture > 0). Indicateurs ES-11."""
     lignes = [l for l in lignes if l["estime"] is not None and l["facture"] and l["facture"] > D0]
     if not lignes:
-        return {"nb_sites": 0, "biais": None, "ecart_median": None, "part_10pct": None}
+        return {"nb_sites": 0, "biais": None, "ecart_median": None, "part_10pct": None, "part_5pct": None}
     se = sum(l["estime"] for l in lignes)
     sf = sum(l["facture"] for l in lignes)
     ecarts = [abs(l["estime"] / l["facture"] - 1) for l in lignes]
@@ -43,6 +44,7 @@ def agreger(lignes: list[dict]) -> dict:
         "biais": _r(se / sf - 1),
         "ecart_median": _r(Decimal(str(median(ecarts)))),
         "part_10pct": _r(Decimal(sum(1 for e in ecarts if e <= TOLERANCE_SITE)) / Decimal(len(ecarts))),
+        "part_5pct": _r(Decimal(sum(1 for e in ecarts if e <= TOLERANCE_CORRESPONDANCE)) / Decimal(len(ecarts))),
     }
 
 
@@ -112,6 +114,7 @@ def controle_a_posteriori(batch) -> dict:
 
     ecart_c25 = (prov_htva / cert_htva - 1) if cert_htva > D0 else None
     sites.sort(key=lambda x: -abs(x["ecart"] or 0))
+    comparaison = _comparaison_fichier_externe(batch, resultats, factures, sites)
     return {
         "batch_id": batch.id, "label": batch.label,
         "global": agreger(lignes),
@@ -125,4 +128,74 @@ def controle_a_posteriori(batch) -> dict:
         "sites_sans_facture_certifiee": sans_facture,
         "factures_non_certifiees": non_certifiees,
         "sites": sites,
+        "comparaison_facture": comparaison,
+    }
+
+
+def _montants(paires: list[tuple]) -> dict:
+    """Σ estimé HTVA face à Σ HTVA certifié ramené au mois, sur les sites où les deux sont connus."""
+    est = sum((e for e, _ in paires), D0)
+    cert = sum((c for _, c in paires), D0)
+    return {"nb_sites": len(paires), "estime_htva": _r(est, 0), "certifie_htva": _r(cert, 0),
+            "ecart": _r(est / cert - 1) if cert > D0 else None}
+
+
+def _comparaison_fichier_externe(batch, resultats, factures, sites) -> dict:
+    """
+    Deux comparaisons face aux factures certifiées du mois : provision EnerTrack et fichier estimé importé
+    (ExternalEstimationUpload). « Sites communs » = sites ayant une facture certifiée, une conso EnerTrack
+    et une conso du fichier : seule base où les deux pourcentages se comparent à périmètre égal.
+    Chaque source est aussi mesurée sur tous ses sites facturés. Lecture seule.
+    """
+    from estimation.models import ExternalEstimationUpload
+
+    ext_par_site, ext_par_code = {}, {}
+    for e in ExternalEstimationUpload.objects.filter(year=batch.year, month=batch.month):
+        if e.site_id:
+            ext_par_site[e.site_id] = e
+        ext_par_code[(e.site_id_raw or "").strip().upper()] = e
+    if not ext_par_code:
+        return {"fichier_importe": False}
+
+    l_et, l_ext, c_et, c_ext = [], [], [], []
+    m_et, m_ext, m_et_c, m_ext_c = [], [], [], []
+    detail = {}
+    for r in resultats:
+        f = factures.get(r.site_id)
+        if not f or not f["nb"]:
+            continue
+        e = ext_par_site.get(r.site_id) or ext_par_code.get((r.site.site_id or "").strip().upper())
+        ext_kwh = e.conso_kwh if e is not None and e.conso_kwh is not None else None
+        ext_htva = e.montant if e is not None and e.montant is not None and e.montant > D0 else None
+        et_kwh = r.conso_estimee_kwh
+        if et_kwh is not None:
+            l_et.append({"estime": et_kwh, "facture": f["kwh"]})
+        if ext_kwh is not None:
+            l_ext.append({"estime": ext_kwh, "facture": f["kwh"]})
+        commun = et_kwh is not None and ext_kwh is not None
+        if commun:
+            c_et.append({"estime": et_kwh, "facture": f["kwh"]})
+            c_ext.append({"estime": ext_kwh, "facture": f["kwh"]})
+        if f["htva_complet"] and f["htva"] > D0:
+            if r.montant_estime is not None:
+                m_et.append((r.montant_estime, f["htva"]))
+            if ext_htva is not None:
+                m_ext.append((ext_htva, f["htva"]))
+            if r.montant_estime is not None and ext_htva is not None:
+                m_et_c.append((r.montant_estime, f["htva"]))
+                m_ext_c.append((ext_htva, f["htva"]))
+        detail[r.site.site_id] = (ext_kwh, (ext_kwh / f["kwh"] - 1) if ext_kwh is not None and f["kwh"] else None)
+
+    for s in sites:
+        ext_kwh, ecart = detail.get(s["site_id"], (None, None))
+        s["externe_kwh"], s["ecart_externe"] = _r(ext_kwh, 1), _r(ecart)
+
+    return {
+        "fichier_importe": True,
+        "seuil_correspondance": float(TOLERANCE_CORRESPONDANCE),
+        "sites_communs": {"enertrack": agreger(c_et), "externe": agreger(c_ext),
+                          "montants": {"enertrack": _montants(m_et_c), "externe": _montants(m_ext_c)}},
+        "par_source": {"enertrack": agreger(l_et), "externe": agreger(l_ext),
+                       "montants": {"enertrack": _montants(m_et), "externe": _montants(m_ext)}},
+        "sites_fichier": len(ext_par_code),
     }
