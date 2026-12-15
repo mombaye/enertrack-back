@@ -44,6 +44,8 @@ class Command(BaseCommand):
         parser.add_argument("--mois", default="2026-11", help="Mois AAAA-MM (défaut 2026-11)")
         parser.add_argument("--sans-ecran", action="store_true", help="Ne pas recalculer l'écran Consommations (partie 4, plus lente)")
         parser.add_argument("--liste", action="store_true", help="Lister les sites avec un niveau ENOC utilisable")
+        parser.add_argument("--pistes", action="store_true",
+                            help="Chiffrer les sites récupérables dans les tickets écartés (simulation, rien n'est modifié)")
         parser.add_argument("--excel", action="store_true",
                             help="Écrire aussi le détail par site et par ticket dans MEDIA_ROOT/exports/tickets_enoc_stock_AAAA-MM.xlsx")
         parser.add_argument("--sortie", default=None, help="Chemin du fichier Excel (avec --excel)")
@@ -170,6 +172,9 @@ class Command(BaseCommand):
         print("   relevés du mois écartés, principaux motifs :")
         for k, n in motifs.most_common(6):
             print(f"      {n:5d}  {k}")
+
+        if o["pistes"]:
+            self._pistes(a, b, fen_debut, fen_fin, avec_site, ok, caps)
 
         # 4. Écran Consommations
         rows = None
@@ -308,3 +313,112 @@ class Command(BaseCommand):
         out.parent.mkdir(parents=True, exist_ok=True)
         wb.save(out)
         return out
+
+    def _pistes(self, a, b, fen_debut, fen_fin, avec_site, ok, caps):
+        """Sites gagnés si l'on récupérait les tickets écartés : P1 ticket clôturé avec niveau avant utilisable → avant + quantité
+        livrée ; P2 hauteur en cm convertie avec la cuve (règles actuelles) ; P3 conversion géométrique avec réserve (plaque
+        inconnue, ou écart plaque / géométrie ≤ 15 %). Simulation pure."""
+        from fuel_tracking.services import stock_registry as R
+        from fuel_tracking.services import tank_conversion as TC
+
+        periodes = (("mois", (a, b)), ("debut", fen_debut), ("fin", fen_fin))
+        tanks = R.site_tanks({t["site_id_resolved"] for t in avec_site})
+        jour = lambda t: timezone.localtime(t).date() if t else None  # noqa: E731
+        vivants = [t for t in avec_site if str(t["raw_status"] or "").lower() not in S.REFUEL_REJECTED]
+
+        def plaus(sid, v):
+            return v is not None and v > 0 and S.stock_plausible(v, caps.get(sid))[0]
+
+        def p1():
+            out = []
+            for t in vivants:
+                if not t["actual_operation_at"]:
+                    continue
+                av = S._level_ok(t["tank_level_before_l"], t["tank_level_before_cm"])
+                q = S._f(t["actual_quantity_l"])
+                if av is not None and q and plaus(t["site_id_resolved"], av + q):
+                    out.append((t["site_id_resolved"], jour(t["actual_operation_at"]), "P1"))
+            return out
+
+        def conv3(tk, cm):
+            v = S._cm_litres(tk, cm)
+            if v is not None or len(tk) != 1 or not S._f(cm) or S._f(cm) <= 0:
+                return v
+            r = TC.convert(S._f(cm), "CM", tk)
+            codes = {m.get("code") for m in (r.messages or [])}
+            if r.status != TC.GEOMETRIC_ONLY:
+                return None
+            if "PLATE_MISSING" in codes:
+                return r.geometric_l
+            if "PLATE_INCOHERENT" in codes and r.k and abs(1 / r.k - 1) <= 0.15:
+                return r.calibrated_l
+            return None
+
+        sites_sans_cuve = set()
+
+        def cm(conv=S._cm_litres):
+            out, sans = [], Counter()
+            for t in vivants:
+                c0 = t["tank_level_after_cm"] if t["actual_operation_at"] else t["tank_level_before_cm"]
+                if c0 is not None and (S._f(c0) or 0) <= 0:
+                    sans["tickets avec hauteur 0 cm (valeur par défaut)"] += 1
+                    continue
+                sid = t["site_id_resolved"]
+                tk = tanks.get(sid) or []
+                if t["actual_operation_at"]:
+                    l_ap = S._level_ok(t["tank_level_after_l"], t["tank_level_after_cm"])
+                    q = S._f(t["actual_quantity_l"])
+                    if t["tank_level_after_cm"] is not None and (l_ap is None or (q is not None and abs(l_ap - q) < 0.5)):
+                        if not tk:
+                            sans["site sans cuve au référentiel"] += 1
+                            sites_sans_cuve.add(sid)
+                            continue
+                        v = conv(tk, t["tank_level_after_cm"])
+                        if plaus(sid, v):
+                            out.append((sid, jour(t["actual_operation_at"]), "apres"))
+                        else:
+                            sans["conversion refusée (cuve à plusieurs compartiments, cotes ou plaque)"] += 1
+                else:
+                    appr = S._approuve(t)
+                    if S._level_ok(t["tank_level_before_l"], t["tank_level_before_cm"]) is None and t["tank_level_before_cm"] is not None and appr:
+                        if not tk:
+                            sans["site sans cuve au référentiel"] += 1
+                            sites_sans_cuve.add(sid)
+                            continue
+                        v = conv(tk, t["tank_level_before_cm"])
+                        if v is not None and plaus(sid, v + appr):
+                            out.append((sid, jour(t["planned_at"] or t["approved_at"] or t["requested_at"]), "avant"))
+                        else:
+                            sans["conversion refusée (cuve à plusieurs compartiments, cotes ou plaque)"] += 1
+            return out, sans
+
+        def gain(lst):
+            g = {n: set() for n, _ in periodes}
+            for sid, d, _ in lst:
+                for n, (d1, d2) in periodes:
+                    if d and d1 <= d <= d2:
+                        g[n].add(sid)
+            return {n: g[n] - ok[n] for n in g}, g
+
+        l1 = p1()
+        l2, refus5 = cm()
+        l3, refus15 = cm(conv3)
+        print("\n5. PISTES pour récupérer des tickets écartés (simulation, rien n'est modifié)")
+        print("   sites GAGNÉS en plus des sites actuels (mois / fenêtre début / fenêtre fin / début ET fin) :")
+        for lib, lst in (("P1 ticket clôturé : niveau avant utilisable + quantité livrée", l1),
+                         ("P2 hauteur en cm du ticket convertie avec la cuve (règles actuelles)", l2),
+                         ("P3 idem + volume géométrique si plaque inconnue ou écart ≤ 15 %", l3),
+                         ("P1 + P3", l1 + l3)):
+            gg, tout = gain(lst)
+            both = ((ok["debut"] | tout["debut"]) & (ok["fin"] | tout["fin"])) - (ok["debut"] & ok["fin"])
+            print(f"      {lib:<75} +{len(gg['mois']):3d} / +{len(gg['debut']):3d} / +{len(gg['fin']):3d} / +{len(both):3d}  "
+                  f"({len(lst)} ticket(s))")
+        for lib, r in (("P2", refus5), ("P3", refus15)):
+            if r:
+                print(f"   hauteurs en cm non converties ({lib}) : " + ", ".join(f"{n} {k}" for k, n in r.most_common()))
+        if sites_sans_cuve:
+            print(f"   sites avec une hauteur en cm dans un ticket mais aucune cuve au référentiel : {len(sites_sans_cuve)} — "
+                  + ", ".join(sorted(sites_sans_cuve)[:40]) + (" …" if len(sites_sans_cuve) > 40 else ""))
+        n0 = sum(1 for t in vivants if S._f(t["tank_level_before_l"]) in (0, None) and t["tank_level_before_cm"] is None
+                 and not (t["actual_operation_at"] and S._level_ok(t["tank_level_after_l"], t["tank_level_after_cm"])))
+        print(f"   irrécupérables : {n0} ticket(s) sans aucun niveau (0 L par défaut, ni cm, ni niveau après)")
