@@ -1396,8 +1396,8 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertEqual((rows[0]["ravitaillement"]["ajout_l"], rows[0]["ravitaillement"]["retrait_l"]), (0.0, 80.0))
 
     def test_option_a_ponction_comptee_une_fois_faite(self):
-        """14/12/2026, option A (désactivée par défaut) : une ponction seulement validée n'est ni un retrait ni un ajout ;
-        faite (« done ») : comptée. Sans l'option : comptée dès la validation (règle actuelle)."""
+        """14/12/2026, option A (désactivée par défaut, décision du 15/12/2026) : une ponction seulement validée n'est ni un retrait ni un ajout ;
+        faite (« done ») : comptée. Sans l'option : comptée dès la validation (règle retenue)."""
         from unittest import mock
 
         from fuel_tracking.services import stock_initial_sources as S
@@ -1406,7 +1406,7 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         FuelMovement.objects.filter(movement_type="TRANSFERT_INTERSITE_ENTRANT").update(source_status="done")
         FuelMovement.objects.filter(movement_type="TRANSFERT_INTERSITE_SORTANT").update(source_status="validated")
         with mock.patch("fuel_tracking.services.stock_enoc.check_transfer_balance", return_value=[]):
-            S.ravitaillement(rows)
+            S.ravitaillement(rows)   # règle retenue le 15/12/2026 : ponction comptée dès sa validation
             self.assertEqual((rows[0]["ravitaillement"]["ajout_l"], rows[0]["ravitaillement"]["retrait_l"]), (120.0, 80.0))
             with override_settings(FUEL_PONCTION_FAITES_SEULEMENT=True):
                 S.ravitaillement(rows)
@@ -5064,3 +5064,20 @@ class RegleReleves1012Tests(SimpleTestCase):
         cand, motifs = S._plausibles(1000.0, (None, S.SRC_FMS), (1700.0, S.SRC_REFUEL), (900.0, S.SRC_TERRAIN))
         self.assertEqual(S._first_of(*cand), (900.0, S.SRC_TERRAIN))
         self.assertEqual(len(motifs), 1)
+
+
+class OptionsParDefautTests(TestCase):
+    """15/12/2026 (décision de l'utilisateur) : option A désactivée (ponction comptée dès sa validation), option B activée."""
+
+    def test_options_actives_par_defaut(self):
+        from django.conf import settings
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        self.assertFalse(settings.FUEL_PONCTION_FAITES_SEULEMENT)
+        self.assertTrue(settings.FUEL_ESTIME_INCOHERENT_ECARTE)
+        self.assertFalse(S.ponctions_faites_seulement())
+        self.assertTrue(S.estime_incoherent_ecarte())
+        with override_settings(FUEL_PONCTION_FAITES_SEULEMENT=True, FUEL_ESTIME_INCOHERENT_ECARTE=False):
+            self.assertTrue(S.ponctions_faites_seulement())
+            self.assertFalse(S.estime_incoherent_ecarte())

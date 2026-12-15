@@ -988,7 +988,7 @@ PONCTION_FAITE = {"done", "closed", "termine", "terminé", "terminee", "terminé
 
 def ponctions_faites_seulement() -> bool:
     """Option A (simulation du 14/12/2026, à valider par le Fuel Manager) : une ponction n'est comptée (retrait au site source,
-    ajout au destinataire) qu'une fois FAITE (statut ENOC « done »), pas dès sa validation. Défaut : non (règle actuelle)."""
+    ajout au destinataire) qu'une fois FAITE (statut ENOC « done »), pas dès sa validation. Défaut : non — ponction comptée dès sa validation (décision de l'utilisateur du 15/12/2026)."""
     from django.conf import settings
     return bool(getattr(settings, "FUEL_PONCTION_FAITES_SEULEMENT", False))
 
@@ -996,9 +996,9 @@ def ponctions_faites_seulement() -> bool:
 def estime_incoherent_ecarte() -> bool:
     """Option B (simulation du 14/12/2026, à valider par le Fuel Manager) : un relevé ESTIMÉ (cm converti avec une cuve proposée)
     est écarté quand il contredit les mouvements ENOC, c'est-à-dire quand le stock final dépasse le stock initial + entrées − sorties
-    de plus de FUEL_ESTIME_TOLERANCE_L (le stock ne peut pas monter sans entrée). Défaut : non (règle actuelle)."""
+    de plus de FUEL_ESTIME_TOLERANCE_L (le stock ne peut pas monter sans entrée). Défaut : oui (activée le 15/12/2026)."""
     from django.conf import settings
-    return bool(getattr(settings, "FUEL_ESTIME_INCOHERENT_ECARTE", False))
+    return bool(getattr(settings, "FUEL_ESTIME_INCOHERENT_ECARTE", True))
 
 
 def ecarter_estime_incoherent(r: dict, seuil: str | None = None) -> None:

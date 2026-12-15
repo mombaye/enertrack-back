@@ -29,8 +29,9 @@ ETAPES = [
     ("E3  Fuel Sensor selon la fiabilité calculée ≥ 70 %", {"FUEL_FMS_FINAL_REGLE": "CALCUL", "FUEL_FMS_SEUIL_AUTO_PCT": 70}),
     ("E4  Règles actuelles + intervalle accepté de 7 à 60 j", {"FUEL_PARAM_INTERVAL_MIN_D": 7, "FUEL_PARAM_INTERVAL_MAX_D": 60}),
     ("E5  A : ponction comptée seulement une fois faite (statut « done »)", {"FUEL_PONCTION_FAITES_SEULEMENT": True}),
-    ("E6  B : relevé estimé (cm converti) écarté s'il rend la variation négative (> 50 L)", {"FUEL_ESTIME_INCOHERENT_ECARTE": True}),
-    ("E7  A + B", {"FUEL_PONCTION_FAITES_SEULEMENT": True, "FUEL_ESTIME_INCOHERENT_ECARTE": True}),
+    ("E6  Sans B : relevé estimé (cm converti) gardé même s'il rend la variation négative (ancienne règle)",
+     {"FUEL_ESTIME_INCOHERENT_ECARTE": False}),
+    ("E7  A + sans B", {"FUEL_PONCTION_FAITES_SEULEMENT": True, "FUEL_ESTIME_INCOHERENT_ECARTE": False}),
 ]
 
 
