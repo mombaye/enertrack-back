@@ -32,6 +32,9 @@ ETAPES = [
     ("E6  Sans B : relevé estimé (cm converti) gardé même s'il rend la variation négative (ancienne règle)",
      {"FUEL_ESTIME_INCOHERENT_ECARTE": False}),
     ("E7  A + sans B", {"FUEL_PONCTION_FAITES_SEULEMENT": True, "FUEL_ESTIME_INCOHERENT_ECARTE": False}),
+    ("E8  C : cm des tickets ENOC convertis avec la cuve (litres inutilisables ou = quantité livrée)", {"FUEL_ENOC_CM_CONVERTI": True}),
+    ("E9  D : relevé ENOC le plus récent UTILISABLE (gardiennage / refueling)", {"FUEL_ENOC_PLUS_RECENT_VALABLE": True}),
+    ("E10 C + D", {"FUEL_ENOC_CM_CONVERTI": True, "FUEL_ENOC_PLUS_RECENT_VALABLE": True}),
 ]
 
 

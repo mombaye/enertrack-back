@@ -535,7 +535,7 @@ def tank_capacities(site_ids) -> dict:
     return out
 
 
-def refuel_readings(movs) -> dict:
+def refuel_readings(movs, tanks: dict | None = None) -> dict:
     """Mouvements ENOC qualifiés (dicts) → (site, jour) → relevés de refueling :
       - niveau / compteur AVANT, à l'heure de création de la demande ;
       - niveau / compteur APRÈS de l'opération clôturée, à l'heure du refueling (écarté s'il contredit avant + quantité
@@ -548,6 +548,11 @@ def refuel_readings(movs) -> dict:
     loc = lambda t: timezone.localtime(t).replace(tzinfo=None) if t is not None and timezone.is_aware(t) else t  # noqa: E731
     hm = lambda v: _f(v) if _f(v) else None  # noqa: E731
     out: dict = {}
+    movs = list(movs)
+    conv = enoc_cm_converti()
+    if conv and tanks is None:
+        from fuel_tracking.services import stock_registry as R
+        tanks = R.site_tanks({m.get("site_id_resolved") for m in movs if m.get("site_id_resolved")})
 
     def put(site, t, **kw):
         if site and t is not None:
@@ -559,6 +564,9 @@ def refuel_readings(movs) -> dict:
         site, ref, fam = m.get("site_id_resolved"), m.get("enoc_reference"), m.get("type_family")
         base = {"ref": ref, "mouvement": m.get("id"), "famille": fam}
         avant = _level_ok(m.get("tank_level_before_l"), m.get("tank_level_before_cm"))
+        avant_cm = None
+        if avant is None and conv:   # option C : hauteur avant convertie avec la cuve du site
+            avant_cm = avant = _cm_litres((tanks or {}).get(site) or [], m.get("tank_level_before_cm"))
         cpt_avant = hm(m.get("generator_hourmeter_before_h"))
         if m.get("tank_level_before_l") is not None and avant is None:
             same = m.get("tank_level_before_cm") is not None and _f(m.get("tank_level_before_cm")) == _f(m.get("tank_level_before_l"))
@@ -577,7 +585,14 @@ def refuel_readings(movs) -> dict:
         qty = _f(m.get("actual_quantity_l"))
         if t_op is not None:
             apres = _level_ok(m.get("tank_level_after_l"), m.get("tank_level_after_cm"))
-            if apres is not None and avant is not None and qty is not None and abs(apres - (avant + qty)) > REFUEL_COHERENCE_L:
+            apres_cm = None
+            if conv and m.get("tank_level_after_cm") is not None and (apres is None or (qty is not None and abs(apres - qty) < 0.5)):
+                # option C : litres inutilisables ou égaux à la quantité livrée → hauteur mesurée convertie avec la cuve
+                apres_cm = _cm_litres((tanks or {}).get(site) or [], m.get("tank_level_after_cm"))
+                if apres_cm is not None:
+                    apres = apres_cm
+            tol = max(REFUEL_COHERENCE_L, estime_tolerance_l()) if (apres_cm is not None or avant_cm is not None) else REFUEL_COHERENCE_L
+            if apres is not None and avant is not None and qty is not None and abs(apres - (avant + qty)) > tol:
                 put(site, t_op, type="ecarte", motif=(f"niveau après {apres:g} L ≠ avant {avant:g} L + ajoutée {qty:g} L ({ref}) : "
                                                      "niveau après écarté"), **base)
                 apres = None
@@ -589,10 +604,13 @@ def refuel_readings(movs) -> dict:
             q_est = qty if qty is not None else _f(m.get("approved_quantity_l"))
             sans_mesure = _level_ok(m.get("tank_level_after_l"), m.get("tank_level_after_cm")) is None
             importe = ticket_importe(m)
-            if apres is not None and not _apres_mesure(m, avant, q_est):
+            if apres_cm is not None:
+                sans_mesure = False   # hauteur mesurée par le technicien, convertie : c'est une mesure
+            elif apres is not None and not _apres_mesure(m, avant, q_est):
                 apres, sans_mesure = None, True
             if apres is not None or cpt_apres is not None:
-                put(site, t_op, type="apres", litres=apres, compteur=cpt_apres, quantite_l=qty, **base)
+                put(site, t_op, type="apres", litres=apres, compteur=cpt_apres, quantite_l=qty, **base,
+                    **({"cm_converti": True} if apres_cm is not None else {}))
             if apres is None and sans_mesure and avant is not None and q_est is not None:
                 put(site, t_op, type="apres_estime", litres=round(avant + q_est, 3), compteur=None, quantite_l=q_est, cloture=True,
                     importe=importe, **base)
@@ -626,6 +644,48 @@ def _refuel_readings(pairs) -> dict:
                     "tank_level_after_cm", "actual_quantity_l", "approved_quantity_l", "generator_hourmeter_before_h",
                     "generator_hourmeter_after_h", "field_sources", "comment"))
     return {k: v for k, v in refuel_readings(movs).items() if k in pairs}
+
+
+def enoc_cm_converti() -> bool:
+    """Option C (proposition du Fuel Manager du 15/12/2026, à valider après simulation) : la hauteur en cm d'un ticket de
+    refueling est convertie en litres avec la cuve du site quand les litres du ticket sont inutilisables (0 L par défaut,
+    hauteur recopiée dans le champ litres) ou, pour le niveau APRÈS, égaux à la quantité livrée (quantité saisie à la place
+    du niveau, ex. FUEL-261119-GV : 100 L / 13,5 cm). Mêmes règles de conversion que les fichiers de gardiennage. Défaut : non."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_ENOC_CM_CONVERTI", False))
+
+
+def enoc_plus_recent_valable() -> bool:
+    """Option D (proposition du Fuel Manager du 15/12/2026) : relevé ENOC du jour = le plus récent qui donne une valeur
+    UTILISABLE entre sociétés de gardiennage, gardien et refueling. Sans l'option, le plus récent est pris même si la règle
+    des tickets l'écarte ensuite (ex. ticket clôturé sans niveau après), et le relevé de gardiennage du même jour est perdu.
+    Défaut : non."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_ENOC_PLUS_RECENT_VALABLE", False))
+
+
+def estime_tolerance_l() -> float:
+    from django.conf import settings
+    return float(getattr(settings, "FUEL_ESTIME_TOLERANCE_L", 50))
+
+
+def _cm_litres(tanks: list, cm) -> float | None:
+    """Litres d'une hauteur en cm de ticket ENOC (option C) : conversion certifiée (cuve validée avec plaque ou abaque), sinon
+    estimation avec réserve si une seule cuve et guard_cm_estime() (mêmes règles que les fichiers de gardiennage). Rien sinon."""
+    from fuel_tracking.services import stock_registry as R
+    from fuel_tracking.services import tank_conversion as TC
+
+    v = _f(cm)
+    if v is None or v <= 0 or not tanks:
+        return None
+    res = TC.convert(v, "CM", tanks)
+    if res.status == TC.VALID and res.level_liters is not None:
+        return round(res.level_liters, 3)
+    if len(tanks) == 1 and guard_cm_estime():
+        est, _ = TC.estimate_cm(v, tanks[0], R.proposed_tank_min_score())
+        if est is not None:
+            return round(est.liters, 3)
+    return None
 
 
 def guard_cm_estime() -> bool:
@@ -679,6 +739,8 @@ def enoc_reading(guard: dict | None, refuels: list | None, files: list | None = 
     = début de journée) et les relevés de refueling (avant / après / estimé). Quantité et compteur : chacun le plus récent
     renseigné. Rien : litres et compteur None (jamais 0)."""
     cands = [x for x in (refuels or []) if x.get("type") != "ecarte"] + list(files or [])
+    if enoc_plus_recent_valable():   # option D : seuls les relevés qui donnent une valeur utilisable concourent
+        cands = [x for x in cands if _releve_valable(x)]
     if guard and (guard.get("litres") is not None or guard.get("compteur") is not None):
         cands.append({"type": "gardien", "heure": guard.get("heure"), "litres": guard.get("litres"), "compteur": guard.get("compteur")})
     # même heure : le niveau APRÈS le refueling (mesuré ou estimé) passe après le niveau AVANT de la même opération
@@ -690,6 +752,21 @@ def enoc_reading(guard: dict | None, refuels: list | None, files: list | None = 
     return {"litres": lit["litres"] if lit else None, "compteur": cpt["compteur"] if cpt else None, "source": label(lit), "source_compteur": label(cpt),
             "releve": lit, "releve_compteur": cpt, "nb_releves": len(cands),
             "ecartes": [x["motif"] for x in (refuels or []) if x.get("type") == "ecarte"] or None}
+
+
+def _releve_valable(x: dict) -> bool:
+    """Relevé ENOC qui donnera une valeur retenable (enoc_litres_retenables) : gardien, sociétés de gardiennage, niveau après
+    mesuré ; ticket non clôturé avec niveau avant + quantité approuvée ou estimation de la demande. Le compteur seul reste."""
+    t = x.get("type")
+    if x.get("litres") is None:
+        return x.get("compteur") is not None
+    if t in ("gardien", "gardien_fichier", "gardien_fichier_estime", "apres"):
+        return True
+    if x.get("cloture"):
+        return False
+    if t == "avant":
+        return x.get("approuve_l") is not None
+    return t == "apres_estime"
 
 
 def refuel_double_count(r: dict, counted: dict) -> None:

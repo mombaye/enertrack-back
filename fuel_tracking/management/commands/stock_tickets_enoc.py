@@ -44,8 +44,19 @@ class Command(BaseCommand):
         parser.add_argument("--mois", default="2026-11", help="Mois AAAA-MM (défaut 2026-11)")
         parser.add_argument("--sans-ecran", action="store_true", help="Ne pas recalculer l'écran Consommations (partie 4, plus lente)")
         parser.add_argument("--liste", action="store_true", help="Lister les sites avec un niveau ENOC utilisable")
+        parser.add_argument("--regles", default="", help="Options à simuler : C (cm des tickets convertis), D (plus récent utilisable), ex. C,D")
 
     def handle(self, *args, **o):
+        from django.test import override_settings
+
+        r = {x.strip().upper() for x in o["regles"].split(",") if x.strip()}
+        cfg = {k: True for x, k in (("C", "FUEL_ENOC_CM_CONVERTI"), ("D", "FUEL_ENOC_PLUS_RECENT_VALABLE")) if x in r}
+        if r:
+            print(f"Simulation avec les options : {', '.join(sorted(r))} (rien n'est modifié)")
+        with override_settings(**cfg):
+            self._handle(**o)
+
+    def _handle(self, **o):
         try:
             y, m = (int(x) for x in o["mois"].split("-"))
             a, b = date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])

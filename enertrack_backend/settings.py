@@ -543,6 +543,11 @@ FUEL_PONCTION_FAITES_SEULEMENT = os.getenv("FUEL_PONCTION_FAITES_SEULEMENT", "0"
 FUEL_ESTIME_INCOHERENT_ECARTE = os.getenv("FUEL_ESTIME_INCOHERENT_ECARTE", "1").lower() in ("1", "true", "yes", "on")
 FUEL_ESTIME_TOLERANCE_L = float(os.getenv("FUEL_ESTIME_TOLERANCE_L", "50"))
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")
+# Propositions du Fuel Manager du 15/12/2026 (DÉSACTIVÉES, mesurées par simuler_variation_stock E8 à E10 avant décision) :
+#   C : hauteur en cm des tickets de refueling convertie avec la cuve quand les litres sont inutilisables ou = quantité livrée ;
+#   D : relevé ENOC du jour = le plus récent qui donne une valeur utilisable (gardiennage, gardien, refueling).
+FUEL_ENOC_CM_CONVERTI = os.getenv("FUEL_ENOC_CM_CONVERTI", "0").lower() in ("1", "true", "yes", "on")
+FUEL_ENOC_PLUS_RECENT_VALABLE = os.getenv("FUEL_ENOC_PLUS_RECENT_VALABLE", "0").lower() in ("1", "true", "yes", "on")
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.
 FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS = int(os.getenv("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", "6"))
