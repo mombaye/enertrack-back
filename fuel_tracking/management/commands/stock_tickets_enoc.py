@@ -8,7 +8,7 @@ EXACTEMENT les règles de l'écran (refuel_readings, enoc_litres_retenables, sto
   4. ce que l'écran Consommations retient réellement en « Refueling ENOC » (stock de début / de fin).
 Rien n'est écrit.
 
-    python manage.py stock_tickets_enoc --mois 2026-11 [--sans-ecran] [--liste]
+    python manage.py stock_tickets_enoc --mois 2026-11 [--sans-ecran] [--liste] [--excel]
 """
 import calendar
 import copy
@@ -44,6 +44,9 @@ class Command(BaseCommand):
         parser.add_argument("--mois", default="2026-11", help="Mois AAAA-MM (défaut 2026-11)")
         parser.add_argument("--sans-ecran", action="store_true", help="Ne pas recalculer l'écran Consommations (partie 4, plus lente)")
         parser.add_argument("--liste", action="store_true", help="Lister les sites avec un niveau ENOC utilisable")
+        parser.add_argument("--excel", action="store_true",
+                            help="Écrire aussi le détail par site et par ticket dans MEDIA_ROOT/exports/tickets_enoc_stock_AAAA-MM.xlsx")
+        parser.add_argument("--sortie", default=None, help="Chemin du fichier Excel (avec --excel)")
         parser.add_argument("--regles", default="", help="Options à simuler : C (cm des tickets convertis), D (plus récent utilisable), ex. C,D")
 
     def handle(self, *args, **o):
@@ -94,31 +97,42 @@ class Command(BaseCommand):
         # 2. Niveaux saisis
         av, ap = Counter(), Counter()
         s_av, s_ap = set(), set()
+        v_av, v_ap = {}, {}   # verdict par ticket (export Excel)
         for t in avec_site:
             if str(t["raw_status"] or "").lower() in S.REFUEL_REJECTED:
+                v_av[t["id"]] = v_ap[t["id"]] = "ticket rejeté / annulé"
                 continue
             lv_av = S._level_ok(t["tank_level_before_l"], t["tank_level_before_cm"])
             if t["tank_level_before_l"] is None and t["tank_level_before_cm"] is None:
                 av["niveau avant non saisi"] += 1
+                v_av[t["id"]] = "niveau avant non saisi"
             elif lv_av is None:
                 av["niveau avant 0 L par défaut ou hauteur (cm) recopiée en litres"] += 1
+                v_av[t["id"]] = "niveau avant 0 L par défaut ou hauteur (cm) recopiée en litres"
             else:
                 av["niveau avant utilisable"] += 1
+                v_av[t["id"]] = "niveau avant utilisable"
                 s_av.add(t["site_id_resolved"])
             if not t["actual_operation_at"]:
+                v_ap[t["id"]] = "ticket non clôturé : pas de niveau après"
                 continue
             lv_ap = S._level_ok(t["tank_level_after_l"], t["tank_level_after_cm"])
             q = S._f(t["actual_quantity_l"])
             if lv_ap is None:
                 ap["niveau après absent, 0 L ou cm recopiés"] += 1
+                v_ap[t["id"]] = "niveau après absent, 0 L ou cm recopiés"
             elif q is not None and abs(lv_ap - q) < 0.5:
                 ap["niveau après = quantité livrée (quantité saisie à la place du niveau ?)"] += 1
+                v_ap[t["id"]] = "niveau après = quantité livrée (quantité saisie à la place du niveau ?)"
             elif lv_av is not None and q is not None and abs(lv_ap - (lv_av + q)) > S.REFUEL_COHERENCE_L:
                 ap["niveau après ≠ avant + livré (> 10 L) : écarté"] += 1
+                v_ap[t["id"]] = "niveau après ≠ avant + livré (> 10 L) : écarté"
             elif not S._apres_mesure(t, lv_av, q):
                 ap["niveau après recopié (avant + livré) ou ticket importé : pas une mesure"] += 1
+                v_ap[t["id"]] = "niveau après recopié (avant + livré) ou ticket importé : pas une mesure"
             else:
                 ap["niveau après mesuré et cohérent"] += 1
+                v_ap[t["id"]] = "niveau après mesuré et cohérent"
                 s_ap.add(t["site_id_resolved"])
         n_ok = sum(1 for t in avec_site if str(t["raw_status"] or "").lower() not in S.REFUEL_REJECTED)
         print(f"\n2. Niveaux saisis dans les {n_ok} tickets non rejetés")
@@ -158,6 +172,7 @@ class Command(BaseCommand):
             print(f"      {n:5d}  {k}")
 
         # 4. Écran Consommations
+        rows = None
         if not o["sans_ecran"]:
             from fuel_tracking.views_comparison import _cached_build
 
@@ -176,7 +191,120 @@ class Command(BaseCommand):
             perdus = (ok["fin"] & per) - fin
             if perdus:
                 print(f"   niveau ENOC utilisable en fin de mois mais autre source retenue (gardiennage / Fuel Sensor plus proche) : {len(perdus)}")
+        if o["excel"]:
+            path = self._excel(o, a, b, fen_debut, fen_fin, tous, avec_site, v_av, v_ap, ok, caps, rows)
+            print(f"\nFichier Excel : {path}")
         if o["liste"]:
             print("\nSites avec un niveau ENOC utilisable dans le mois :")
             print("   " + ", ".join(sorted(ok["mois"])))
         print("\nRien n'a été modifié.")
+
+    def _excel(self, o, a, b, fen_debut, fen_fin, tous, avec_site, v_av, v_ap, ok, caps, rows):
+        from pathlib import Path
+
+        from django.conf import settings
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+
+        loc = lambda t: timezone.localtime(t).replace(tzinfo=None) if t else None  # noqa: E731
+        fl = S._f
+        # Niveau retenable de chaque ticket pris seul (mêmes règles que l'écran)
+        par_ticket = {}
+        for t in avec_site:
+            vals, motif = [], None
+            for (sid, d), lst in S.refuel_readings([t]).items():
+                v, raison = S.enoc_litres_retenables(S.enoc_reading(None, lst, None), None)
+                plaus, pm = S.stock_plausible(v, caps.get(sid)) if v is not None else (False, None)
+                if v is not None and plaus:
+                    vals.append((d, v))
+                else:
+                    motif = motif or raison or pm
+            par_ticket[t["id"]] = (max(vals) if vals else None, motif)
+        ecran = {}
+        if rows is not None:
+            for r in rows:
+                i, f = r.get("stock_initial_sources") or {}, r.get("stock_final_sources") or {}
+                ecran[r["site_id"]] = (fl(i.get("retenue_l")), i.get("source"), fl(f.get("retenue_l")), f.get("source"))
+
+        wb = Workbook()
+        head_fill, head_font = PatternFill("solid", fgColor="1F3864"), Font(bold=True, color="FFFFFF")
+
+        def sheet(ws, headers, data, widths):
+            ws.append(headers)
+            for c in ws[1]:
+                c.fill, c.font, c.alignment = head_fill, head_font, Alignment(wrap_text=True, vertical="center")
+            for row in data:
+                ws.append(row)
+            for i, w in enumerate(widths, start=1):
+                ws.column_dimensions[get_column_letter(i)].width = w
+            ws.freeze_panes = "B2"
+            ws.auto_filter.ref = ws.dimensions
+
+        ws = wb.active
+        ws.title = "Synthèse"
+        n_ok = sum(1 for t in avec_site if v_av.get(t["id"]) != "ticket rejeté / annulé")
+        lignes = [
+            ("Mois", f"{a:%m/%Y}"),
+            ("Tickets Carte Total / Truck du mois (avec site)", len(avec_site)),
+            ("Sites avec au moins un ticket", len({t["site_id_resolved"] for t in avec_site})),
+            ("Tickets non rejetés", n_ok),
+            ("Sites avec au moins un niveau ENOC utilisable dans le mois", len(ok["mois"])),
+            (f"… dans la fenêtre du stock de début ({fen_debut[0]:%d/%m} → {fen_debut[1]:%d/%m})", len(ok["debut"])),
+            (f"… dans la fenêtre du stock de fin ({fen_fin[0]:%d/%m} → {fen_fin[1]:%d/%m})", len(ok["fin"])),
+            ("… au début ET à la fin (variation possible avec ENOC seul)", len(ok["debut"] & ok["fin"])),
+        ]
+        if rows is not None:
+            lignes += [("Sites au tableau Suivi Conso", len(rows)),
+                       ("Stock de début retenu à l'écran depuis un ticket ENOC", sum(1 for e in ecran.values() if e[1] == S.SRC_REFUEL and e[0] is not None)),
+                       ("Stock de fin retenu à l'écran depuis un ticket ENOC", sum(1 for e in ecran.values() if e[3] == S.SRC_REFUEL and e[2] is not None)),
+                       ("Sites avec un stock de fin (toutes sources)", sum(1 for e in ecran.values() if e[2] is not None))]
+        for k, n in Counter(v_av[t["id"]] for t in avec_site).most_common():
+            lignes.append((f"Tickets — niveau avant : {k}", n))
+        for k, n in Counter(v_ap[t["id"]] for t in avec_site).most_common():
+            lignes.append((f"Tickets — niveau après : {k}", n))
+        sheet(ws, ["Indicateur", "Valeur"], lignes, [80, 14])
+
+        par_site = defaultdict(list)
+        for t in avec_site:
+            par_site[t["site_id_resolved"]].append(t)
+        data = []
+        for sid in sorted(par_site):
+            ts = par_site[sid]
+            e = ecran.get(sid)
+            data.append([sid, ("oui" if e else "non") if rows is not None else "—", len(ts),
+                         sum(1 for t in ts if t["actual_operation_at"] and v_ap[t["id"]] != "ticket rejeté / annulé"),
+                         sum(1 for t in ts if v_av[t["id"]] == "niveau avant utilisable"),
+                         sum(1 for t in ts if v_ap[t["id"]] == "niveau après mesuré et cohérent"),
+                         "oui" if sid in ok["mois"] else "non", "oui" if sid in ok["debut"] else "non", "oui" if sid in ok["fin"] else "non",
+                         e[0] if e else None, e[1] if e else None, e[2] if e else None, e[3] if e else None])
+        sheet(wb.create_sheet("Sites"), ["Site", "Au tableau Suivi Conso", "Tickets", "Tickets clôturés", "Niveaux avant utilisables",
+                                         "Niveaux après mesurés", "Niveau ENOC utilisable dans le mois", "… en début de mois",
+                                         "… en fin de mois", "Stock de début retenu (L)", "Source du stock de début",
+                                         "Stock de fin retenu (L)", "Source du stock de fin"],
+              data, [12, 12, 9, 10, 12, 12, 14, 12, 12, 14, 30, 14, 30])
+
+        data = []
+        for t in sorted(avec_site, key=lambda x: (x["site_id_resolved"], x["requested_at"] or x["actual_operation_at"])):
+            (dv, motif) = par_ticket[t["id"]]
+            st = str(t["raw_status"] or "")
+            data.append([t["enoc_reference"], t["site_id_resolved"], t["type_family"], st,
+                         "rejeté / annulé" if st.lower() in S.REFUEL_REJECTED else "clôturé" if t["actual_operation_at"] else "non clôturé",
+                         loc(t["requested_at"]), loc(t["actual_operation_at"]), fl(t["approved_quantity_l"]), fl(t["actual_quantity_l"]),
+                         fl(t["tank_level_before_l"]), fl(t["tank_level_before_cm"]), v_av.get(t["id"]),
+                         fl(t["tank_level_after_l"]), fl(t["tank_level_after_cm"]), v_ap.get(t["id"]),
+                         dv[1] if dv else None, dv[0] if dv else None, None if dv else motif])
+        ws = wb.create_sheet("Tickets")
+        sheet(ws, ["Ticket", "Site", "Type", "Statut ENOC", "État", "Créé le", "Opération le", "Quantité approuvée (L)",
+                   "Quantité livrée (L)", "Niveau avant (L)", "Niveau avant (cm)", "Niveau avant : verdict", "Niveau après (L)",
+                   "Niveau après (cm)", "Niveau après : verdict", "Stock utilisable tiré du ticket (L)", "Date du stock",
+                   "Pourquoi aucun stock"], data, [18, 11, 11, 12, 13, 17, 17, 11, 11, 10, 10, 40, 10, 10, 44, 13, 12, 60])
+        for row in ws.iter_rows(min_row=2):
+            for i in (5, 6):
+                row[i].number_format = "DD/MM/YYYY HH:MM"
+            row[16].number_format = "DD/MM/YYYY"
+
+        out = Path(o["sortie"] or Path(settings.MEDIA_ROOT) / "exports" / f"tickets_enoc_stock_{a:%Y-%m}.xlsx")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        wb.save(out)
+        return out
