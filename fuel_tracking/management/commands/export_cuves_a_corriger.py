@@ -9,6 +9,7 @@ Seul un fichier Excel est écrit (par défaut dans MEDIA_ROOT/exports) ; aucune 
     docker compose cp web:/code/media/exports/cuves_a_corriger_2026-11.xlsx .
 """
 import calendar
+import re
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -57,6 +58,15 @@ def _cat(refus: str, statut: str, site_multi: bool, tank_id) -> str:
     return "6"
 
 
+# Relevé qui donne plusieurs cuves : « Cuve1:44 et Cuve 2: 27 », « C1=20 et C2= 13 », « C1 : 09 cm / C2 :20 cm »
+_MULTI = re.compile(r"(?:\bc(?:uve)?\s*2\b)|(?:\d\s*(?:cm)?\s*(?:et|/)\s*\d)", re.I)
+
+
+def nb_cuves_releve(raw) -> int:
+    """Nombre de cuves lues dans le texte du relevé (2 si le relevé donne deux valeurs, sinon 1)."""
+    return 2 if raw and _MULTI.search(str(raw)) else 1
+
+
 def _n(v, d=0):
     return None if v is None else round(float(v), d)
 
@@ -96,15 +106,21 @@ class Command(BaseCommand):
             rs = par_site[sid]
             ts = tanks.get(sid, [])
             multi = len(ts) > 1
+            last = rs[-1]
+            n_rel = max(nb_cuves_releve(r["level_raw"]) for r in rs)
             cats = Counter(_cat((r["estimation_detail"] or {}).get("refus"), r["conversion_status"], multi, r["tank_id"]) for r in rs)
             cat = min(cats, key=lambda k: (-cats[k], k))
-            last = rs[-1]
+            manque = n_rel > len(ts)   # le relevé donne plus de cuves que le référentiel n'en connaît
+            if manque:
+                cat = "3"
+            note_cuves = (f"Le relevé donne {n_rel} cuves, le référentiel EnerTrack en a {len(ts)} : décrire la (les) cuve(s) "
+                          "manquante(s)" if manque else None)
             motifs = Counter((r["estimation_detail"] or {}).get("refus") or f"statut {r['conversion_status']}" for r in rs)
             motif = motifs.most_common(1)[0][0]
             base = [LIB[cat][0], sid, noms.get(sid), len(rs), ", ".join(sorted({r["source_type"] for r in rs})),
                     timezone.localtime(last["observation_datetime"]).date(), last["level_raw"] or _n(last["level_cm"], 1)]
             if not ts:
-                lignes.append(base + [None] * 12 + [motif, "Aucune cuve dans le référentiel EnerTrack"])
+                lignes.append(base + [None] * 12 + [motif, note_cuves or "Aucune cuve dans le référentiel EnerTrack"])
                 continue
             for t in ts:
                 spec = TC.TankSpec.from_model(t)
@@ -114,8 +130,11 @@ class Command(BaseCommand):
                     cal = spec.calibration()
                 except Exception:  # noqa: BLE001 — cotes incohérentes : la colonne reste vide
                     pass
-                rem = ("Cuve décrite depuis le relevé : un recalcul suffit (reestimate_stock_observations)"
-                       if cat == "1" and spec.has_geometry() else None)
+                rem = note_cuves or ("Cuve décrite depuis le relevé : un recalcul suffit (reestimate_stock_observations)"
+                                     if cat == "1" and spec.has_geometry() else None)
+                if t.shape_family == "h-circ" and spec.d2:
+                    rem = "; ".join(x for x in (rem, f"Cuve ronde avec une 2e cote ({_n(spec.d2):g} cm) : vérifier la forme "
+                                                     "(rectangulaire ou elliptique ?)") if x)
                 lignes.append(base + [t.tank_id, t.validation_status, t.shape_family or t.shape, _n(spec.d1, 1), _n(spec.d2, 1),
                                       _n(spec.d3, 1), " / ".join(x for x in (spec.bottom, spec.top) if x), _n(spec.plate_capacity_l),
                                       _n(full), (cal or {}).get("gap_pct"), getattr(t.tank_model, "tank_model_id", None),

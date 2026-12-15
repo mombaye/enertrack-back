@@ -85,6 +85,8 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--mois", default="2026-11", help="Mois AAAA-MM (défaut 2026-11)")
+        parser.add_argument("--etapes", default=None,
+                            help="Étapes à lancer, ex. E0,E5 (défaut : toutes). Une étape à la fois limite la mémoire utilisée.")
 
     def handle(self, *args, **o):
         from fuel_tracking.views_comparison import _cached_build
@@ -106,9 +108,19 @@ class Command(BaseCommand):
         print(f"Fichier « Fiabilité capteurs » retenu : {fichier or 'aucun'} — {len(st)} sites (Oui {c['Oui']}, Non {c['Non']}, "
               f"vide {c['vide']}) ; règle FUEL_FMS_FINAL_REGLE={S.fms_final_regle()}, "
               f"FUEL_FMS_EXIGER_TAUX={bool(getattr(settings, 'FUEL_FMS_EXIGER_TAUX', False))}")
-        for titre, cfg in ETAPES:
+        import gc
+        import sys
+
+        voulues = {x.strip().upper() for x in o["etapes"].split(",")} if o.get("etapes") else None
+        etapes = [(t, c) for t, c in ETAPES if voulues is None or t.split()[0].upper() in voulues]
+        if not etapes:
+            raise CommandError(f"Aucune étape parmi {', '.join(t.split()[0] for t, _ in ETAPES)}")
+        for titre, cfg in etapes:
             rows = copy.deepcopy(base)
             with override_settings(**cfg):
                 S.enrich(rows, fetch=True)   # lectures seules (ENOC / Snowflake), mêmes fonctions que l'écran
             resume(titre, rows)
+            sys.stdout.flush()
+            del rows   # une étape à la fois en mémoire (15/12/2026 : processus tué, exit 137, sur le serveur)
+            gc.collect()
         print("\nRien n'a été modifié. Envoyer cette sortie pour choisir, avec le Fuel Manager, les assouplissements à appliquer.")
