@@ -1121,6 +1121,7 @@ class FuelImportBatch(models.Model):
         TARGET_FUEL = "TARGET_FUEL", "Target fuel mensuel par site (Closing historique, onglet NR analyse variation conso fuel)"
         TERRAIN_MENSUEL = "TERRAIN_MENSUEL", "Remontées terrain mensuelles — fichier complémentaire"
         BASE_GE = "BASE_GE", "Base GE — type de GE par site"
+        BASE_CUVES = "BASE_CUVES", "Base cuves — dimensions des cuves par site (Base GE VF7, blocs Dimension Cuve #1 / #2)"
         FIABILITE_CAPTEURS = "FIABILITE_CAPTEURS", "Fiabilité capteurs — statut Fuel Sensor et débitmètre par site (Oui/Non)"
 
     class Status(models.TextChoices):

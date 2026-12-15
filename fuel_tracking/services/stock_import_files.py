@@ -913,6 +913,7 @@ def _process_tank_sheet(batch, sheet, rows, resolver, stats, only_new_sites: boo
 
 GEOMETRY_FIELDS = ("shape", "shape_family", "dimension_1_cm", "dimension_2_cm", "dimension_3_cm", "length_m", "width_m",
                    "height_m", "diameter_m", "capacity_l", "capacity_plate_l")
+BASE_CUVES_EXTRA = ("bottom_z_cm", "top_z_cm", "capacity_plate_source")
 
 
 def _same(a, b) -> bool:
@@ -935,24 +936,44 @@ def _upsert_tank(batch, site_id, tank_id, values, messages) -> str:
         R.log_correction("TANK", tank.pk, "CREATE", f"Création depuis {label} — {values['validation_reason']}", site_id=site_id,
                          new=values["validation_status"], author_label=label)
         return "created"
-    changes = {k: v for k, v in values.items() if k in GEOMETRY_FIELDS and v is not None and not _same(getattr(tank, k), v)}
-    if tank.validated_by_id is not None or (tank.validation_status in ("VALIDEE", "REJETEE") and tank.source_type != batch.source_type):
+    ref = batch.source_type == "BASE_CUVES"   # dernier fichier Base cuves : fait foi, valeurs vides comprises (décision 15/12/2026)
+    if ref:
+        changes = {k: v for k, v in values.items() if k in GEOMETRY_FIELDS + BASE_CUVES_EXTRA
+                   and not _same(getattr(tank, k), v)}
+    else:
+        changes = {k: v for k, v in values.items() if k in GEOMETRY_FIELDS and v is not None and not _same(getattr(tank, k), v)}
+    human = tank.validated_by_id is not None
+    if human or (not ref and (tank.source_type == "BASE_CUVES"
+                              or (tank.validation_status in ("VALIDEE", "REJETEE") and tank.source_type != batch.source_type))):
         if changes:
+            why = ("cuve du fichier Base cuves conservée" if tank.source_type == "BASE_CUVES" and not human
+                   else "Valeurs différentes de la cuve validée : cuve inchangée")
             messages.append({"code": "TANK_DIFFERS_FROM_VALIDATED",
-                             "message": "Valeurs différentes de la cuve validée : cuve inchangée ("
+                             "message": why[0].upper() + why[1:] + " ("
                                         + ", ".join(f"{k} {getattr(tank, k)} → {v}" for k, v in changes.items()) + ")."})
             return "differs_validated"
         return "unchanged"
     status_change = values["validation_status"] != tank.validation_status
-    # Le Closing est le référentiel des cuves : il reprend une cuve proposée par une autre source (refueling) ;
-    # sinon la réévaluation lui réappliquerait la règle de l'ancienne source.
-    takeover = batch.source_type == "CLOSING" and tank.source_type != "CLOSING"
-    if not changes and not status_change and not takeover:
+    # Le Closing (puis le fichier Base cuves, au-dessus) est le référentiel des cuves : il reprend une cuve venue d'une autre
+    # source ; sinon la réévaluation lui réappliquerait la règle de l'ancienne source.
+    takeover = batch.source_type in ("CLOSING", "BASE_CUVES") and tank.source_type != batch.source_type
+    reactivate = ref and not tank.active
+    model_change = ref and values.get("tank_model") is not None and tank.tank_model_id != values["tank_model"].pk
+    if not changes and not status_change and not takeover and not reactivate and not model_change:
         return "unchanged"
     if takeover:
-        R.log_correction("TANK", tank.pk, "SYSTEM", f"Cuve reprise par le référentiel Closing ({label})", site_id=site_id,
-                         field="source_type", old=tank.source_type, new="CLOSING", author_label=label)
-        tank.source_type = "CLOSING"
+        R.log_correction("TANK", tank.pk, "SYSTEM", f"Cuve reprise par le référentiel {batch.source_type} ({label})", site_id=site_id,
+                         field="source_type", old=tank.source_type, new=batch.source_type, author_label=label)
+        tank.source_type = batch.source_type
+    if reactivate:
+        R.log_correction("TANK", tank.pk, "SYSTEM", f"Cuve de nouveau décrite ({label}) : réactivée", site_id=site_id,
+                         field="active", old=False, new=True, author_label=label)
+        tank.active = True
+    if model_change:
+        R.log_correction("TANK", tank.pk, "CORRECT", f"Réf. modèle du fichier ({label})", site_id=site_id, field="tank_model",
+                         old=tank.tank_model.tank_model_id if tank.tank_model_id else None, new=values["tank_model"].tank_model_id,
+                         author_label=label)
+        tank.tank_model, tank.model_match_status = values["tank_model"], "PROPOSED"
     for k, v in changes.items():
         R.log_correction("TANK", tank.pk, "CORRECT", f"Mise à jour depuis {label}", site_id=site_id, field=k,
                          old=getattr(tank, k), new=v, author_label=label)
@@ -998,4 +1019,5 @@ PROCESSORS = {
     "TANK_MODELS": _process_tank_models,
     "FIABILITE_CAPTEURS": lambda batch, data, name: __import__("fuel_tracking.services.fiabilite_capteurs", fromlist=["x"]).process_file(batch, data, name),
     "BASE_GE": lambda batch, data, name: __import__("fuel_tracking.services.base_ge", fromlist=["x"]).process_base_ge_file(batch, data, name),
+    "BASE_CUVES": lambda batch, data, name: __import__("fuel_tracking.services.base_cuves", fromlist=["x"]).process_base_cuves_file(batch, data, name),
 }

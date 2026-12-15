@@ -96,7 +96,7 @@ class Command(BaseCommand):
                            "conversion_status").order_by("observation_datetime"))
         sites = sorted({r["site_id"] for r in obs})
         tanks = defaultdict(list)
-        for t in TANK.objects.filter(site_id__in=sites).exclude(validation_status="REJETEE").select_related("tank_model").order_by("site_id", "tank_id"):
+        for t in TANK.objects.filter(site_id__in=sites, active=True).exclude(validation_status="REJETEE").select_related("tank_model").order_by("site_id", "tank_id"):
             tanks[t.site_id].append(t)
         noms = dict(Site.objects.filter(site_id__in=sites).values_list("site_id", "name"))
 

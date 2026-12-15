@@ -94,11 +94,11 @@ class Command(BaseCommand):
         print("   codes d'anomalie les plus fréquents :", Counter(c for r in rows for c in (r["issue_codes"] or [])).most_common(8))
 
         sites_rien = {r["site_id"] for r in rien}
-        decrit = set(TANK.objects.filter(site_id__in=sites_rien, shape_family__isnull=False, dimension_1_cm__isnull=False)
+        decrit = set(TANK.objects.filter(site_id__in=sites_rien, active=True, shape_family__isnull=False, dimension_1_cm__isnull=False)
                      .exclude(validation_status="REJETEE").values_list("site_id", flat=True))
         sans_cuve = [r for r in rien if "CM_SANS_CUVE" in ((r["estimation_detail"] or {}).get("refus") or "")]
         a_reest = [r for r in sans_cuve if r["site_id"] in decrit]
-        multi = {s for s, n in Counter(TANK.objects.filter(site_id__in=sites_rien).exclude(validation_status="REJETEE")
+        multi = {s for s, n in Counter(TANK.objects.filter(site_id__in=sites_rien, active=True).exclude(validation_status="REJETEE")
                                        .values_list("site_id", flat=True)).items() if n > 1}
         print("\n4) Référentiel des cuves pour les relevés sans litres")
         print(f"   sites concernés : {len(sites_rien)} ; avec une cuve décrite aujourd'hui : {len(decrit)} ; plusieurs cuves : {len(multi)} ; "

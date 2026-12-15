@@ -311,7 +311,7 @@ def evaluate_site_tanks(user=None, dry_run=False) -> dict:
             if not dry_run:
                 FuelTankMaster.objects.filter(pk=t.pk).update(compat_score=score)
                 t.compat_score = score
-        if t.validated_by_id is not None:
+        if t.validated_by_id is not None or t.source_type == "BASE_CUVES":   # humain ou dernier fichier Base cuves : statut gardé
             stats["statuts"][t.validation_status] = stats["statuts"].get(t.validation_status, 0) + 1
             continue
         if t.source_type != "CLOSING" and t.source_batch_id and t.source_batch.source_type == "CLOSING":
