@@ -87,6 +87,14 @@ def available_periods(limit: int = 60) -> list[dict]:
     return rows
 
 
+def previous_month_period(today: date | None = None) -> tuple[date, date]:
+    """Période par défaut de Suivis Consommations (décision du 16/12/2026) : le mois calendaire N-1 du mois en cours, du 1er au
+    dernier jour (le 16/12/2026 → novembre 2026), même si une période plus ancienne a plus de sites calculables."""
+    today = today or timezone.localdate()
+    fin = today.replace(day=1) - timedelta(days=1)
+    return fin.replace(day=1), fin
+
+
 def default_period(today: date | None = None) -> tuple[date, date] | None:
     """
     Période affichée par défaut : la dernière période COMPLÈTE (fin avant aujourd'hui) réellement EXPLOITABLE.

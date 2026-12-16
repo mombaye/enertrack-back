@@ -17,7 +17,7 @@ from rest_framework.views import APIView
 
 from fuel_tracking.services import conso_column_filters as CF
 from fuel_tracking.services import conso_comparison as C
-from fuel_tracking.services.period_utils import available_periods, default_period, to_day
+from fuel_tracking.services.period_utils import available_periods, previous_month_period, to_day
 
 
 def _period(p):
@@ -30,7 +30,7 @@ def _period(p):
         if (d_to - d_from).days + 1 > E.MAX_PERIOD_DAYS:   # 14/12/2026 : 400 au lieu d'une 500 dans le calcul CPH
             raise ValueError(f"Période limitée à {E.MAX_PERIOD_DAYS} jours.")
         return d_from, d_to, False
-    dflt = default_period()
+    dflt = previous_month_period()   # mois N-1 (16/12/2026)
     if dflt is None:
         return None, None, True
     return dflt[0], dflt[1], True
@@ -89,7 +89,7 @@ class ConsommationsPeriodesView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        dflt = default_period()
+        dflt = previous_month_period()   # mois N-1 (16/12/2026)
         return Response({"periodes": available_periods(50), "defaut": {"debut": dflt[0].isoformat(), "fin": dflt[1].isoformat()} if dflt else None})
 
 
@@ -171,7 +171,7 @@ def warm_cache(months: int = 2) -> list[dict]:
     from fuel_tracking.services import stock_initial_sources as S
 
     periods = []
-    dflt = default_period()
+    dflt = previous_month_period()   # mois N-1 (16/12/2026)
     if dflt:
         periods.append((dflt[0], dflt[1]))
     first = timezone.localdate().replace(day=1)

@@ -952,7 +952,10 @@ class ConsoComparisonTests(BalanceBase):
                 j = c.get("/api/fuel-tracking/consommations/", {"date_debut": debut, "date_fin": fin}).json()
                 self.assertEqual(j["kpis"]["variation"]["sites"], 1, (debut, fin))
             j = c.get("/api/fuel-tracking/consommations/").json()
-            self.assertEqual(j["periode"]["debut"], d1)
+            from fuel_tracking.services.period_utils import previous_month_period
+
+            # sans période : mois calendaire N-1 (décision du 16/12/2026), plus la dernière période calculée
+            self.assertEqual((j["periode"]["debut"], j["periode"]["par_defaut"]), (previous_month_period()[0].isoformat(), True))
             for kind in ("controle_complet", "anomalies_fuel", "priorites_donnees", "rapport_imports"):
                 resp = c.get(f"/api/fuel-tracking/consommations/export/{kind}/", {"date_debut": d1, "date_fin": d2})
                 self.assertEqual(resp.status_code, 200, kind)
@@ -1185,3 +1188,15 @@ class CeleryRoutingTests(SimpleTestCase):
             t = app.tasks[f"fuel_tracking.{n}"]
             self.assertTrue(t.time_limit and t.soft_time_limit and t.soft_time_limit < t.time_limit, n)    # une synchro bloquée ne garde plus un processus
         self.assertEqual(app.conf.worker_prefetch_multiplier, 1)
+
+
+class PeriodeParDefautConsoTests(SimpleTestCase):
+    def test_mois_n_moins_1(self):
+        """16/12/2026 : Suivis Consommations s'ouvre sur le mois calendaire N-1 (le 16/12 → novembre ; en janvier → décembre)."""
+        from datetime import date
+
+        from fuel_tracking.services.period_utils import previous_month_period
+
+        self.assertEqual(previous_month_period(date(2026, 12, 16)), (date(2026, 11, 1), date(2026, 11, 30)))
+        self.assertEqual(previous_month_period(date(2027, 1, 1)), (date(2026, 12, 1), date(2026, 12, 31)))
+        self.assertEqual(previous_month_period(date(2027, 3, 31)), (date(2027, 2, 1), date(2027, 2, 28)))
