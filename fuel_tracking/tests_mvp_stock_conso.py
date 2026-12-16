@@ -2209,8 +2209,9 @@ class BaseGeImportTests(MvpBase):
         self.assertIn("absente du fichier Base GE", theoretical_conso({**e, "batterie_ah": None})["p_retenue_motif"])
 
     def test_perimetre_sites_declarant_un_ge(self):
-        """Fichier Base GE listant TOUS les sites (08/12/2026) : seuls les sites où le fichier déclare un GE (type, fabricant,
-        kVA, typologie facturée, typo simple ou batch opérationnel) entrent dans le périmètre ; capacité batterie lue pour tous."""
+        """Fichier Base GE listant TOUS les sites (08/12/2026) : seuls les sites où le fichier déclare un GE (type, fabricant ou
+        kVA, 16/12/2026 : plus la typologie facturée, la typo simple ni le batch, remplis pour tous les sites dans VF7) entrent dans
+        le périmètre ; capacité batterie lue pour tous."""
         from fuel_tracking.services import base_ge as BG
         from fuel_tracking.services import conso_comparison as CC
         from fuel_tracking.services import stock_import_pipeline as P
@@ -2223,8 +2224,8 @@ class BaseGeImportTests(MvpBase):
                            [None, "BGE_0004", "ZERO", 0, "0", None, None, None, 0, None]])
         b = P.process_bytes(data, "Base_GE_VF6 2.xlsx", "BASE_GE", origin="UPLOAD")
         self.assertTrue(b.summary["perimetre_ge"])
-        self.assertEqual(b.summary["sites_perimetre"], 2)
-        self.assertEqual(CC.base_ge_sites(), {"BGE_0001", "BGE_0002"})
+        self.assertEqual(b.summary["sites_perimetre"], 1)
+        self.assertEqual(CC.base_ge_sites(), {"BGE_0001"})   # BGE_0002 : typologie facturée seule, pas de GE déclaré
         self.assertEqual(BG.latest_batteries()[0], {"BGE_0001": 3460.0, "BGE_0002": 570.0, "BGE_0003": 760.0})
         # « Nbre de site » de la synthèse (sans filtre) = tous les sites du fichier Base GE, avec ou sans GE
         self.assertEqual(BG.latest_site_count(), (4, "Base_GE_VF6 2.xlsx"))
@@ -2341,6 +2342,54 @@ class BaseGeImportTests(MvpBase):
                  "D": {"type_ge": "FG Wilson P33-3U"}, "E": {"type_ge": "K22"}}
         G.add_prp(sites, gdb, "Closing.xlsb")
         self.assertEqual([sites[k]["prp_kva"] for k in "ABCDE"], [[20.0], [20.0], [30.0], [30.0], [20.0]])   # P33-3U ≠ P33-3 : jamais approché ; PRP de la fiche constructeur FC-07 (25/11)
+
+
+class BaseGeInventaireTests(BaseGeImportTests):
+    """Bloc INVENTAIRE (demande du 16/12/2026, Base GE VF7) : les 20 colonnes du fichier sont lues à l'import ; elles passent
+    devant Gestion des sites / Snowflake ; case vide → valeur d'avant ou None (jamais inventée)."""
+
+    ENTETE = [None, "Site ID", "NOM", "Statut Facturation", "Batch opérationel", "Ville ", "Zone (Urbain / Rural)",
+              "Type de site (Greenfield / Rooftop)", "Région O&M ", "Typologie réelle", "Typo simple", "Typologie facturée",
+              "Typologie facturée standard", "Détails Typologie facturée standard", "Statut Site facturé avec ou sans GE",
+              " Typology Cible Contractuel ", "Puissance contractuelle", "Indoor / Outdoor", "On-Grid / Off-Grid ", "Priorité",
+              "Categorie", "Site class", "Type de GE"]
+
+    def test_lecture_et_priorite(self):
+        from fuel_tracking.services import base_ge as BG
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        data = self._xlsx([[], [None, None, 1], self.ENTETE,
+                           [None, "DKR_0001", "SITE 1", "Oui", "OG26", "DAKAR ", "Urban", "Greenfield", "DAKAR", "A_Ax_GG S3", "SECTEUR+GE",
+                            "A_Ax_GG S3", "GG-WG", "Good Grid - With Genset", "Site facturé avec GE", "A_Ax_GG S3", 4000, "Outdoor",
+                            "On grid", "P4", "A", "A", "SDMO - K22"],
+                           [None, "DKR_0002", "SITE 2", None, None, None, None, None, None, None, None, None, None, None, None,
+                            None, "#N/A", None, None, None, None, None, None]])
+        P.process_bytes(data, "Base_GE_VF7.xlsx", "BASE_GE", origin="UPLOAD")
+        inv, f = BG.latest_inventaire()
+        self.assertEqual(f, "Base_GE_VF7.xlsx")
+        self.assertEqual(set(inv["DKR_0001"]), set(BG.INVENTAIRE_FIELDS))
+        self.assertEqual((inv["DKR_0001"]["ville"], inv["DKR_0001"]["puissance_contractuelle"], inv["DKR_0001"]["typologie_cible"],
+                          inv["DKR_0001"]["on_grid"], inv["DKR_0001"]["batch_operationnel"]), ("DAKAR", 4000, "A_Ax_GG S3", "On grid", "OG26"))
+        self.assertIsNone(inv["DKR_0002"]["puissance_contractuelle"])   # erreur Excel → vide, jamais 0
+
+    def test_fusion(self):
+        from fuel_tracking.services.base_ge import INVENTAIRE_FIELDS
+        from fuel_tracking.services.stock_initial_sources import fusion_inventaire
+
+        inv = {"region": "THIES", "indoor_outdoor": "Indoor", "on_grid": "ON GRID", "typologie_cible": "X", "typologie_facturee": "Y"}
+        out = fusion_inventaire(dict(inv), {"region": "DAKAR", "indoor_outdoor": None, "ville": "DAKAR"}, "VF7.xlsx", INVENTAIRE_FIELDS)
+        self.assertEqual((out["region"], out["indoor_outdoor"], out["ville"], out["priorite"]), ("DAKAR", "Indoor", "DAKAR", None))
+        self.assertEqual((out["sources"], out["base_ge_fichier"]), ({"region": "Fichier Base GE"}, "VF7.xlsx"))
+        out = fusion_inventaire(dict(inv), {}, "VF7.xlsx", INVENTAIRE_FIELDS)   # site absent du fichier : rien ne change
+        self.assertEqual((out["region"], out["ville"], out["sources"], out["base_ge_fichier"]), ("THIES", None, None, None))
+
+    def test_ancien_fichier_sans_colonnes(self):
+        from fuel_tracking.services import base_ge as BG
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        P.process_bytes(self._xlsx([[None, "Site ID", "NOM", "Type de GE"], [None, "DKR_0001", "S1", "SDMO - K22"]]), "Base GE.xlsx",
+                        "BASE_GE", origin="UPLOAD")
+        self.assertEqual(BG.latest_inventaire(), ({}, "Base GE.xlsx"))
 
 
 class BaseGeUploadApiTests(BaseGeImportTests):

@@ -15,7 +15,12 @@ from __future__ import annotations
 from decimal import Decimal
 
 TOP = ("site_id", "site_name")
-FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor", "on_grid", "typologie_cible", "typologie_facturee", "fuel_sensor_fiable")) \
+FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor", "on_grid", "typologie_cible", "typologie_facturee", "fuel_sensor_fiable",
+                                                       # colonnes du fichier Base GE VF7 (16/12/2026)
+                                                       "statut_facturation", "batch_operationnel", "ville", "zone_urbain_rural", "type_site",
+                                                       "typologie_reelle", "typo_simple", "typologie_facturee_standard",
+                                                       "details_typologie_facturee_standard", "statut_facture_ge", "puissance_contractuelle",
+                                                       "priorite", "categorie", "site_class")) \
     + tuple(f"{b}.{k}" for b in ("stock_initial_sources", "stock_final_sources") for k in (
         "date", "terrain_l", "gardiennage_l", "fms_l", "fms_fiabilite_pct", "retenue_l", "source", "compteur_terrain_h", "compteur_gardiennage_h",
         "compteur_fms_h", "compteur_retenu_h", "source_compteur")) \

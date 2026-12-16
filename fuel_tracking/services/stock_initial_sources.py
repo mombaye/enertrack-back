@@ -89,6 +89,7 @@ SRC_GUARD_FILE = "Sociétés de gardiennage"   # fichiers Loliforce / SCSS impor
 # ~105 sites de novembre sans stock de fin (décision de l'utilisateur du 14/12/2026, réglage FUEL_GUARD_CM_ESTIME).
 SRC_GUARD_FILE_EST = "Sociétés de gardiennage (cm converti, estimé avec réserve)"
 GUARD_ESTIMATE_MODES = ("CM_CONVERTI_CUVE_GEOMETRIQUE_RESERVE", "CM_CONVERTI_CUVE_PROPOSEE_RESERVE")
+SOURCE_BASE_GE = "Fichier Base GE"   # bloc INVENTAIRE : valeur lue dans le dernier fichier Base GE importé
 SRC_REFUEL = "Refueling ENOC"   # niveau / compteur avant ou après un refueling (Carte Total, Truck)
 
 
@@ -2790,6 +2791,9 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     from fuel_tracking.services.base_ge import latest_batteries as _latest_batteries, latest_types as _latest_types
 
     _batt_base, _batt_file = _latest_batteries()   # capacité batterie (Ah) du fichier Base GE : source prioritaire
+    from fuel_tracking.services.base_ge import INVENTAIRE_FIELDS as _INV_F, latest_inventaire as _latest_inventaire
+
+    _inv_base, _inv_file = _latest_inventaire()   # bloc INVENTAIRE du fichier Base GE (16/12/2026) : prioritaire
 
     _base_kva = {k: v[1] for k, v in _latest_types()[0].items() if v[1]}
     _kinds = {}
@@ -2815,6 +2819,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             "on_grid": grid.get(r["site_id"].upper()), "typologie_cible": s.get("ordered_typology"), "typologie_facturee": s.get("billing_typology"),
             **FC.champs_site(statuts, r["site_id"]),   # statut de fiabilité du Fuel Sensor déclaré par le Fuel Manager
         }
+        fusion_inventaire(r["inventaire"], _inv_base.get(r["site_id"].upper()) or {}, _inv_file, _INV_F)
         # Date de Relevé Initiale de la ligne du fichier du site (jamais une autre date) ; quantité de terrain = relevé de cette ligne
         d = file_dates(r, lines)[0]
         li0 = (lines.get(r["site_id"]) or {}).get("ini") or {}
@@ -3030,6 +3035,23 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
 # Visibilité de chaque source de temps de marche GE sur la période d'observation (décision du 26/11/2026) : seule une
 # source vue sur PLUS de 50 % de la période entre dans le choix du temps de marche retenu.
 TM_VISIBILITE_MIN_PCT = 50.0
+
+
+def fusion_inventaire(inv: dict, inv_b: dict, fichier: str | None, champs) -> dict:
+    """Bloc INVENTAIRE + valeurs du fichier Base GE (demande du 16/12/2026) : la valeur du fichier passe devant (Gestion des sites /
+    Snowflake en secours) et ajoute les autres colonnes ; case vide du fichier → valeur d'avant, sinon None (jamais inventée).
+    « sources » : champs déjà présents remplacés par le fichier."""
+    src = {}
+    for k in champs:
+        if inv_b.get(k) is not None:
+            if k in inv:
+                src[k] = SOURCE_BASE_GE
+            inv[k] = inv_b[k]
+        else:
+            inv.setdefault(k, None)
+    inv["sources"] = src or None
+    inv["base_ge_fichier"] = fichier if inv_b else None
+    return inv
 
 
 def _releve_detail(g: dict) -> dict | None:

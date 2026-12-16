@@ -28,6 +28,32 @@ def _norm(v) -> str:
     return " ".join(str(v or "").replace("\n", " ").split()).strip().lower()
 
 
+# Bloc INVENTAIRE du Suivi Conso (demande du 16/12/2026, fichier Base GE VF7) : en-tête normalisé (_norm) → champ du bloc.
+# Les 5 premiers champs existaient déjà (Gestion des sites / Snowflake) : la valeur du fichier passe devant quand elle existe.
+INVENTAIRE_COLS = {
+    "région o&m": "region", "indoor / outdoor": "indoor_outdoor", "on-grid / off-grid": "on_grid",
+    "typology cible contractuel": "typologie_cible", "typologie facturée": "typologie_facturee",
+    "statut facturation": "statut_facturation", "batch opérationel": "batch_operationnel", "ville": "ville",
+    "zone (urbain / rural)": "zone_urbain_rural", "type de site (greenfield / rooftop)": "type_site",
+    "typologie réelle": "typologie_reelle", "typo simple": "typo_simple", "typologie facturée standard": "typologie_facturee_standard",
+    "détails typologie facturée standard": "details_typologie_facturee_standard",
+    "statut site facturé avec ou sans ge": "statut_facture_ge", "puissance contractuelle": "puissance_contractuelle",
+    "priorité": "priorite", "categorie": "categorie", "site class": "site_class",
+}
+INVENTAIRE_FIELDS = tuple(INVENTAIRE_COLS.values())
+_VIDES = ("", "#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "N/A")
+
+
+def _inv_value(v):
+    """Valeur d'inventaire du fichier : texte aux espaces normalisés, nombre tel quel ; vide / erreur Excel → None (jamais 0)."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    t = " ".join(str(v).split())
+    return None if t in _VIDES else t
+
+
 def find_header(rows) -> tuple[int, dict] | None:
     for n, row in enumerate(rows):
         if n > 30:
@@ -42,18 +68,25 @@ def find_header(rows) -> tuple[int, dict] | None:
             tfac = h.index("typologie facturée") if "typologie facturée" in h else None
             tsim = h.index("typo simple") if "typo simple" in h else None
             bop = next((i for i, x in enumerate(h) if x.startswith("batch op")), None)
+            inv = {}
+            for i, x in enumerate(h):
+                k = INVENTAIRE_COLS.get(x) or ("batch_operationnel" if x.startswith("batch op") else None)
+                if k and k not in inv:   # première colonne de ce nom
+                    inv[k] = i
             return n, {"site": h.index("site id"), "type": h.index("type de ge"), "kva": kva, "nom": nom, "fab": fab, "batt": batt,
-                       "tfac": tfac, "tsim": tsim, "bop": bop}
+                       "tfac": tfac, "tsim": tsim, "bop": bop, "inv": inv}
     return None
 
 
-GE_FIELDS = ("type_ge", "fabricant_ge", "puissance_ge_kva", "typologie_facturee", "typo_simple", "batch_operationnel")
+# Colonnes propres au GE (décision du 16/12/2026) : Base GE VF7 remplit typologie facturée, typo simple et batch opérationnel
+# pour TOUS les sites (3 391 sites au lieu de 582) ; seules ces colonnes déclarent désormais un GE.
+GE_FIELDS = ("type_ge", "fabricant_ge", "puissance_ge_kva")
 
 
 def declare_ge(raw: dict) -> bool:
-    """Le fichier déclare un GE sur le site : au moins une colonne GE renseignée (type, fabricant, puissance kVA, typologie
-    facturée, typo simple, batch opérationnel). Décision du 08/12/2026 : le fichier Base GE liste désormais tous les sites (pour la
-    capacité batterie) ; seuls ceux-là entrent dans le périmètre du Suivi Carburant."""
+    """Le fichier déclare un GE sur le site : type de GE, fabricant ou puissance GE (kVA) renseigné. Le fichier Base GE liste tous
+    les sites (capacité batterie, bloc INVENTAIRE) ; seuls ceux-là entrent dans le périmètre du Suivi Carburant (règle du
+    08/12/2026, restreinte aux colonnes du GE le 16/12/2026 : le tableau n'affiche que les sites avec GE, comme avant)."""
     return any((raw or {}).get(f) not in (None, "", 0, "0") for f in GE_FIELDS)
 
 
@@ -72,8 +105,8 @@ def process_base_ge_file(batch, file_bytes: bytes, file_name: str) -> dict:
         raise ValueError("Colonnes « Site ID » et « Type de GE » introuvables : fichier Base GE non reconnu.")
     name, rows, (hi, cols) = found
     resolver = SiteResolver()
-    # filtre du périmètre seulement si le fichier a une colonne Typologie facturée / Typo simple / Batch opérationnel (sinon, fichier
-    # réduit aux sites avec GE : tous ses sites restent dans le périmètre, comme avant)
+    # filtre du périmètre seulement si le fichier liste aussi des sites sans GE (colonnes Typologie facturée / Typo simple / Batch
+    # opérationnel présentes) ; sinon, fichier réduit aux sites avec GE : tous ses sites restent dans le périmètre, comme avant
     filtre = any(cols.get(c) is not None for c in ("tfac", "tsim", "bop"))
     stats = {"onglet": name, "lignes_lues": 0, "types": 0, "sans_type": 0, "doublons": 0, "sites_inconnus": 0, "sites_perimetre": 0,
              "perimetre_ge": filtre}   # True : latest_sites ne garde que les sites qui déclarent un GE (raw["declare_ge"])
@@ -100,6 +133,8 @@ def process_base_ge_file(batch, file_bytes: bytes, file_name: str) -> dict:
             if cols.get(c) is not None:
                 v = " ".join(str(get(row, c) or "").split())
                 raw[f] = v if v not in ("", "0") else None
+        if cols.get("inv"):   # bloc INVENTAIRE (Base GE VF7)
+            raw["inventaire"] = {k: _inv_value(row[i] if i < len(row) else None) for k, i in cols["inv"].items()}
         raw["declare_ge"] = declare_ge(raw)
         if raw["declare_ge"] and key not in seen:
             stats["sites_perimetre"] += 1
@@ -316,4 +351,23 @@ def latest_batteries() -> tuple[dict[str, float], str | None]:
         ah = (raw or {}).get("batterie_ah")
         if ah is not None:
             out[key] = float(ah)
+    return out, b.file_name
+
+
+def latest_inventaire() -> tuple[dict[str, dict], str | None]:
+    """site → champs du bloc INVENTAIRE (INVENTAIRE_FIELDS présents dans le fichier) du dernier fichier Base GE importé, pour TOUS
+    ses sites (avec ou sans GE, première occurrence) ; (valeurs, nom du fichier). Vide si aucun fichier, ou lot importé avant la
+    lecture de ces colonnes (16/12/2026) : réimporter le fichier pour les obtenir."""
+    from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
+
+    b = B.objects.filter(source_type="BASE_GE").exclude(status__in=("REJECTED", "FAILED")).order_by("-received_at").first()
+    if b is None:
+        return {}, None
+    out: dict[str, dict] = {}
+    for sid_res, sid_raw, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
+                                  .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
+        key = (sid_res or sid_raw or "").strip().upper()
+        inv = (raw or {}).get("inventaire")
+        if key and inv and key not in out:
+            out[key] = inv
     return out, b.file_name
