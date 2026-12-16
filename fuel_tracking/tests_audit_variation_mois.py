@@ -26,3 +26,16 @@ class AuditTests(SimpleTestCase):
         self.assertTrue(A.cause_negative(-1000, t, "a → b").startswith("tickets non comptés, mais trop petits"))
         self.assertIn("instruments différents", A.cause_negative(-200, [], "Relevé de terrain → Fuel Sensor FMS"))
         self.assertIn("à vérifier", A.cause_negative(-200, [], "Refueling ENOC → Refueling ENOC"))
+
+
+class ClasseurTests(SimpleTestCase):
+    def test_onglets(self):
+        wb = A.classeur_audit("11/2026", [("Situation", "Sites du tableau", 2, None)],
+                              [{"site": "DKR_0001", "etat": "n.d.", "var": None, "motif": "stock final retenu n.d."}],
+                              [{"site": "DKR_0001", "cas": "aucune mesure", "jours": None}],
+                              [{"site": "DKR_0002", "var": -300, "cause": "relevé à vérifier"}], [])
+        self.assertEqual(wb.sheetnames, ["Lisez-moi", "Synthèse", "Tous les sites", "Stock de fin n.d.", "Variations négatives",
+                                         "Stock de début n.d."])
+        ws = wb["Tous les sites"]
+        self.assertEqual((ws["A2"].value, ws["C2"].value), ("DKR_0001", None))   # n.d. reste vide, jamais 0
+        self.assertEqual(wb["Variations négatives"]["B2"].value, -300)
