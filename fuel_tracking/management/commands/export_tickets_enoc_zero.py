@@ -22,6 +22,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 STATUTS_EXCLUS = ("rejected", "cancelled", "canceled", "rejetee", "rejetée", "annulee", "annulée")
+STATUTS_CLOTURES = ("done", "closed", "completed", "termine", "terminé", "terminee", "terminée", "cloture", "clôturé")
 TOL_APRES = Decimal("0.15")
 
 
@@ -55,7 +56,7 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--mois", default="2026-11", help="Mois AAAA-MM (date de la demande)")
         parser.add_argument("--tous-statuts", action="store_true",
-                            help="Toutes les demandes non rejetées (par défaut : validées avec quantité approuvée)")
+                            help="Toutes les demandes non rejetées (par défaut : validées ou clôturées, avec quantité approuvée)")
         parser.add_argument("--sortie", default=None,
                             help="Chemin du fichier (défaut : MEDIA_ROOT/exports/tickets_enoc_zero_AAAA-MM.xlsx)")
 
@@ -86,7 +87,7 @@ class Command(BaseCommand):
             st = (t["raw_status"] or "").lower()
             if st in STATUTS_EXCLUS or not (_z(t["tank_level_before_l"]) and _z(t["tank_level_before_cm"])):
                 continue
-            if not o["tous_statuts"] and not (st == "validated" and t["approved_quantity_l"]):
+            if not o["tous_statuts"] and not ((st == "validated" or st in STATUTS_CLOTURES) and t["approved_quantity_l"]):
                 continue
             tickets.append(t)
 
@@ -96,12 +97,15 @@ class Command(BaseCommand):
             t["indice"], t["indice_libelle"] = indice(t)
             compte[t["indice"]] += 1
 
-        perimetre = "demandes non rejetées" if o["tous_statuts"] else "demandes VALIDÉES avec quantité approuvée"
+        perimetre = "demandes non rejetées" if o["tous_statuts"] else "demandes validées ou clôturées, avec quantité approuvée"
         w(f"TICKETS ENOC AVEC NIVEAU AVANT 0 L / 0 cm — {a:%m/%Y} ({perimetre}) : {len(tickets)}")
         w(f"   sites concernés : {len({t['site_id_resolved'] or t['site_id'] for t in tickets})}")
         w(f"   avec photo(s) : {sum(1 for t in tickets if t['proof_count'])} · avec commentaire : "
           f"{sum(1 for t in tickets if (t['comment'] or '').strip())} · opération clôturée : "
           f"{sum(1 for t in tickets if t['actual_operation_at'])}")
+        clos = [t for t in tickets if (t["raw_status"] or "").lower() in STATUTS_CLOTURES]
+        w(f"   dont clôturés (opération saisie) : {len(clos)} · validés jamais clôturés : {len(tickets) - len(clos)} "
+          "(pour ceux-là, le 0 est en général un niveau non saisi)")
         w("   Indice à partir du niveau après (à confirmer par le Fuel Manager) :")
         for code, lib in (("VIDE_PLAUSIBLE", "cuve probablement vide avant (après ≈ livré)"),
                           ("ZERO_PAR_DEFAUT", "il restait du gasoil (après > livré) : 0 par défaut"),

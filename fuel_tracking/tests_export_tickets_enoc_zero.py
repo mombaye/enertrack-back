@@ -42,7 +42,7 @@ class IndiceTests(TestCase):
 
 class ExportTests(TestCase):
     def setUp(self):
-        _t("FUEL-A", livre=500, apres_l=510)                      # 0 plausible
+        _t("FUEL-A", statut="done", livre=500, apres_l=510)       # clôturé, 0 plausible
         _t("FUEL-B", livre=500, apres_l=900)                      # 0 par défaut
         _t("FUEL-C", avant_l=None, avant_cm=0)                    # vide / 0 cm : retenu, non vérifiable
         _t("FUEL-D", avant_l=120)                                 # niveau renseigné : exclu
@@ -61,7 +61,8 @@ class ExportTests(TestCase):
 
     def test_export_par_defaut(self):
         txt, wb = self.run_cmd()
-        self.assertIn("(demandes VALIDÉES avec quantité approuvée) : 3", txt)
+        self.assertIn("(demandes validées ou clôturées, avec quantité approuvée) : 3", txt)
+        self.assertIn("dont clôturés (opération saisie) : 1 · validés jamais clôturés : 2", txt)
         self.assertIn("Rien n'a été modifié.", txt)
         ws = wb["Tickets"]
         refs = {r[0]: r for r in ws.iter_rows(min_row=2, values_only=True)}
