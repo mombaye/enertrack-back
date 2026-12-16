@@ -41,6 +41,31 @@ def ventiler(sites: list[dict], cle: str) -> list[tuple]:
     return sorted(out, key=lambda r: r[2] - r[3])
 
 
+SEUILS_BAISSE = ((0, 3), (12, 3), (24, 3), (48, 3), (24, 2))   # (heures de marche max, variation ≥ k × théorique) simulés
+BAISSE_MIN_L = 100   # baisse de stock minimale pour parler de « baisse sans marche GE »
+
+
+def baisse_sans_marche(s: dict, h_max: float, k: float) -> bool:
+    """Site où le GE a (presque) pas tourné — temps de marche retenu ≤ h_max avec un compteur visible — mais où la variation dépasse
+    k × la théorique et BAISSE_MIN_L : perte réelle (vol, fuite) ou relevé faux, pas de la consommation."""
+    return (s.get("tm_h") is not None and s["tm_h"] <= h_max and s["var"] >= BAISSE_MIN_L and s["var"] >= k * s["theo"])
+
+
+def simuler_baisses(sites: list[dict]) -> list[tuple]:
+    """Pour chaque seuil : (h_max, k, sites écartés, Σ variation écartée, % restant, médiane restante, % day_dg_on restant)."""
+    out = []
+    for h, k in SEUILS_BAISSE:
+        ex = [x for x in sites if baisse_sans_marche(x, h, k)]
+        reste = [x for x in sites if not baisse_sans_marche(x, h, k)]
+        t, v = sum(x["theo"] for x in reste), sum(x["var"] for x in reste)
+        rs = [x["var"] / x["theo"] for x in reste if x["theo"] > 0]
+        dg = [x for x in reste if "day_dg_on" in str(x.get("tm"))]
+        tdg = sum(x["theo"] for x in dg)
+        out.append((h, k, len(ex), sum(x["var"] for x in ex), round(100 * v / t, 1) if t else None,
+                    statistics.median(rs) if rs else None, round(100 * sum(x["var"] for x in dg) / tdg, 1) if tdg else None))
+    return out
+
+
 def analyser(sites: list[dict]) -> dict:
     """sites : [{"site", "theo", "var", "validees", "doublons"}] (sites cohérents) → ratios globaux et classement de l'excédent."""
     st = sum(s["theo"] for s in sites)
@@ -108,6 +133,7 @@ class Command(BaseCommand):
             s = {"site": r["site_id"], "theo": float(t), "var": float(v), "validees": float(rv.get("dont_validees_non_cloturees_l") or 0),
                  "sources": f"{src(r.get('stock_initial_sources') or {})} → {src(r.get('stock_final_sources') or {})}",
                  "tm": e.get("tm_source") or "n.d.",
+                 "tm_h": float(e["tm_retenu_h"]) if e.get("tm_retenu_h") is not None else None,
                  "doublons": float(d.get("validees_doublons_ecartees_l") or 0), "refs": d.get("validees_doublons_refs") or []}
             sites.append(s)
             par[r["site_id"]] = r
@@ -132,6 +158,21 @@ class Command(BaseCommand):
             for k, nb, t, v, p, md in ventiler(sites, cle):
                 print(f"    {nb:5d}  {f(t):>8}  {f(v):>8}  {(str(p) + ' %') if p is not None else 'n.d.':>8}  "
                       f"{f'{md:.2f}' if md is not None else 'n.d.':>7}  {k}")
+
+        print(f"\nSimulation (lecture seule) : sites « baisse sans marche GE » mis à part (temps de marche ≤ N h, compteur visible, "
+              f"baisse ≥ {BAISSE_MIN_L} L et ≥ k × la théorique) :")
+        print(f"    {'≤ h':>4} {'k':>3}  {'écartés':>7}  {'var écartée':>11}  {'var/théo restant':>16}  {'médiane':>7}  day_dg_on restant")
+        for h, k, n, ve, p, md, pdg in simuler_baisses(sites):
+            print(f"    {h:>4} {k:>3}  {n:>7}  {f(ve) + ' L':>11}  {(str(p) + ' %') if p is not None else 'n.d.':>16}  "
+                  f"{f'{md:.2f}' if md is not None else 'n.d.':>7}  {(str(pdg) + ' %') if pdg is not None else 'n.d.'}")
+        sv = sum(x["validees"] - x["doublons"] for x in sites if not baisse_sans_marche(x, 24, 3))
+        reste = [x for x in sites if not baisse_sans_marche(x, 24, 3)]
+        tr = sum(x["theo"] for x in reste)
+        if tr:
+            print(f"    Seuil 24 h / ×3 ET sans les doublons probables : "
+                  f"{round(100 * (sum(x['var'] for x in reste) - sum(x['doublons'] for x in reste)) / tr, 1)} % ; "
+                  f"et sans aucun ticket validé : {round(100 * (sum(x['var'] for x in reste) - sum(x['validees'] for x in reste)) / tr, 1)} %"
+                  f" (tickets validés restants hors doublons : {f(sv)} L)")
 
         def detail(s):
             r = par[s["site"]]
