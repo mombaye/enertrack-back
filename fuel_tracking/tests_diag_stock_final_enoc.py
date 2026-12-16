@@ -47,3 +47,29 @@ class TicketsFenetreTests(TestCase):
         self.assertEqual((tk["B"][0], bool(tk["B"][1])), ({}, True))
         self.assertNotIn("C", tk)
         self.assertNotIn("D", tk)
+
+
+class AidesTests(TestCase):
+    def test_sans_ref(self):
+        self.assertEqual(D.sans_ref("niveau avant 0 L sans hauteur (FUEL-261205-TW)"), "niveau avant 0 L sans hauteur")
+        self.assertEqual(D.sans_ref("ticket ENOC FUEL-261119-HN non clôturé sans quantité approuvée"),
+                         "ticket ENOC non clôturé sans quantité approuvée")
+
+    def test_raison_hors_tableau(self):
+        sf = ({"A", "B", "C"}, {"A"})
+        self.assertIn("majuscules", D.raison_hors_tableau("a", sf, set(), {"A"}))
+        self.assertIn("dg_count = 0", D.raison_hors_tableau("B", sf, set(), set()))
+        self.assertIn("inconnu", D.raison_hors_tableau("Z", sf, set(), set()))
+        self.assertIn("Base GE", D.raison_hors_tableau("C", sf, {"C"}, set()))
+
+
+class LignesBrutesTests(TestCase):
+    def test_lignes(self):
+        raw = FuelEnocMovement.objects.create(source_id="FUEL-X", request_code="FUEL-X", status="validated")
+        at = timezone.make_aware(datetime(2026, 11, 28, 9, 0))
+        FuelEnocQualifiedMovement.objects.create(enoc_movement=raw, enoc_reference="FUEL-X", raw_status="validated",
+                                                 type_family="PONCTION", site_id_resolved="X", requested_at=at,
+                                                 approved_quantity_l=40, tank_level_before_l=0)
+        rows = {"X": _row(S.SRC_REFUEL, 500.0, "2026-11-28")}
+        out = D.lignes_brutes(date(2026, 11, 15), date(2026, 12, 5), {"X": (D.RETENU, "")}, rows)
+        self.assertEqual(out, ["S;X;1;1;Refueling ENOC;500;2026-11-28", "T;FUEL-X;X;validated;PONCTION;0;;;;40;;2026-11-28"])
