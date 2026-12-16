@@ -1148,6 +1148,17 @@ def enoc_validees_depuis():
         return None   # pas de mois « application » configuré : règle sans objet
 
 
+def enoc_validees_doublon_jours() -> int:
+    """Option (16/12/2026, à valider après simulation) : un ticket validé non clôturé n'est PAS compté comme livraison s'il existe
+    une livraison clôturée (intégrée) sur le même site à ±N jours de sa date de validation — probable doublon de la même
+    opération (export ENOC du 16/12 : ~30 tickets, ~4 990 L). 0 = désactivée (défaut)."""
+    from django.conf import settings
+    try:
+        return max(0, int(getattr(settings, "FUEL_ENOC_VALIDEES_DOUBLON_JOURS", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def fms_incoherent_ecarte() -> bool:
     """Option F (proposée le 15/12/2026 après la comparaison octobre / novembre, à valider par le Fuel Manager) : comme l'option B,
     mais pour un stock retenu du Fuel Sensor : écarté quand il rend la variation négative au-delà de FUEL_ESTIME_TOLERANCE_L
@@ -1219,21 +1230,32 @@ def ravitaillement(rows: list[dict]) -> None:
                     counted[pk] = abs(float(qty))
 
         # Livraisons (EYDON / Carte Total) : mouvements ENOC qualifiés et intégrés, comme le bilan
+        livrees: dict = {}   # site → dates des livraisons clôturées (option doublon des tickets validés)
         for pk, sid, acc, real, fam, qty in (EQ.objects.filter(site_id_resolved__in=sites, integration_status="INTEGRE")
                                              .exclude(type_family="PONCTION")
                                              .values_list("pk", "site_id_resolved", "accounting_at", "actual_operation_at", "type_family",
                                                           "integrated_quantity_l")):
             add(sid, acc or real, "carte_total_l" if fam == "TOTAL_CARD" else "eydon_l", qty, pk)
+            if acc or real:
+                livrees.setdefault(sid, []).append(acc or real)
+        ndbl = enoc_validees_doublon_jours()
         # Tickets validés jamais clôturés (à partir de FUEL_APP_STOCK_START) → quantité approuvée, date de validation
         depuis = enoc_validees_depuis()
         if depuis:
-            for pk, sid, appr_at, fam, qty in (EQ.objects.filter(site_id_resolved__in=sites, integration_status="NON_INTEGRABLE",
+            for pk, sid, appr_at, fam, qty, ref in (EQ.objects.filter(site_id_resolved__in=sites, integration_status="NON_INTEGRABLE",
                                                                  approved_at__date__gte=depuis,
                                                                  non_integration_cause="DEMANDE_NON_EXECUTEE",
                                                                  raw_status__iexact="validated", approved_quantity_l__gt=0,
                                                                  approved_at__isnull=False)
                                                .exclude(type_family="PONCTION").exclude(type_family__isnull=True)
-                                               .values_list("pk", "site_id_resolved", "approved_at", "type_family", "approved_quantity_l")):
+                                               .values_list("pk", "site_id_resolved", "approved_at", "type_family", "approved_quantity_l",
+                                                            "enoc_reference")):
+                if ndbl and sid in tot and any(abs((appr_at - t).total_seconds()) <= ndbl * 86400 for t in livrees.get(sid, ())):
+                    t0, t1 = bounds[sid]
+                    if t0 < appr_at <= t1:   # doublon probable d'une livraison clôturée : non compté
+                        tot[sid]["doublons_l"] = tot[sid].get("doublons_l", 0.0) + abs(float(qty))
+                        tot[sid].setdefault("doublons_refs", []).append(ref)
+                    continue
                 avant = tot[sid]["carte_total_l"] + tot[sid]["eydon_l"] if sid in tot else None
                 add(sid, appr_at, "carte_total_l" if fam == "TOTAL_CARD" else "eydon_l", qty, pk)
                 if avant is not None and tot[sid]["carte_total_l"] + tot[sid]["eydon_l"] > avant:
@@ -1260,6 +1282,9 @@ def ravitaillement(rows: list[dict]) -> None:
                                # Part des entrées venant de tickets validés non clôturés (quantité approuvée)
                                **({"dont_validees_non_cloturees_l": round(t["validees_l"], 3),
                                    "nb_validees_non_cloturees": t["validees_n"]} if t and t.get("validees_n") else {}),
+                               # Option doublon : tickets validés non comptés (livraison clôturée sur le site à ±N jours)
+                               **({"validees_doublons_ecartees_l": round(t["doublons_l"], 3),
+                                   "validees_doublons_refs": t["doublons_refs"]} if t and t.get("doublons_refs") else {}),
                                "debut": d0.isoformat() if d0 else None, "fin": d1.isoformat() if d1 else None,
                                # « Date de Relevé Finale » : ligne du fichier de clôture (mois avec fichier) ; à partir de
                                # FUEL_APP_STOCK_START, date du bilan (relevé, sinon date initiale + même nombre de jours, 08/12/2026)

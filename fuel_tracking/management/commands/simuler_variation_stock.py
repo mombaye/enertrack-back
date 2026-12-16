@@ -46,6 +46,8 @@ ETAPES = [
     ("E17 Relevé de fin cherché du J−30 au J+10 autour de la fin du mois (au lieu de J−15 / J+5)", {"FUEL_PARAM_END_WINDOW": (-30, 10)}),
     ("E18 E17 + Fuel Sensor à 70 % de fiabilité", {"FUEL_PARAM_END_WINDOW": (-30, 10), "FUEL_FMS_FINAL_REGLE": "CALCUL",
                                                    "FUEL_FMS_SEUIL_AUTO_PCT": 70}),
+    ("E19 Tickets validés non clôturés écartés si une livraison clôturée existe à ±5 j (doublons)", {"FUEL_ENOC_VALIDEES_DOUBLON_JOURS": 5}),
+    ("E20 E19 + relevé de fin du J−30 au J+10", {"FUEL_ENOC_VALIDEES_DOUBLON_JOURS": 5, "FUEL_PARAM_END_WINDOW": (-30, 10)}),
 ]
 
 
@@ -125,6 +127,11 @@ def resume(titre, rows):
         print(f"  Stock de fin n.d. : {len(nd)} sites — pourquoi :")
         for m, n in Counter(pourquoi(b) for b in nd).most_common(8):
             print(f"    {n:5d}  {m}")
+    dbl = [r.get("ravitaillement") or {} for r in rows]
+    dbl = [x for x in dbl if x.get("validees_doublons_refs")]
+    if dbl:
+        print(f"  Tickets validés écartés comme doublons : {sum(len(x['validees_doublons_refs']) for x in dbl)} tickets  "
+              f"{sum(x['validees_doublons_ecartees_l'] for x in dbl):,.0f} L sur {len(dbl)} sites".replace(",", " "))
     print("  Principales raisons restantes du « non calculable » :")
     for m, n in Counter(court(a.get("variation_motif")) for a in av if a.get("variation_l") is None).most_common(5):
         print(f"    {n:5d}  {m}")

@@ -1431,6 +1431,34 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertEqual((x["eydon_l"], x["carte_total_l"]), (2750.0, 400.0))
         self.assertEqual((x["dont_validees_non_cloturees_l"], x["nb_validees_non_cloturees"]), (2100.0, 2))
 
+    def test_option_doublon_validee_ecartee(self):
+        """Option du 16/12/2026 (désactivée par défaut) : ticket validé non clôturé non compté s'il y a une livraison clôturée sur
+        le même site à ±N jours de sa validation (livraisons intégrées à J+1 10 h, tickets validés à J+3 : 1,6 jour d'écart)."""
+        from unittest import mock
+
+        from fuel_tracking.models import FuelEnocMovement as EM, FuelEnocQualifiedMovement as EQ
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        rows, d0, _ = self._rav_rows()
+        inside = timezone.make_aware(datetime.combine(d0, datetime.min.time()) + timedelta(days=3), timezone.get_current_timezone())
+        for n, (fam, appr) in enumerate([("TOTAL_CARD", 100), ("TRUCK", 2000)]):
+            EQ.objects.create(enoc_movement=EM.objects.create(source_id=f"D{n}"), enoc_reference=f"FUEL-D{n}", type_family=fam,
+                              raw_status="validated", integration_status="NON_INTEGRABLE", non_integration_cause="DEMANDE_NON_EXECUTEE",
+                              site_id_resolved="DKR_0001", approved_at=inside, approved_quantity_l=Decimal(appr))
+        debut = (inside - timedelta(days=1)).date().isoformat()
+        with mock.patch("fuel_tracking.services.stock_enoc.check_transfer_balance", return_value=[]):
+            with override_settings(FUEL_APP_STOCK_START=debut, FUEL_ENOC_VALIDEES_DOUBLON_JOURS=1):
+                S.ravitaillement(rows)                                               # 1,6 j > 1 j : comptés
+            self.assertEqual(rows[0]["ravitaillement"]["dont_validees_non_cloturees_l"], 2100.0)
+            self.assertNotIn("validees_doublons_refs", rows[0]["ravitaillement"])
+            with override_settings(FUEL_APP_STOCK_START=debut, FUEL_ENOC_VALIDEES_DOUBLON_JOURS=2):
+                S.ravitaillement(rows)                                               # à ±2 j d'une livraison : doublons
+        x = rows[0]["ravitaillement"]
+        self.assertEqual((x["eydon_l"], x["carte_total_l"]), (750.0, 300.0))
+        self.assertNotIn("dont_validees_non_cloturees_l", x)
+        self.assertEqual((x["validees_doublons_ecartees_l"], sorted(x["validees_doublons_refs"])), (2100.0, ["FUEL-D0", "FUEL-D1"]))
+
     def test_option_a_ponction_comptee_une_fois_faite(self):
         """14/12/2026, option A (désactivée par défaut, décision du 15/12/2026) : une ponction seulement validée n'est ni un retrait ni un ajout ;
         faite (« done ») : comptée. Sans l'option : comptée dès la validation (règle retenue)."""

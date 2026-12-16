@@ -563,6 +563,9 @@ FUEL_FMS_INCOHERENT_ECARTE = os.getenv("FUEL_FMS_INCOHERENT_ECARTE", "0").lower(
 # 16/12/2026 : à partir de FUEL_APP_STOCK_START, un ticket Carte Total / Camion validé mais jamais clôturé dans ENOC = livraison de la
 # quantité approuvée, à sa date de validation (même principe que l'extraction ENOC). 0 = désactivé.
 FUEL_ENOC_VALIDEES_COMPTEES = os.getenv("FUEL_ENOC_VALIDEES_COMPTEES", "1").lower() in ("1", "true", "yes", "on")
+# Option (à valider après simulation, 16/12/2026) : ticket validé non clôturé écarté s'il y a une livraison clôturée (intégrée) sur
+# le même site à ±N jours de sa validation (probable doublon de la même opération). 0 = désactivée.
+FUEL_ENOC_VALIDEES_DOUBLON_JOURS = int(os.getenv("FUEL_ENOC_VALIDEES_DOUBLON_JOURS", "0"))
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.
 FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS = int(os.getenv("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", "6"))
