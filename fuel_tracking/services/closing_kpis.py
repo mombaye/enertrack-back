@@ -593,7 +593,14 @@ def analyse_synthese(rows: list[dict]) -> dict:
                          "sans conso théorique": sum(1 for a in parts[k] if a.get("conso_theorique_retenue_l") is None)}
         out.append(g)
     tous = [r.get("analyse_variation") or {} for r in rows]
-    return {"groupes": out, "total": {"libelle": "Tous les sites du tableau", **bloc(tous)}, "comparaison": comparaison_significative(tous)}
+    # 16/12/2026 : la ligne Total additionne la conso théorique de 805 sites et la variation de 315 sites (11/2026) : les deux
+    # sommes ne se comparent pas. « Même périmètre » = sites qui ont les deux valeurs (variations négatives comprises).
+    deux = [a for a in tous if a.get("conso_theorique_retenue_l") is not None and a.get("variation_l") is not None]
+    meme = {"libelle": "Même périmètre : sites avec conso théorique ET variation de stock", **bloc(deux)}
+    meme["variation_pct_theorique"] = (round(100 * meme["variation_l"] / meme["conso_theorique_l"], 1)
+                                       if deux and meme["conso_theorique_l"] else None)
+    return {"groupes": out, "total": {"libelle": "Tous les sites du tableau", **bloc(tous)}, "meme_perimetre": meme,
+            "comparaison": comparaison_significative(tous)}
 
 
 def comparaison_significative(items: list[dict]) -> dict:

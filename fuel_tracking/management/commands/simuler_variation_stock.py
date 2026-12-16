@@ -101,6 +101,27 @@ def resume(titre, rows):
                              else "—")).replace("Fuel Sensor écarté : ", "").split(" (règle")[0][:90]
                         for x in avec_fs if x.get("source") != S.SRC_FMS).most_common(4):
         print(f"    {n:5d}  {m}")
+    # 16/12/2026 : pourquoi le programme n'a pas trouvé de stock de fin (mois sans fichier de clôture : mesure à la date de fin)
+    nd = [b for b in fin if b.get("retenue_l") is None]
+    if nd:
+        def pourquoi(b):
+            if not b.get("date"):
+                return "date de fin absente (aucun relevé initial ni bilan)"
+            if b.get("fms_incoherent_ecarte_l") is not None or b.get("estime_ecarte_l") is not None:
+                return "mesure écartée car elle rend la variation négative (options B / F)"
+            if b.get("hors_capacite_motifs"):
+                return "mesure hors capacité de la cuve"
+            fs, enoc = b.get("fms_l") is not None, (b.get("releve_enoc") or {}).get("releve") is not None or b.get("gardiennage_l") is not None
+            if fs and enoc:
+                return "Fuel Sensor écarté (fiabilité) et relevé ENOC inutilisable"
+            if fs:
+                return "Fuel Sensor lu mais écarté (fiabilité < seuil), aucun relevé ENOC"
+            if enoc:
+                return f"relevé ENOC inutilisable ({court(b.get('enoc_ecarte_motif')) or 'motif n.d.'})"
+            return "aucune mesure à la date de fin (ni Fuel Sensor, ni relevé ENOC)"
+        print(f"  Stock de fin n.d. : {len(nd)} sites — pourquoi :")
+        for m, n in Counter(pourquoi(b) for b in nd).most_common(8):
+            print(f"    {n:5d}  {m}")
     print("  Principales raisons restantes du « non calculable » :")
     for m, n in Counter(court(a.get("variation_motif")) for a in av if a.get("variation_l") is None).most_common(5):
         print(f"    {n:5d}  {m}")

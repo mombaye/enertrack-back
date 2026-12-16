@@ -4795,6 +4795,10 @@ class AnalyseSyntheseTests(MvpBase):
         self.assertEqual((g["non_calculables"]["sites"], g["non_calculables"]["conso_theorique_l"]), (1, 30.0))
         self.assertEqual(out["total"]["sites"], len(rows))
         self.assertEqual(sum(x["sites"] for x in out["groupes"]), len(rows))
+        # Même périmètre : seuls les 4 sites qui ont les deux valeurs (négative comprise) ; le Total mélange 6 et 6 sites
+        m = out["meme_perimetre"]
+        self.assertEqual((m["sites"], m["conso_theorique_l"], m["variation_l"]), (4, 1390.0, 1390.0))
+        self.assertEqual(m["variation_pct_theorique"], 100.0)
 
 
 class FuelSensorAvantTests(MvpBase):
