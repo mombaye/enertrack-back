@@ -1200,3 +1200,45 @@ class PeriodeParDefautConsoTests(SimpleTestCase):
         self.assertEqual(previous_month_period(date(2026, 12, 16)), (date(2026, 11, 1), date(2026, 11, 30)))
         self.assertEqual(previous_month_period(date(2027, 1, 1)), (date(2026, 12, 1), date(2026, 12, 31)))
         self.assertEqual(previous_month_period(date(2027, 3, 31)), (date(2027, 2, 1), date(2027, 2, 28)))
+
+
+class StatutFiabiliteFuelSensorTests(SimpleTestCase):
+    """Statut de fiabilité Fuel Sensor (16/12/2026) : 3 contrôles cuve."""
+
+    def setUp(self):
+        from datetime import date, timedelta
+        self.d = date(2026, 11, 30)
+        self.days = {self.d - timedelta(days=i): {"premier_l": 800.0, "dernier_l": 780.0, "refill_l": 0} for i in range(60)}
+        self.j1, self.j2 = self.d - timedelta(days=20), self.d - timedelta(days=5)
+
+    def cert(self, livs=(), jauges=(), pct=95.0, cap=1500.0, days=None):
+        from fuel_tracking.services.stock_initial_sources import fms_certification
+        return fms_certification(days or self.days, self.d, pct, cap, list(livs), list(jauges))
+
+    def test_statuts(self):
+        self.days[self.j1]["refill_l"], self.days[self.j2]["refill_l"] = 196.0, 310.0
+        livs = [{"jour": self.j1, "qte": 200.0, "ref": "R1"}, {"jour": self.j2, "qte": 300.0, "ref": "R2"}]
+        self.assertEqual(self.cert(livs)["code"], "CERTIFIE")
+        self.assertEqual(self.cert(livs[:1])["code"], "PROBABLE")
+        self.assertEqual(self.cert()["code"], "SANS_PREUVE")
+        self.assertEqual(self.cert(livs, pct=60.0)["code"], "NON_CERTIFIE")
+        self.assertIsNone(self.cert(pct=None))
+        # livraison non vue par le capteur
+        self.assertEqual(self.cert([{"jour": self.j1 - __import__("datetime").timedelta(days=3), "qte": 200.0, "ref": "R3"}])["code"], "NON_CERTIFIE")
+        # niveau au-dessus de la capacité
+        self.assertEqual(self.cert(livs, cap=500.0)["code"], "NON_CERTIFIE")
+        # écart constant avec la jauge (capteur lit 300 L de moins) mais livraisons justes : décalé
+        jauges = [{"jour": self.j1, "litres": 1100.0, "source": "G", "fin_de_jour": False},
+                  {"jour": self.j2, "litres": 1110.0, "source": "G", "fin_de_jour": False}]
+        c = self.cert(livs, jauges)
+        self.assertEqual((c["code"], c["libelle"]), ("DECALE", "Décalé"))
+        self.assertTrue(c["controles"] and c["regle"])
+
+    def test_fuel_sensor_ecarte_si_statut_non_retenu(self):
+        from fuel_tracking.services.stock_initial_sources import fms_retenable_auto
+        fiab = {("S1", self.d): {"fiabilite_pct": 95.0, "certification": {"code": "NON_CERTIFIE", "libelle": "Non certifié", "pourquoi": "x"}}}
+        ok, motif = fms_retenable_auto(fiab, "S1", self.d, True)
+        self.assertFalse(ok)
+        self.assertIn("Non certifié", motif)
+        fiab[("S1", self.d)]["certification"]["code"] = "SANS_PREUVE"
+        self.assertTrue(fms_retenable_auto(fiab, "S1", self.d, True)[0])

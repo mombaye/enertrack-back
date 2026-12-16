@@ -373,7 +373,7 @@ def _snowflake_points(pairs, fetch: bool = True):
 # ── Fiabilité Fuel Sensor (affichage seulement, décision du 30/11/2026) ─────────────────────────────────────────────────────
 # Taux calculé UNIQUEMENT avec les données FMS (Snowflake VW_FUEL_REPORT, lecture seule) sur les 30 jours qui finissent à la date
 # du relevé : % de jours « fiables ». N'entre dans aucun calcul (le stock retenu ne change pas).
-PREFIX_FIAB = "fuel-si:fiab-fms:v1"
+PREFIX_FIAB = "fuel-si:fiab-fms:v2"   # v2 (16/12/2026) : + statut de fiabilité (contrôles cuve)
 FIAB_JOURS, FIAB_POINTS_JOUR, FIAB_COUVERTURE_MIN, FIAB_SAUT_MAX_L = 30, 288, 0.90, 50.0
 FIAB_CRITERES = ("statut qualité FMS « OK »",
                  f"au moins {FIAB_COUVERTURE_MIN * 100:g} % des {FIAB_POINTS_JOUR} mesures du jour valides",
@@ -416,13 +416,165 @@ def fms_reliability(days: dict, d: date) -> dict:
             "fiabilite_ecarts": {FIAB_MOTIFS[k]: n for k, n in ecarts.items() if n}}
 
 
+# ── Statut de fiabilité Fuel Sensor (16/12/2026) : 3 contrôles avec les données de cuve, sur les 60 jours avant le relevé ────────
+CERT_JOURS = 60
+CERT_CAP_MARGE = 0.02          # contrôle 1 : niveau ≤ capacité de la cuve (Base cuves) + 2 %
+CERT_RATIO = (0.85, 1.15)      # contrôle 2 : hausse vue par le capteur ÷ quantité livrée
+CERT_LIV_ECART_L = 30.0        #   … ou écart ≤ 30 L (petites livraisons)
+CERT_LIV_MIN_L = 20.0          #   livraison < 20 L : trop petite pour juger
+CERT_JAUGE_PCT, CERT_JAUGE_MIN_L = 0.05, 50.0   # contrôle 3 : écart capteur − jauge ≤ max(5 % de la capacité, 50 L)
+CERT_LIBELLES = {"CERTIFIE": "Certifié", "PROBABLE": "Probable", "DECALE": "Décalé", "NON_CERTIFIE": "Non certifié",
+                 "SANS_PREUVE": "Sans preuve"}
+CERT_REGLE = ("Statut calculé avec les données de cuve sur les 60 jours avant le relevé : "
+              "1) niveau du capteur ≤ capacité de la cuve (fichier Base cuves) + 2 % ; "
+              "2) à chaque livraison ENOC clôturée, hausse vue par le capteur = quantité livrée à ±15 % (ou ±30 L) ; "
+              "3) niveau du capteur = jauge manuelle du même jour (sociétés de gardiennage, niveau après ENOC) à ±max(5 % de la capacité, 50 L). "
+              "Certifié : fiabilité ≥ seuil, aucun contrôle en échec, au moins 2 livraisons confirmées. Probable : une seule preuve. "
+              "Décalé : livraisons justes mais écart constant avec la jauge. Non certifié : fiabilité < seuil ou un contrôle en échec. "
+              "Sans preuve : ni livraison ni jauge sur 60 jours.")
+
+
+def _fr(d: date) -> str:
+    return d.strftime("%d/%m")
+
+
+def fms_certification(days: dict, d: date, pct: float | None, cap: float | None, livraisons: list, jauges: list,
+                      seuil: float = 90.0) -> dict | None:
+    """Statut de fiabilité du Fuel Sensor au jour `d` (règle CERT_REGLE). days = lignes journalières VW_FUEL_REPORT du site
+    ({jour: {"premier_l", "dernier_l", "refill_l"}}) ; livraisons = [{"jour", "qte", "ref"}] (ENOC clôturées) ;
+    jauges = [{"jour", "litres", "source", "fin_de_jour"}]. Pas de fiabilité calculée (aucune donnée FMS) : None."""
+    if pct is None:
+        return None
+    debut = d - timedelta(days=CERT_JOURS - 1)
+    dans = lambda j: debut <= j <= d  # noqa: E731
+    ctl = []
+    # 1. la cuve contient le capteur
+    lv = [v for j, x in days.items() if dans(j) for v in (x.get("premier_l"), x.get("dernier_l")) if v is not None]
+    c1 = None
+    if cap and lv:
+        hi, lo = max(lv), min(lv)
+        c1 = hi <= cap * (1 + CERT_CAP_MARGE) and lo >= 0
+        ctl.append({"controle": "1. Capacité de la cuve", "resultat": "OK" if c1 else "ÉCHEC",
+                    "detail": f"niveau du capteur entre {lo:.0f} et {hi:.0f} L pour une cuve de {cap:.0f} L"})
+    else:
+        ctl.append({"controle": "1. Capacité de la cuve", "resultat": "non vérifiable",
+                    "detail": "capacité absente du fichier Base cuves" if not cap else "aucun niveau du capteur"})
+    # 2. livraisons
+    ok2, ko2, det2 = 0, 0, []
+    for lvr in sorted((x for x in livraisons if dans(x["jour"])), key=lambda x: x["jour"]):
+        q = lvr["qte"]
+        if q < CERT_LIV_MIN_L:
+            continue
+        j, j2 = days.get(lvr["jour"]), days.get(lvr["jour"] + timedelta(days=1))
+        if j is None:
+            det2.append(f"{lvr['ref']} {q:.0f} L le {_fr(lvr['jour'])} : pas de donnée du capteur ce jour-là")
+            continue
+        vu = (j.get("refill_l") or 0) or ((j2 or {}).get("refill_l") or 0)
+        bon = vu > 0 and (CERT_RATIO[0] <= vu / q <= CERT_RATIO[1] or abs(vu - q) <= CERT_LIV_ECART_L)
+        ok2, ko2 = ok2 + bon, ko2 + (not bon)
+        det2.append(f"{lvr['ref']} {q:.0f} L livrés le {_fr(lvr['jour'])} → capteur "
+                    + (f"+{vu:.0f} L ({100 * vu / q:.0f} %)" if vu > 0 else "aucune hausse") + (" ✓" if bon else " ✗"))
+    c2 = None if ok2 == ko2 else ok2 > ko2
+    ctl.append({"controle": "2. Livraisons ENOC", "resultat": "non vérifiable" if c2 is None and not (ok2 or ko2)
+                else ("indécis" if c2 is None else ("OK" if c2 else "ÉCHEC")),
+                "detail": "; ".join(det2) or "aucune livraison clôturée sur 60 jours"})
+    # 3. jauge manuelle du même jour
+    tol = max(CERT_JAUGE_PCT * cap, CERT_JAUGE_MIN_L) if cap else CERT_JAUGE_MIN_L
+    ecarts, det3 = [], []
+    for g in sorted((x for x in jauges if dans(x["jour"])), key=lambda x: x["jour"]):
+        j = days.get(g["jour"]) or {}
+        vals = [v for v in (j.get("premier_l"), j.get("dernier_l")) if v is not None]
+        if not vals:
+            continue
+        L = g["litres"]
+        if g.get("fin_de_jour") and j.get("dernier_l") is not None:
+            e = j["dernier_l"] - L
+        else:   # heure du relevé inconnue : écart au niveau du capteur le plus proche dans la journée
+            e = 0.0 if min(vals) <= L <= max(vals) else (min(vals) - L if L < min(vals) else max(vals) - L)
+        ecarts.append(e)
+        det3.append(f"{g['source']} {L:.0f} L le {_fr(g['jour'])} : écart capteur {e:+.0f} L" + (" ✓" if abs(e) <= tol else " ✗"))
+    ok3 = sum(1 for e in ecarts if abs(e) <= tol)
+    ko3 = len(ecarts) - ok3
+    decalage = None
+    if ko3 > ok3:
+        same = all(e > 0 for e in ecarts) or all(e < 0 for e in ecarts)
+        if same and max(ecarts) - min(ecarts) <= tol and c2 is not False:
+            decalage = sorted(ecarts)[len(ecarts) // 2]
+    c3 = None if not ecarts else ok3 >= ko3
+    ctl.append({"controle": "3. Jauge manuelle", "resultat": "non vérifiable" if c3 is None else (
+                "OK" if c3 else (f"décalé de {decalage:+.0f} L" if decalage is not None else "ÉCHEC")),
+                "detail": ("; ".join(det3) + f" (toléré ±{tol:.0f} L)") if det3 else "aucune jauge manuelle sur 60 jours"})
+    if pct < seuil:
+        code, pourquoi = "NON_CERTIFIE", f"fiabilité du signal {pct:g} % < {seuil:g} %"
+    elif c1 is False:
+        code, pourquoi = "NON_CERTIFIE", "niveau au-dessus de la capacité de la cuve"
+    elif c2 is False:
+        code, pourquoi = "NON_CERTIFIE", "le capteur ne retrouve pas les livraisons ENOC"
+    elif decalage is not None:
+        code, pourquoi = "DECALE", f"livraisons justes mais lecture décalée de {decalage:+.0f} L par rapport à la jauge"
+    elif c3 is False:
+        code, pourquoi = "NON_CERTIFIE", "écart avec la jauge manuelle au-delà de la tolérance"
+    elif ok2 >= 2:
+        code, pourquoi = "CERTIFIE", f"{ok2} livraisons confirmées" + (f" et {ok3} jauge(s) concordante(s)" if ok3 else "")
+    elif ok2 + ok3 >= 1:
+        code, pourquoi = "PROBABLE", "une seule preuve (" + (f"{ok2} livraison" if ok2 else f"{ok3} jauge") + ")"
+    else:
+        code, pourquoi = "SANS_PREUVE", "ni livraison ni jauge vérifiable sur 60 jours"
+    return {"code": code, "libelle": CERT_LIBELLES[code], "pourquoi": pourquoi, "decalage_l": decalage, "controles": ctl,
+            "regle": CERT_REGLE, "periode": f"du {debut:%d/%m/%Y} au {d:%d/%m/%Y}"}
+
+
+def cert_statuts_retenus() -> set | None:
+    """Statuts de fiabilité qui laissent retenir le Fuel Sensor pour le stock (mois sans fichier de clôture). Défaut :
+    Certifié, Probable, Sans preuve (Décalé et Non certifié écartés). Vide : contrôle désactivé (None)."""
+    from django.conf import settings
+    v = str(getattr(settings, "FUEL_FMS_CERTIFICATION_STATUTS", "CERTIFIE,PROBABLE,SANS_PREUVE"))
+    s = {x.strip().upper() for x in v.split(",") if x.strip()}
+    return s or None
+
+
+def _cert_inputs(sites: list, lo: date, hi: date) -> tuple[dict, dict, dict]:
+    """Capacités (Base cuves), livraisons ENOC clôturées et jauges manuelles des sites entre lo et hi (lecture en base)."""
+    from django.utils import timezone
+
+    from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
+
+    caps = tank_capacities(sites)
+    tz = timezone.get_current_timezone()
+    a = timezone.make_aware(datetime.combine(lo, datetime.min.time()), tz)
+    b = timezone.make_aware(datetime.combine(hi + timedelta(days=1), datetime.min.time()), tz)
+    livs: dict = {}
+    jauges: dict = {}
+    for sid, ref, st, when, qa, qi, apres in (EQ.objects.filter(site_id_resolved__in=sites, type_family__in=REFUEL_FAMILIES,
+                                                                 actual_operation_at__gte=a, actual_operation_at__lt=b)
+                                              .values_list("site_id_resolved", "enoc_reference", "raw_status", "actual_operation_at",
+                                                           "actual_quantity_l", "integrated_quantity_l", "tank_level_after_l")):
+        if str(st or "").lower() not in PONCTION_FAITE:   # livraison clôturée seulement (quantité réellement versée)
+            continue
+        j = timezone.localtime(when, tz).date()
+        q = _f(qa) if qa is not None else _f(qi)
+        if q:
+            livs.setdefault(sid.upper(), []).append({"jour": j, "qte": float(q), "ref": ref or "ticket"})
+        ap = _f(apres)
+        if ap and (q is None or abs(ap - q) >= 0.5):   # niveau après = quantité livrée : saisie erronée, pas une jauge
+            jauges.setdefault(sid.upper(), []).append({"jour": j, "litres": ap, "source": f"niveau après ENOC {ref or ''}".strip(),
+                                                       "fin_de_jour": True})
+    days = [lo + timedelta(days=i) for i in range((hi - lo).days + 1)]
+    for (sid, j), lst in guard_file_readings({(s, x) for s in sites for x in days}).items():
+        for g in lst:
+            if g.get("litres"):
+                jauges.setdefault(sid.upper(), []).append({"jour": j, "litres": float(g["litres"]), "source": g.get("ref") or "gardiennage",
+                                                           "fin_de_jour": False})
+    return {k.upper(): v for k, v in caps.items()}, livs, jauges
+
+
 def _fetch_fms_reliability(pairs) -> tuple[dict, str | None]:
     """(site, jour) → fiabilité Fuel Sensor, lue dans Snowflake VW_FUEL_REPORT (SELECT seulement). Plusieurs lignes pour un
     même site et un même jour (plusieurs DATA_ID) : la plus défavorable (moins de mesures, statut non OK, niveaux différents)."""
     from fuel_tracking.services import fuel_daily_facts_snowflake as M
 
     sites = sorted({s.upper() for s, _ in pairs})
-    lo = min(d for _, d in pairs) - timedelta(days=FIAB_JOURS)   # + la veille du 1er jour (saut de niveau)
+    lo = min(d for _, d in pairs) - timedelta(days=max(FIAB_JOURS, CERT_JOURS))   # + la veille (saut) ; 60 j pour le statut
     hi = max(d for _, d in pairs)
     params = {f"s{i}": s for i, s in enumerate(sites)} | {"lo": lo, "hi": hi}
     try:
@@ -436,7 +588,8 @@ def _fetch_fms_reliability(pairs) -> tuple[dict, str | None]:
                        SUM(COALESCE(ISOLATED_SPIKE_COUNT, 0) + COALESCE(NEGATIVE_POINT_COUNT, 0) + COALESCE(OVER_CAPACITY_POINT_COUNT, 0)),
                        IFF(MIN(FIRST_VALID_LEVEL) = MAX(FIRST_VALID_LEVEL), MAX(FIRST_VALID_LEVEL), NULL),
                        IFF(MIN(LAST_VALID_LEVEL) = MAX(LAST_VALID_LEVEL), MAX(LAST_VALID_LEVEL), NULL),
-                       BOOLOR_AGG(COALESCE(REFILL_DETECTED, FALSE))
+                       BOOLOR_AGG(COALESCE(REFILL_DETECTED, FALSE)),
+                       MAX(COALESCE(REFILL_VOLUME_L, 0))
                 FROM {M.FUEL_REPORT}.VW_FUEL_REPORT
                 WHERE DATE BETWEEN %(lo)s AND %(hi)s AND UPPER(SITE_ID) IN ({", ".join(f"%({k})s" for k in params if k.startswith("s"))})
                 GROUP BY 1, 2
@@ -448,11 +601,22 @@ def _fetch_fms_reliability(pairs) -> tuple[dict, str | None]:
         logger.warning("Fiabilité Fuel Sensor non lue : %s", type(e).__name__)
         return {}, "Snowflake indisponible : fiabilité Fuel Sensor n.d. pour le moment."
     by_site: dict = {}
-    for sid, d, statut, val, aberr, first, last, refill in raw:
+    for sid, d, statut, val, aberr, first, last, refill, refill_l in raw:
         d = d.date() if isinstance(d, datetime) else d
         by_site.setdefault(sid, {})[d] = {"statut": statut, "valides": val, "aberrants": int(aberr or 0), "premier_l": _f(first),
-                                          "dernier_l": _f(last), "remplissage": bool(refill)}
-    return {(s, d): fms_reliability(by_site.get(s.upper(), {}), d) for s, d in pairs}, None
+                                          "dernier_l": _f(last), "remplissage": bool(refill), "refill_l": _f(refill_l)}
+    out = {(s, d): fms_reliability(by_site.get(s.upper(), {}), d) for s, d in pairs}
+    try:   # statut de fiabilité (contrôles cuve) : données en base ; une erreur ne bloque jamais le taux
+        caps, livs, jauges = _cert_inputs(sites, lo, hi)
+        seuil = fms_seuil_auto_pct()
+        for (s, d), v in out.items():
+            c = fms_certification(by_site.get(s.upper(), {}), d, v.get("fiabilite_pct"), caps.get(s.upper()),
+                                  livs.get(s.upper(), []), jauges.get(s.upper(), []), seuil)
+            if c:
+                v["certification"] = c
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Statut de fiabilité Fuel Sensor non calculé : %s", type(e).__name__)
+    return out, None
 
 
 # ── Relevé ENOC retenu : le plus récent du jour entre le gardien et les refuelings (règle validée le 30/11/2026) ─────────────
@@ -954,9 +1118,13 @@ def fms_final_retenable(fiab: dict, site: str, d: date | None, has_fms: bool, st
 def fms_retenable_auto(fiab: dict, site: str, d: date | None, has_fms: bool) -> tuple[bool, str | None]:
     """Mois sans fichier de clôture : niveau Fuel Sensor retenu si la fiabilité calculée du jour ≥ fms_seuil_auto_pct()
     (en attendant R-12)."""
-    pct = ((fiab.get((site, d)) or {}).get("fiabilite_pct")) if d else None
+    v = (fiab.get((site, d)) or {}) if d else {}
+    pct = v.get("fiabilite_pct")
     seuil = fms_seuil_auto_pct()
     if pct is not None and pct >= seuil:
+        cert, ok = v.get("certification"), cert_statuts_retenus()
+        if cert and ok is not None and cert.get("code") not in ok:   # statut de fiabilité (contrôles cuve, 16/12/2026)
+            return False, f"Fuel Sensor écarté : statut de fiabilité « {cert.get('libelle')} » ({cert.get('pourquoi')})"
         return True, None
     if not has_fms:
         return False, None
@@ -3228,8 +3396,10 @@ def _fiab_fields(fiab: dict, site: str, d: date | None) -> dict:
     """Champs « fiabilité Fuel Sensor » d'un bloc de stock (fms_fiabilite_pct + détail) ; pas encore lue / pas de date : None."""
     v = fiab.get((site, d)) if d else None
     if v is None:
-        return {"fms_fiabilite_pct": None, "fms_fiabilite": {"fiabilite_motif": "date de relevé absente" if not d else "lecture FMS en cours"}}
-    return {"fms_fiabilite_pct": v.get("fiabilite_pct"), "fms_fiabilite": v}
+        return {"fms_fiabilite_pct": None, "fms_certification": None,
+                "fms_fiabilite": {"fiabilite_motif": "date de relevé absente" if not d else "lecture FMS en cours"}}
+    return {"fms_fiabilite_pct": v.get("fiabilite_pct"), "fms_fiabilite": v,
+            "fms_certification": (v.get("certification") or {}).get("libelle")}
 
 
 # Correctif 2 (compteur figé) : heures d'une source incohérentes avec l'énergie produite par le GE quand
