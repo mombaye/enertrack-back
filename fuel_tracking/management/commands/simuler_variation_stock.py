@@ -43,6 +43,9 @@ ETAPES = [
     ("E15 Sans les tickets validés non clôturés (ancienne règle : seuls les tickets clôturés sont des livraisons)",
      {"FUEL_ENOC_VALIDEES_COMPTEES": False}),
     ("E16 Tickets validés non clôturés comptés + F", {"FUEL_ENOC_VALIDEES_COMPTEES": True, "FUEL_FMS_INCOHERENT_ECARTE": True}),
+    ("E17 Relevé de fin cherché du J−30 au J+10 autour de la fin du mois (au lieu de J−15 / J+5)", {"FUEL_PARAM_END_WINDOW": (-30, 10)}),
+    ("E18 E17 + Fuel Sensor à 70 % de fiabilité", {"FUEL_PARAM_END_WINDOW": (-30, 10), "FUEL_FMS_FINAL_REGLE": "CALCUL",
+                                                   "FUEL_FMS_SEUIL_AUTO_PCT": 70}),
 ]
 
 
