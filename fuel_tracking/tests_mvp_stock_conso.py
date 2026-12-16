@@ -1280,6 +1280,59 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         self.assertIn("du 15/11/2026 au 01/12/2026", f["retenue_motif"])
         self.assertEqual(r["ravitaillement"]["date_finale_source"], "CALCULEE")
 
+    def _ticket(self, n, when, fam="TOTAL_CARD", statut="validated", avant=None, appr=None, apres=None, done=False, qte=None):
+        from fuel_tracking.models import FuelEnocMovement as EM, FuelEnocQualifiedMovement as EQ
+
+        t = timezone.make_aware(when)
+        return EQ.objects.create(enoc_movement=EM.objects.create(source_id=f"FM{n}"), enoc_reference=f"FUEL-FM{n}", site_id_resolved="DKR_0001",
+                                 type_family=fam, raw_status=statut, requested_at=t, approved_at=t,
+                                 approved_quantity_l=None if appr is None else Decimal(appr),
+                                 tank_level_before_l=None if avant is None else Decimal(avant),
+                                 tank_level_after_l=None if apres is None else Decimal(apres),
+                                 actual_operation_at=t if done else None, accounting_at=t if done else None,
+                                 actual_quantity_l=None if qte is None else Decimal(qte), integrated_quantity_l=None if qte is None else Decimal(qte),
+                                 integration_status="INTEGRE" if done else "NON_INTEGRABLE",
+                                 non_integration_cause=None if done else "DEMANDE_NON_EXECUTEE")
+
+    @override_settings(FUEL_PARAM_END_WINDOW=(-15, 5))
+    def test_methode_fuel_manager_stock_de_fin(self):
+        """16/12/2026 — algorithme du Fuel Manager (Export ENOC v16122026 v2, onglet TCD) : dernier jour de ticket ENOC créé dans la
+        fenêtre (tous statuts et types, tickets du jour additionnés) ; niveau après, sinon niveau avant + quantité approuvée (0 L
+        avant accepté) ; il passe devant un relevé plus proche du 30/11. Les tickets du jour sont ajoutés aux entrées."""
+        from datetime import date
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        self._ticket(1, datetime(2026, 11, 25, 10), avant=50, appr=200)
+        self._ticket(2, datetime(2026, 12, 3, 9), fam="PONCTION", statut="done", avant=300, appr=100, apres=0)
+        self._ticket(3, datetime(2026, 12, 3, 15), statut="rejected", avant=10, appr=50)
+        self._ticket(4, datetime(2026, 12, 7, 9), avant=1, appr=1)                       # J+7 : hors fenêtre
+        r = self._nov_final(guard_days=[(date(2026, 11, 30), 510)])
+        f = r["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-12-03", 460.0, S.SRC_REFUEL))   # 310 + 150, pas le 510 du 30/11
+        x = f["releve_enoc"]["releve"]
+        self.assertEqual((x["type"], x["calcul"], x["avant_l"], x["approuve_l"]), ("fm", "niveau avant + quantité approuvée", 310.0, 150.0))
+        rv = r["ravitaillement"]
+        self.assertEqual(sorted(c["delta_l"] for c in rv["corrections_refueling"]), [50.0, 100.0])   # tickets du 03/12 ajoutés
+        self.assertTrue(r["stock"]["date_final_fm"])
+        # cuve vide déclarée (0 L avant) + approuvé : accepté
+        from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
+
+        EQ.objects.filter(enoc_reference__in=["FUEL-FM2", "FUEL-FM3"]).delete()
+        self._ticket(5, datetime(2026, 11, 28, 8), avant=0, appr=200)
+        f = self._nov_final()["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"]), ("2026-11-28", 200.0))
+        # niveau après mesuré : retenu ; livraison du jour (Carte Total, non comptée) ajoutée pour sa quantité réelle
+        self._ticket(6, datetime(2026, 11, 29, 8), avant=100, appr=300, apres=390, done=True, qte=290)
+        r = self._nov_final()
+        self.assertEqual((r["stock_final_sources"]["date"], r["stock_final_sources"]["retenue_l"]), ("2026-11-29", 390.0))
+        self.assertEqual([c["delta_l"] for c in r["ravitaillement"]["corrections_refueling"]], [290.0])
+        # méthode désactivée : ancienne règle (relevé le plus proche du 30/11)
+        with override_settings(FUEL_ENOC_METHODE_FM=False):
+            r = self._nov_final(guard_days=[(date(2026, 11, 30), 510)])
+        self.assertEqual((r["stock_final_sources"]["date"], r["stock_final_sources"]["retenue_l"]), ("2026-11-30", 510.0))
+        self.assertNotIn("date_final_fm", r["stock"])
+
     def test_r08_fenetre_par_defaut_jusqu_a_j_plus_5(self):
         """14/12/2026 : fenêtre par défaut portée à J+5 (relevés faits début décembre). Le plus proche du 30/11 reste prioritaire ;
         au-delà du 05/12 : hors fenêtre."""

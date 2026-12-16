@@ -791,13 +791,40 @@ def _releve_valable(x: dict) -> bool:
     t = x.get("type")
     if x.get("litres") is None:
         return x.get("compteur") is not None
-    if t in ("gardien", "gardien_fichier", "gardien_fichier_estime", "apres"):
+    if t in ("gardien", "gardien_fichier", "gardien_fichier_estime", "apres", "fm"):
         return True
     if x.get("cloture"):
         return t == "apres_estime" and bool(x.get("avant_plus_livre")) and enoc_avant_plus_livre()
     if t == "avant":
         return x.get("approuve_l") is not None
     return t == "apres_estime"
+
+
+def _fm_double_count(rv: dict, x: dict, counted: dict) -> list:
+    """Stock de fin = relevé « fm » (méthode du Fuel Manager) : les tickets de ce jour sont compris dans le stock de fin.
+      - calculé « niveau avant + quantité approuvée » : la quantité approuvée de chaque ticket du jour pas encore comptée est
+        ajoutée aux entrées (tous types et statuts, comme le calcul du stock : la variation repose alors sur le niveau avant) ;
+      - « niveau après » mesuré : seules les livraisons Carte Total / Camion non rejetées pas encore comptées sont ajoutées
+        (quantité réelle, sinon approuvée)."""
+    corr = []
+    avant_plus = x.get("calcul") != "niveau après"
+    for m in x.get("mouvements") or []:
+        if counted.get(m.get("id")) is not None:
+            continue
+        refuel = m.get("famille") in REFUEL_FAMILIES and str(m.get("statut") or "").lower() not in REFUEL_REJECTED
+        if not avant_plus and not refuel:
+            continue
+        q = m.get("approuve_l") if avant_plus else m.get("quantite_l")
+        if not q:
+            continue
+        key = "carte_total_l" if m.get("famille") == "TOTAL_CARD" else "eydon_l"
+        if rv.get(key) is None:
+            continue
+        rv[key] = round(rv[key] + q, 3)
+        corr.append({"colonne": key, "ref": m.get("ref"), "delta_l": q, "releve": "final",
+                     "motif": f"{m.get('ref')} : {q:g} L compris dans le stock final (méthode du Fuel Manager, {x.get('calcul')}) : "
+                              "ajouté aux entrées de la période"})
+    return corr
 
 
 def refuel_double_count(r: dict, counted: dict) -> None:
@@ -814,6 +841,9 @@ def refuel_double_count(r: dict, counted: dict) -> None:
                 and b.get("retenue_l") is not None and x.get("litres") is not None and b.get("retenue_l") != x.get("litres")):
             # ticket non clôturé retenu comme niveau avant + quantité approuvée (règle du 05/12/2026) : comme une estimation
             x.update(type="apres_estime", quantite_l=x["approuve_l"])
+        if quand == "final" and b.get("source") == SRC_REFUEL and x.get("type") == "fm":
+            corr += _fm_double_count(rv, x, counted)
+            continue
         if b.get("source") != SRC_REFUEL or x.get("type") not in ("apres", "apres_estime"):
             continue
         key = "carte_total_l" if x.get("famille") == "TOTAL_CARD" else "eydon_l"
@@ -934,12 +964,63 @@ def fms_retenable_auto(fiab: dict, site: str, d: date | None, has_fms: bool) -> 
     return False, f"Fuel Sensor écarté : {raison} (règle automatique du 10/12/2026)"
 
 
+def enoc_methode_fm() -> bool:
+    """Méthode du Fuel Manager pour le stock de fin ENOC (16/12/2026, voir fm_final_readings). Défaut : oui."""
+    from django.conf import settings
+    return bool(getattr(settings, "FUEL_ENOC_METHODE_FM", True))
+
+
+def fm_final_readings(rows: list[dict], lines: dict) -> dict:
+    """Stock de fin ENOC selon l'algorithme demandé par le Fuel Manager (fichier « Export ENOC v16122026 v2 », onglet TCD) :
+      - tickets ENOC créés dans la fenêtre FUEL_PARAM_END_WINDOW autour du dernier jour du mois, TOUS statuts (validée, terminée,
+        rejetée) et TOUS types (Carte Total, Camion, Ponction) ;
+      - par site, le DERNIER jour (date de création) qui a un ticket ; plusieurs tickets ce jour-là : niveaux et quantités additionnés ;
+      - stock de fin = niveau après ; s'il vaut 0 (ou est vide) : niveau avant + quantité approuvée (vides comptés 0).
+    Seulement pour les lignes au relevé de fin automatique (R-08, mois sans fichier de clôture). Renvoie site → relevé « fm »."""
+    from django.utils import timezone
+
+    from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
+
+    cibles = {r["site_id"]: _end_target(r) for r in rows if _final_auto(r, lines) and _end_target(r)}
+    if not cibles:
+        return {}
+    a, b = end_window()
+    tz = timezone.get_current_timezone()
+    lo = timezone.make_aware(datetime.combine(min(cibles.values()) + timedelta(days=a), datetime.min.time()), tz)
+    hi = timezone.make_aware(datetime.combine(max(cibles.values()) + timedelta(days=b + 1), datetime.min.time()), tz)
+    jours: dict = {}
+    for m in (EQ.objects.filter(site_id_resolved__in=list(cibles), requested_at__gte=lo, requested_at__lt=hi)
+              .values("id", "site_id_resolved", "enoc_reference", "type_family", "raw_status", "requested_at", "actual_operation_at",
+                      "approved_quantity_l", "actual_quantity_l", "tank_level_before_l", "tank_level_after_l")):
+        sid, d = m["site_id_resolved"], timezone.localtime(m["requested_at"], tz).date()
+        D = cibles[sid]
+        if D + timedelta(days=a) <= d <= D + timedelta(days=b):
+            jours.setdefault(sid, {}).setdefault(d, []).append(m)
+    out = {}
+    for sid, par in jours.items():
+        d = max(par)
+        ms = sorted(par[d], key=lambda m: m["requested_at"])
+        som = lambda k: sum(float(m[k] or 0) for m in ms)  # noqa: E731
+        avant, appr, apres = som("tank_level_before_l"), som("approved_quantity_l"), som("tank_level_after_l")
+        out[sid] = {"type": "fm", "jour": d, "heure": timezone.localtime(ms[-1]["requested_at"], tz).isoformat(timespec="minutes"),
+                    "litres": round(apres if apres != 0 else avant + appr, 3), "avant_l": avant, "approuve_l": appr, "apres_l": apres,
+                    "calcul": "niveau après" if apres != 0 else "niveau avant + quantité approuvée",
+                    "ref": ", ".join(m["enoc_reference"] or "?" for m in ms), "famille": ms[-1]["type_family"],
+                    "mouvements": [{"id": m["id"], "ref": m["enoc_reference"], "famille": m["type_family"], "statut": m["raw_status"],
+                                    "approuve_l": float(m["approved_quantity_l"] or 0),
+                                    "quantite_l": float(m["actual_quantity_l"] if m["actual_quantity_l"] is not None
+                                                        else m["approved_quantity_l"] or 0)} for m in ms]}
+    return out
+
+
 def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, gfiles: dict, sf: dict, fiab: dict,
                     caps: dict | None = None, statuts: dict | None = None) -> None:
     """R-08 (spec v1.2) : relevé de fin = relevé admis (Fuel Sensor fiable, relevé ENOC : gardien, refueling, sociétés de
     gardiennage) le plus proche du dernier jour du mois dans PARAM_END_WINDOW ; à distance égale, celui du mois. Sa date devient
     la Date de Relevé Finale (toute la ligne est lue sur cette période). Aucun relevé : dernier jour du mois, stock final n.d.
-    La date du bilan est gardée dans stock.date_final_bilan."""
+    La date du bilan est gardée dans stock.date_final_bilan. Méthode du Fuel Manager (enoc_methode_fm, 16/12/2026) : le dernier jour
+    de ticket ENOC de la fenêtre passe devant (fm_final_readings)."""
+    fm_all = fm_final_readings(rows, lines) if enoc_methode_fm() else {}
     for r in rows:
         if not _final_auto(r, lines):
             continue
@@ -959,7 +1040,17 @@ def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, 
             return v is not None and stock_plausible(v, cap)[0]
 
         d0 = _day(st.get("date_initial"))
-        x = next((x for x in _final_window(r, lines) if (d0 is None or x > d0) and (fms_ok(x) or enoc_ok(x))), None)
+        fm = (fm_all or {}).get(sid)
+        st.pop("date_final_fm", None)
+        if fm and (d0 is None or fm["jour"] > d0) and stock_plausible(fm["litres"], cap)[0]:
+            # méthode du Fuel Manager : dernier jour de ticket ENOC de la fenêtre ; son relevé remplace les relevés ENOC du jour
+            x = fm["jour"]
+            refuels[(sid, x)] = [fm]
+            guards.pop((sid, x), None)
+            gfiles.pop((sid, x), None)
+            st["date_final_fm"] = True
+        else:
+            x = next((x for x in _final_window(r, lines) if (d0 is None or x > d0) and (fms_ok(x) or enoc_ok(x))), None)
         st["date_final"] = (x or D).isoformat()
         st["date_final_sans_releve"] = x is None
         st.pop("date_final_decalee", None)
@@ -3085,7 +3176,8 @@ def _releve_detail(g: dict) -> dict | None:
         return None
     # « litres » (niveau lu) : nécessaire à refuel_double_count pour reconnaître un ticket non clôturé retenu comme niveau avant +
     # quantité approuvée (sans lui, la livraison comprise dans le stock final n'était jamais ajoutée aux entrées, 14/12/2026)
-    keep = ("type", "heure", "ref", "litres", "quantite_l", "famille", "mouvement", "cloture", "approuve_l", "importe")
+    keep = ("type", "heure", "ref", "litres", "quantite_l", "famille", "mouvement", "cloture", "approuve_l", "importe",
+            "avant_l", "apres_l", "calcul", "mouvements")
     return {"source": g.get("source"), "releve": {k: (g.get("releve") or {}).get(k) for k in keep} if g.get("releve") else None,
             "source_compteur": g.get("source_compteur"),
             "releve_compteur": {k: (g.get("releve_compteur") or {}).get(k) for k in keep} if g.get("releve_compteur") else None,
@@ -3318,7 +3410,7 @@ def enoc_litres_retenables(g: dict, terrain) -> tuple[float | None, str | None]:
     g = g or {}
     x = g.get("releve") or {}
     t = x.get("type")
-    if t in (None, "gardien", "gardien_fichier", "gardien_fichier_estime", "apres"):
+    if t in (None, "gardien", "gardien_fichier", "gardien_fichier_estime", "apres", "fm"):
         return g.get("litres"), None
     ref = x.get("ref") or ""
     cloture = bool(x.get("cloture")) or t == "apres" or (t == "apres_estime" and x.get("cloture"))

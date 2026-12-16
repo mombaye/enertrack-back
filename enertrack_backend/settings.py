@@ -563,6 +563,10 @@ FUEL_FMS_INCOHERENT_ECARTE = os.getenv("FUEL_FMS_INCOHERENT_ECARTE", "0").lower(
 # 16/12/2026 : à partir de FUEL_APP_STOCK_START, un ticket Carte Total / Camion validé mais jamais clôturé dans ENOC = livraison de la
 # quantité approuvée, à sa date de validation (même principe que l'extraction ENOC). 0 = désactivé.
 FUEL_ENOC_VALIDEES_COMPTEES = os.getenv("FUEL_ENOC_VALIDEES_COMPTEES", "1").lower() in ("1", "true", "yes", "on")
+# 16/12/2026 — méthode du Fuel Manager (fichier « Export ENOC v16122026 v2 », onglet TCD) pour le stock de fin ENOC des mois sans
+# fichier de clôture : dernier jour de ticket ENOC (date de création) dans FUEL_PARAM_END_WINDOW, tous statuts et types ; niveau après,
+# s'il vaut 0 : niveau avant + quantité approuvée (tickets du jour additionnés). 0 = ancienne règle (relevé le plus proche, 05/12).
+FUEL_ENOC_METHODE_FM = os.getenv("FUEL_ENOC_METHODE_FM", "1").lower() in ("1", "true", "yes", "on")
 # Option (à valider après simulation, 16/12/2026) : ticket validé non clôturé écarté s'il y a une livraison clôturée (intégrée) sur
 # le même site à ±N jours de sa validation (probable doublon de la même opération). 0 = désactivée.
 FUEL_ENOC_VALIDEES_DOUBLON_JOURS = int(os.getenv("FUEL_ENOC_VALIDEES_DOUBLON_JOURS", "0"))

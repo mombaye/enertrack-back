@@ -48,6 +48,7 @@ ETAPES = [
                                                    "FUEL_FMS_SEUIL_AUTO_PCT": 70}),
     ("E19 Tickets validés non clôturés écartés si une livraison clôturée existe à ±5 j (doublons)", {"FUEL_ENOC_VALIDEES_DOUBLON_JOURS": 5}),
     ("E20 E19 + relevé de fin du J−30 au J+10", {"FUEL_ENOC_VALIDEES_DOUBLON_JOURS": 5, "FUEL_PARAM_END_WINDOW": (-30, 10)}),
+    ("E21 Sans la méthode du Fuel Manager (ancienne règle du stock de fin ENOC)", {"FUEL_ENOC_METHODE_FM": False}),
 ]
 
 
@@ -127,6 +128,11 @@ def resume(titre, rows):
         print(f"  Stock de fin n.d. : {len(nd)} sites — pourquoi :")
         for m, n in Counter(pourquoi(b) for b in nd).most_common(8):
             print(f"    {n:5d}  {m}")
+    fm = [r for r in rows if (r.get("stock") or {}).get("date_final_fm")]
+    if fm:
+        calc = Counter(((r.get("stock_final_sources") or {}).get("releve_enoc") or {}).get("releve", {}).get("calcul")
+                       for r in fm if (r.get("stock_final_sources") or {}).get("source") == S.SRC_REFUEL)
+        print(f"  Méthode du Fuel Manager : stock de fin pris au dernier ticket ENOC pour {len(fm)} sites ({dict(calc)})")
     dbl = [r.get("ravitaillement") or {} for r in rows]
     dbl = [x for x in dbl if x.get("validees_doublons_refs")]
     if dbl:
