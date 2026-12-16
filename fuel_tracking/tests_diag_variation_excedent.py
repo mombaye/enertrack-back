@@ -16,3 +16,4 @@ class AnalyserTests(SimpleTestCase):
         self.assertEqual(x["classe"], {"A": D.VALIDEES, "B": D.PARTIEL, "C": D.AUTRE})
         self.assertEqual((x["excedent_l"], x["sites_excedent"], x["excedent_couvert_validees_l"]), (650, 3, 300))
         self.assertEqual(D.analyser([])["pct"], None)
+        self.assertEqual(D.analyser([s("Z", 0, 50)])["classe"], {"Z": D.THEO_ZERO})   # théorique 0 : jamais de division

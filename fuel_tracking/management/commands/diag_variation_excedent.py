@@ -24,6 +24,7 @@ VALIDEES = "excédent couvert par des tickets validés non clôturés (quantité
 DOUBLON = "dont doublon probable d'une livraison clôturée"
 AUTRE = "aucun ticket validé : conso théorique sous-estimée ou relevé de début / fin à vérifier"
 PARTIEL = "tickets validés, mais l'excédent les dépasse : cause mixte"
+THEO_ZERO = "conso théorique = 0 L alors que le stock a baissé (temps de marche ou puissance à 0 ?)"
 
 
 def analyser(sites: list[dict]) -> dict:
@@ -36,7 +37,9 @@ def analyser(sites: list[dict]) -> dict:
     classe = {}
     for s in exc:
         e = s["var"] - s["theo"]
-        if s["validees"] <= 0:
+        if s["theo"] <= 0:
+            classe[s["site"]] = THEO_ZERO
+        elif s["validees"] <= 0:
             classe[s["site"]] = AUTRE
         elif e <= s["validees"] + 1e-6:
             classe[s["site"]] = VALIDEES
@@ -50,7 +53,7 @@ def analyser(sites: list[dict]) -> dict:
         "excedent_l": sum(s["var"] - s["theo"] for s in exc), "sites_excedent": len(exc),
         "excedent_couvert_validees_l": sum(min(s["var"] - s["theo"], s["validees"]) for s in exc),
         "classe": classe,
-        "mediane": statistics.median([s["var"] / s["theo"] for s in sites if s["theo"] > 0]) if sites else None,
+        "mediane": statistics.median(rs) if (rs := [s["var"] / s["theo"] for s in sites if s["theo"] > 0]) else None,
     }
 
 
@@ -111,14 +114,16 @@ class Command(BaseCommand):
             rv, e = r.get("ravitaillement") or {}, r.get("estimation_theorique") or {}
             entrees = sum(float(rv.get(k) or 0) for k in ("eydon_l", "carte_total_l", "ajout_l")) - float(rv.get("retrait_l") or 0)
             n = lambda v: "n.d." if v is None else f(float(v))  # noqa: E731
-            return (f"{s['site']:10s} théo {n(s['theo']):>6} | var {n(s['var']):>6} ({s['var'] / s['theo']:.1f}×) | "
+            ratio = f"{s['var'] / s['theo']:.1f}×" if s["theo"] > 0 else "théo 0"
+            return (f"{s['site']:10s} théo {n(s['theo']):>6} | var {n(s['var']):>6} ({ratio}) | "
                     f"ini {n(ini.get('retenue_l'))} ({(ini.get('source') or 'n.d.')[:22]}) → fin {n(fin.get('retenue_l'))} "
                     f"({(fin.get('source') or 'n.d.')[:22]}) | entrées {f(entrees)} dont validées {f(s['validees'])}"
                     f"{' — doublon ? ' + ', '.join(s['refs']) if s['refs'] else ''} | théo : {e.get('conso_retenue_source') or 'n.d.'}, "
-                    f"{n(e.get('tm_retenu_h'))} h × CPH {e.get('cph_l_h') if e.get('cph_l_h') is not None else 'n.d.'} L/h")
+                    f"{n(e.get('tm_retenu_h'))} h ({e.get('tm_source') or 'source n.d.'}) × CPH "
+                    f"{e.get('cph_l_h') if e.get('cph_l_h') is not None else 'n.d.'} L/h")
 
         top = sorted((s for s in sites if s["var"] > s["theo"]), key=lambda s: s["theo"] - s["var"])[:o["top"]]
-        for c in (VALIDEES, PARTIEL, AUTRE):
+        for c in (VALIDEES, PARTIEL, THEO_ZERO, AUTRE):
             lst = [s for s in top if x["classe"].get(s["site"]) == c]
             if lst:
                 print(f"\n  {c} — sites qui pèsent le plus :")
