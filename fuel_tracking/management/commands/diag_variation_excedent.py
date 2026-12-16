@@ -27,6 +27,20 @@ PARTIEL = "tickets validés, mais l'excédent les dépasse : cause mixte"
 THEO_ZERO = "conso théorique = 0 L alors que le stock a baissé (temps de marche ou puissance à 0 ?)"
 
 
+def ventiler(sites: list[dict], cle: str) -> list[tuple]:
+    """Regroupe les sites cohérents par valeur de `cle` (ex. couple de sources début → fin) : [(valeur, nb, Σthéo, Σvar, %, médiane)],
+    du plus gros excédent au plus petit. % et médiane None si la théorique est nulle."""
+    g: dict = {}
+    for s in sites:
+        g.setdefault(s.get(cle) or "n.d.", []).append(s)
+    out = []
+    for k, lst in g.items():
+        t, v = sum(x["theo"] for x in lst), sum(x["var"] for x in lst)
+        rs = [x["var"] / x["theo"] for x in lst if x["theo"] > 0]
+        out.append((k, len(lst), t, v, round(100 * v / t, 1) if t else None, statistics.median(rs) if rs else None))
+    return sorted(out, key=lambda r: r[2] - r[3])
+
+
 def analyser(sites: list[dict]) -> dict:
     """sites : [{"site", "theo", "var", "validees", "doublons"}] (sites cohérents) → ratios globaux et classement de l'excédent."""
     st = sum(s["theo"] for s in sites)
@@ -89,7 +103,11 @@ class Command(BaseCommand):
                 continue
             rv = r.get("ravitaillement") or {}
             d = dbl.get(r["site_id"]) or {}
+            src = lambda b: (b.get("source") or "n.d.").split(" (")[0]  # noqa: E731
+            e = r.get("estimation_theorique") or {}
             s = {"site": r["site_id"], "theo": float(t), "var": float(v), "validees": float(rv.get("dont_validees_non_cloturees_l") or 0),
+                 "sources": f"{src(r.get('stock_initial_sources') or {})} → {src(r.get('stock_final_sources') or {})}",
+                 "tm": e.get("tm_source") or "n.d.",
                  "doublons": float(d.get("validees_doublons_ecartees_l") or 0), "refs": d.get("validees_doublons_refs") or []}
             sites.append(s)
             par[r["site_id"]] = r
@@ -108,6 +126,13 @@ class Command(BaseCommand):
         for c, n in Counter(x["classe"].values()).most_common():
             print(f"    {n:5d}  {c}")
 
+        for titre, cle in (("Par couple de sources du stock (début → fin)", "sources"), ("Par source du temps de marche GE", "tm")):
+            print(f"\n{titre} :")
+            print(f"    {'sites':>5}  {'Σ théo':>8}  {'Σ var':>8}  {'var/théo':>8}  {'médiane':>7}  valeur")
+            for k, nb, t, v, p, md in ventiler(sites, cle):
+                print(f"    {nb:5d}  {f(t):>8}  {f(v):>8}  {(str(p) + ' %') if p is not None else 'n.d.':>8}  "
+                      f"{f'{md:.2f}' if md is not None else 'n.d.':>7}  {k}")
+
         def detail(s):
             r = par[s["site"]]
             ini, fin = r.get("stock_initial_sources") or {}, r.get("stock_final_sources") or {}
@@ -120,7 +145,9 @@ class Command(BaseCommand):
                     f"({(fin.get('source') or 'n.d.')[:22]}) | entrées {f(entrees)} dont validées {f(s['validees'])}"
                     f"{' — doublon ? ' + ', '.join(s['refs']) if s['refs'] else ''} | théo : {e.get('conso_retenue_source') or 'n.d.'}, "
                     f"{n(e.get('tm_retenu_h'))} h ({e.get('tm_source') or 'source n.d.'}) × CPH "
-                    f"{e.get('cph_l_h') if e.get('cph_l_h') is not None else 'n.d.'} L/h")
+                    f"{e.get('cph_l_h') if e.get('cph_l_h') is not None else 'n.d.'} L/h"
+                    + (f" | visibilité : {vis}" if (vis := ", ".join(f"{k[3:-15]} {v:g} %" for k, v in e.items()
+                                                                    if k.endswith("_visibilite_pct") and v is not None)) else ""))
 
         top = sorted((s for s in sites if s["var"] > s["theo"]), key=lambda s: s["theo"] - s["var"])[:o["top"]]
         for c in (VALIDEES, PARTIEL, THEO_ZERO, AUTRE):

@@ -17,3 +17,10 @@ class AnalyserTests(SimpleTestCase):
         self.assertEqual((x["excedent_l"], x["sites_excedent"], x["excedent_couvert_validees_l"]), (650, 3, 300))
         self.assertEqual(D.analyser([])["pct"], None)
         self.assertEqual(D.analyser([s("Z", 0, 50)])["classe"], {"Z": D.THEO_ZERO})   # théorique 0 : jamais de division
+
+    def test_ventiler(self):
+        v = D.ventiler([{"theo": 100, "var": 300, "sources": "terrain → FMS"}, {"theo": 100, "var": 100, "sources": "FMS → FMS"},
+                        {"theo": 0, "var": 50, "sources": "terrain → FMS"}, {"theo": 0, "var": 10}], "sources")
+        self.assertEqual(v[0], ("terrain → FMS", 2, 100, 350, 350.0, 3.0))
+        self.assertEqual(v[-1], ("FMS → FMS", 1, 100, 100, 100.0, 1.0))
+        self.assertIn(("n.d.", 1, 0, 10, None, None), v)
