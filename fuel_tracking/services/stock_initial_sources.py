@@ -1131,6 +1131,22 @@ def ecarter_estime_incoherent(r: dict, seuil: str | None = None) -> None:
         r["analyse_variation"] = stock_vs_theoretical(r, seuil)
 
 
+def enoc_validees_depuis():
+    """Règle du 16/12/2026 (décision du user : « même principe que le fichier ENOC » pour novembre) : un ticket Carte Total / Camion
+    VALIDÉ mais jamais clôturé dans ENOC (pas d'opération saisie) compte comme livraison, pour sa quantité APPROUVÉE, à sa date
+    de validation — à partir de FUEL_APP_STOCK_START (novembre 2026 : premier mois sans fichier de clôture). Avant : jamais (les
+    mois de clôture ne changent pas). 11/2026 : 348 tickets, 51 990 L approuvés. Renvoie la date de début, ou None si la règle
+    est désactivée (FUEL_ENOC_VALIDEES_COMPTEES=0)."""
+    from django.conf import settings
+    if not getattr(settings, "FUEL_ENOC_VALIDEES_COMPTEES", True):
+        return None
+    debut = str(getattr(settings, "FUEL_APP_STOCK_START", None) or "")[:10]
+    try:
+        return date.fromisoformat(debut)
+    except ValueError:
+        return None   # pas de mois « application » configuré : règle sans objet
+
+
 def fms_incoherent_ecarte() -> bool:
     """Option F (proposée le 15/12/2026 après la comparaison octobre / novembre, à valider par le Fuel Manager) : comme l'option B,
     mais pour un stock retenu du Fuel Sensor : écarté quand il rend la variation négative au-delà de FUEL_ESTIME_TOLERANCE_L
@@ -1148,6 +1164,14 @@ def ecarter_fms_incoherent(r: dict, seuil: str | None = None) -> None:
     v = (r.get("analyse_variation") or {}).get("variation_l")
     tol = float(getattr(settings, "FUEL_ESTIME_TOLERANCE_L", 50))
     if v is None or v >= -tol:
+        return
+    # Seul cas visé : le stock a MONTÉ plus que les entrées ENOC (fin > début + entrées). Une variation négative due à une
+    # sortie (retrait, vol, vidange) ne met pas en cause le capteur.
+    ini = _f((r.get("stock_initial_sources") or {}).get("retenue_l"))
+    fin = _f((r.get("stock_final_sources") or {}).get("retenue_l"))
+    rv = r.get("ravitaillement") or {}
+    entrees = sum(_f(rv.get(k)) or 0 for k in ("eydon_l", "carte_total_l", "ajout_l"))
+    if ini is None or fin is None or fin - ini - entrees <= tol:
         return
     touche = False
     for bloc in ("stock_initial_sources", "stock_final_sources"):
@@ -1199,6 +1223,21 @@ def ravitaillement(rows: list[dict]) -> None:
                                              .values_list("pk", "site_id_resolved", "accounting_at", "actual_operation_at", "type_family",
                                                           "integrated_quantity_l")):
             add(sid, acc or real, "carte_total_l" if fam == "TOTAL_CARD" else "eydon_l", qty, pk)
+        # Tickets validés jamais clôturés (à partir de FUEL_APP_STOCK_START) → quantité approuvée, date de validation
+        depuis = enoc_validees_depuis()
+        if depuis:
+            for pk, sid, appr_at, fam, qty in (EQ.objects.filter(site_id_resolved__in=sites, integration_status="NON_INTEGRABLE",
+                                                                 approved_at__date__gte=depuis,
+                                                                 non_integration_cause="DEMANDE_NON_EXECUTEE",
+                                                                 raw_status__iexact="validated", approved_quantity_l__gt=0,
+                                                                 approved_at__isnull=False)
+                                               .exclude(type_family="PONCTION").exclude(type_family__isnull=True)
+                                               .values_list("pk", "site_id_resolved", "approved_at", "type_family", "approved_quantity_l")):
+                avant = tot[sid]["carte_total_l"] + tot[sid]["eydon_l"] if sid in tot else None
+                add(sid, appr_at, "carte_total_l" if fam == "TOTAL_CARD" else "eydon_l", qty, pk)
+                if avant is not None and tot[sid]["carte_total_l"] + tot[sid]["eydon_l"] > avant:
+                    tot[sid]["validees_l"] = tot[sid].get("validees_l", 0.0) + abs(float(qty))
+                    tot[sid]["validees_n"] = tot[sid].get("validees_n", 0) + 1
         # Ponctions (Ajout / Retrait), vols, vidanges : registre des mouvements ENOC retenus, jamais rejetés
         unbalanced = {b["transfer_id"] for b in check_transfer_balance()}
         faites = ponctions_faites_seulement()
@@ -1217,6 +1256,9 @@ def ravitaillement(rows: list[dict]) -> None:
         d0, d1 = (bounds[r["site_id"]][0].date(), bounds[r["site_id"]][1].date()) if t else (None, None)
         r["ravitaillement"] = {**({k: round(t[k], 3) for k in RAV_KEYS} if t else dict.fromkeys(RAV_KEYS)),
                                "nb_mouvements_enoc": t["n"] if t else None, "source": "ENOC" if t else None,
+                               # Part des entrées venant de tickets validés non clôturés (quantité approuvée)
+                               **({"dont_validees_non_cloturees_l": round(t["validees_l"], 3),
+                                   "nb_validees_non_cloturees": t["validees_n"]} if t and t.get("validees_n") else {}),
                                "debut": d0.isoformat() if d0 else None, "fin": d1.isoformat() if d1 else None,
                                # « Date de Relevé Finale » : ligne du fichier de clôture (mois avec fichier) ; à partir de
                                # FUEL_APP_STOCK_START, date du bilan (relevé, sinon date initiale + même nombre de jours, 08/12/2026)

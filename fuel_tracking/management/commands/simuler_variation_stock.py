@@ -40,6 +40,9 @@ ETAPES = [
     ("E13 P1 + P3 (validées par le Fuel Manager le 15/12/2026)", {"FUEL_ENOC_AVANT_PLUS_LIVRE": True, "FUEL_ENOC_CM_GEOMETRIQUE": True}),
     ("E14 F : stock du Fuel Sensor écarté s'il rend la variation négative (stock qui monte sans livraison)",
      {"FUEL_FMS_INCOHERENT_ECARTE": True}),
+    ("E15 Sans les tickets validés non clôturés (ancienne règle : seuls les tickets clôturés sont des livraisons)",
+     {"FUEL_ENOC_VALIDEES_COMPTEES": False}),
+    ("E16 Tickets validés non clôturés comptés + F", {"FUEL_ENOC_VALIDEES_COMPTEES": True, "FUEL_FMS_INCOHERENT_ECARTE": True}),
 ]
 
 
@@ -86,10 +89,16 @@ def resume(titre, rows):
             ini = (r.get("stock_initial_sources") or {}).get("retenue_l")
             print(f"    {r['site_id']:10} : {('n.d.' if ini is None else f'{float(ini):.0f}'):>6} / {ent:6.0f} / "
                   f"{float(b['fms_incoherent_ecarte_l']):6.0f} L")
+    g = [r["ravitaillement"] for r in rows if (r.get("ravitaillement") or {}).get("nb_validees_non_cloturees")]
+    if g:
+        print(f"  Entrées venant de tickets validés non clôturés (quantité approuvée) : {sum(x['nb_validees_non_cloturees'] for x in g)} "
+              f"tickets, {sum(x['dont_validees_non_cloturees_l'] for x in g):,.0f} L sur {len(g)} sites".replace(",", " "))
     avec_fs = [x for x in fin if x.get("fms_l") is not None]
     print(f"  Fuel Sensor : niveau lu à la date de fin pour {len(avec_fs)} sites, retenu pour "
           f"{sum(1 for x in fin if x.get('source') == S.SRC_FMS)} ; raisons d'écart :")
-    for m, n in Counter((x.get("fms_ecarte_motif") or "—").replace("Fuel Sensor écarté : ", "").split(" (règle")[0][:90]
+    for m, n in Counter((x.get("fms_ecarte_motif")
+                         or ("écarté par l'option F (stock qui monte sans livraison)" if x.get("fms_incoherent_ecarte_l") is not None
+                             else "—")).replace("Fuel Sensor écarté : ", "").split(" (règle")[0][:90]
                         for x in avec_fs if x.get("source") != S.SRC_FMS).most_common(4):
         print(f"    {n:5d}  {m}")
     print("  Principales raisons restantes du « non calculable » :")

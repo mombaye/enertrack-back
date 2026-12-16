@@ -1395,6 +1395,42 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
             S.ravitaillement(rows)
         self.assertEqual((rows[0]["ravitaillement"]["ajout_l"], rows[0]["ravitaillement"]["retrait_l"]), (0.0, 80.0))
 
+    def test_option_g_validee_non_cloturee_comptee(self):
+        """16/12/2026 : à partir de FUEL_APP_STOCK_START, ticket Carte Total / Camion validé mais jamais clôturé = livraison de la
+        quantité approuvée à la date de validation ; rejeté, en attente, ponction, hors période ou validé avant FUEL_APP_STOCK_START
+        (mois de clôture) : jamais compté. FUEL_ENOC_VALIDEES_COMPTEES=0 : ancienne règle."""
+        from unittest import mock
+
+        from fuel_tracking.models import FuelEnocMovement as EM, FuelEnocQualifiedMovement as EQ
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        rows, d0, _ = self._rav_rows()
+        tz = timezone.get_current_timezone()
+        inside = timezone.make_aware(datetime.combine(d0, datetime.min.time()) + timedelta(days=3), tz)
+        before = inside - timedelta(days=40)
+        for n, (fam, statut, appr, when) in enumerate([("TOTAL_CARD", "validated", 100, inside), ("TRUCK", "validated", 2000, inside),
+                                                         ("TOTAL_CARD", "rejected", 100, inside), ("TOTAL_CARD", "pending", 100, inside),
+                                                         ("PONCTION", "validated", 100, inside), ("TOTAL_CARD", "validated", 100, before)]):
+            EQ.objects.create(enoc_movement=EM.objects.create(source_id=f"G{n}"), type_family=fam, raw_status=statut,
+                              integration_status="NON_INTEGRABLE", non_integration_cause="DEMANDE_NON_EXECUTEE",
+                              site_id_resolved="DKR_0001", approved_at=when, approved_quantity_l=Decimal(appr))
+        debut = (inside - timedelta(days=1)).date().isoformat()
+        with mock.patch("fuel_tracking.services.stock_enoc.check_transfer_balance", return_value=[]):
+            with override_settings(FUEL_ENOC_VALIDEES_COMPTEES=False, FUEL_APP_STOCK_START=debut):
+                S.ravitaillement(rows)
+            x = rows[0]["ravitaillement"]
+            self.assertEqual((x["eydon_l"], x["carte_total_l"]), (750.0, 300.0))   # désactivé : rien de plus
+            self.assertNotIn("dont_validees_non_cloturees_l", x)
+            with override_settings(FUEL_APP_STOCK_START=(inside + timedelta(days=1)).date().isoformat()):
+                S.ravitaillement(rows)                                               # validés avant le début : mois de clôture
+            self.assertEqual((rows[0]["ravitaillement"]["eydon_l"], rows[0]["ravitaillement"]["carte_total_l"]), (750.0, 300.0))
+            with override_settings(FUEL_APP_STOCK_START=debut):
+                S.ravitaillement(rows)
+        x = rows[0]["ravitaillement"]
+        self.assertEqual((x["eydon_l"], x["carte_total_l"]), (2750.0, 400.0))
+        self.assertEqual((x["dont_validees_non_cloturees_l"], x["nb_validees_non_cloturees"]), (2100.0, 2))
+
     def test_option_a_ponction_comptee_une_fois_faite(self):
         """14/12/2026, option A (désactivée par défaut, décision du 15/12/2026) : une ponction seulement validée n'est ni un retrait ni un ajout ;
         faite (« done ») : comptée. Sans l'option : comptée dès la validation (règle retenue)."""

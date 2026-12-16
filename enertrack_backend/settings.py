@@ -560,6 +560,9 @@ FUEL_ENOC_CM_ECART_PLAQUE_MAX = float(os.getenv("FUEL_ENOC_CM_ECART_PLAQUE_MAX",
 # Option F (proposée le 15/12/2026, DÉSACTIVÉE, simulée en E14) : stock du Fuel Sensor écarté quand il rend la variation négative
 # au-delà de FUEL_ESTIME_TOLERANCE_L (même règle que l'option B pour les relevés estimés).
 FUEL_FMS_INCOHERENT_ECARTE = os.getenv("FUEL_FMS_INCOHERENT_ECARTE", "0").lower() in ("1", "true", "yes", "on")
+# 16/12/2026 : à partir de FUEL_APP_STOCK_START, un ticket Carte Total / Camion validé mais jamais clôturé dans ENOC = livraison de la
+# quantité approuvée, à sa date de validation (même principe que l'extraction ENOC). 0 = désactivé.
+FUEL_ENOC_VALIDEES_COMPTEES = os.getenv("FUEL_ENOC_VALIDEES_COMPTEES", "1").lower() in ("1", "true", "yes", "on")
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.
 FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS = int(os.getenv("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", "6"))

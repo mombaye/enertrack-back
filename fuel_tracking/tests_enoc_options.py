@@ -191,5 +191,26 @@ class OptionFTests(SimpleTestCase):
         S.ecarter_fms_incoherent(r)
         self.assertEqual(r["stock_final_sources"]["retenue_l"], 50.0)
 
+    def test_variation_negative_due_a_une_sortie_garde(self):
+        """STL_1607 (prod, 11/2026) : le Fuel Sensor BAISSE (1 117 → 459 L) ; la variation est négative à cause d'un retrait,
+        pas du capteur : le stock du Fuel Sensor est gardé."""
+        r = self.row(459.0)
+        r["stock_initial_sources"]["retenue_l"] = 1117.0
+        r["ravitaillement"]["retrait_l"] = 1160.0
+        r["analyse_variation"] = S.stock_vs_theoretical(r)
+        self.assertAlmostEqual(r["analyse_variation"]["variation_l"], -502.0)
+        S.ecarter_fms_incoherent(r)
+        self.assertEqual(r["stock_final_sources"]["retenue_l"], 459.0)
+
+    def test_montee_couverte_par_les_livraisons_garde(self):
+        """Le stock monte de 690 L mais 650 L ont été livrés : montée expliquée à la tolérance près, rien n'est écarté."""
+        r = self.row(791.0)
+        r["ravitaillement"]["eydon_l"] = 650.0
+        r["ravitaillement"]["retrait_l"] = 100.0
+        r["analyse_variation"] = S.stock_vs_theoretical(r)
+        self.assertLess(r["analyse_variation"]["variation_l"], -50)
+        S.ecarter_fms_incoherent(r)
+        self.assertEqual(r["stock_final_sources"]["retenue_l"], 791.0)
+
     def test_desactivee_par_defaut(self):
         self.assertFalse(S.fms_incoherent_ecarte())
