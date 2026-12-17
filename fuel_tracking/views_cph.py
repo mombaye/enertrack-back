@@ -93,6 +93,7 @@ def _reconciliation_dict(r: dict | None):
         "conso_stock_l": _f(r["conso_stock_l"]), "ecart_l": _f(r["ecart_l"]), "ecart_pct": _f(r["ecart_pct"], 2),
         "statut": r["statut"], "motifs": r["motifs"],
         "certification": r.get("certification"), "statut_ancien": r.get("statut_ancien"),
+        "source_comparaison": r.get("source_comparaison", "STOCK_CPH"),
     }
 
 
@@ -602,6 +603,10 @@ def _compute(request, with_daily: bool = True):
     fn = compute_period if with_daily else compute_period_summary
     rows = fn(start, end, country=request.query_params.get("country") or None,
               zone=request.query_params.get("zone") or None)
+    # Lot R3 § 3.3 : sur un mois entier, comparaison à la conso retenue de Suivis Consommations (période libre : inchangé)
+    from fuel_tracking.services.cph_conso_retenue import appliquer
+
+    request._cph_comparaison = appliquer(rows, start, end)
     return start, end, rows
 
 
@@ -661,6 +666,7 @@ class CphPeriodView(APIView):
         return Response({
             "start": start, "end": end, "days": (end - start).days + 1,
             "synthesis": synthesis, "perimetre_ge": perimetre_ge, "cible_verdict": cible,
+            "comparaison": getattr(request, "_cph_comparaison", None),
             "data": [_site_summary(r) for r in page_rows],
             "pagination": {"page": page, "limit": limit, "total": total, "totalPages": total_pages,
                            "hasNext": page < total_pages, "hasPrev": page > 1},
@@ -697,8 +703,12 @@ class CphSiteDetailView(APIView):
             return Response({"detail": str(e)}, status=400)
         if not rows:
             return Response({"detail": "Site absent du référentiel (inventaire Snowflake et fichiers Ops)."}, status=404)
+        from fuel_tracking.services.cph_conso_retenue import appliquer
+
+        comparaison = appliquer(rows, start, end)   # lot R3 § 3.3 : même base que le tableau
         r = rows[0]
         return Response({
+            "comparaison": comparaison,
             **_site_summary(r),
             "ac_reference": _ac_reference_dict(r["ac_reference"]),
             "batterie": E.BATTERIE_NON_INTEGREE,
