@@ -2127,3 +2127,68 @@ class FuelValidationAudit(models.Model):
 
     def delete(self, *args, **kwargs):
         raise ValueError("Journal d'audit immuable : aucune suppression.")
+
+
+class FuelCommandeCycle(models.Model):
+    """Lot R4 (addendum PO-1 § 4, 17/12/2026) : cycle de commande d'un mois, en 5 étapes (maquette du PO) — besoin calculé,
+    validation Ops, bon fournisseur (commande gelée), livraison, rapprochement. Chaque étape : statut, auteur, date.
+    Le fichier Ops importé (FuelSuiviCommandeSite) reste une RÉFÉRENCE (colonne « Réf. Ops ») jusqu'à la bascule."""
+
+    ETAPES = ("BESOIN", "VALIDATION_OPS", "BON_FOURNISSEUR", "LIVRAISON", "RAPPROCHEMENT")
+
+    mois = models.CharField(max_length=7, unique=True)   # YYYY-MM
+    etapes = models.JSONField(default=dict, blank=True, help_text="{etape: {statut: A_FAIRE|EN_COURS|FAIT, par, le, note}}")
+    gelee = models.BooleanField(default=False, help_text="Vrai après le bon fournisseur : quantités validées non modifiables.")
+    parametres = models.JSONField(default=dict, blank=True, help_text="Paramètres du calcul (marge, arrondi, mois d'historique…).")
+    justifications_typologie = models.JSONField(default=dict, blank=True)
+    calcule_le = models.DateTimeField(null=True, blank=True)
+    calcule_par = models.CharField(max_length=150, blank=True, default="")
+
+    class Meta:
+        db_table = "fuel_commande_cycle"
+        ordering = ["-mois"]
+
+    def __str__(self):
+        return f"Cycle de commande {self.mois}"
+
+
+class FuelCommandeLigne(models.Model):
+    """Une ligne par site du cycle : besoin calculé (§ 4.2), quantité validée, contrôles (§ 4.3), livré, écart."""
+
+    class Calcul(models.TextChoices):
+        CALCULE = "CALCULE", "Besoin calculé"
+        RELEVE_REQUIS = "RELEVE_REQUIS", "Relevé requis (stock inconnu ou de plus de 30 jours)"
+        ABERRANT = "ABERRANT", "Conso aberrante, exclue jusqu'à vérification"
+        SANS_HISTORIQUE = "SANS_HISTORIQUE", "Aucune conso retenue certifiée sur 3 mois"
+
+    cycle = models.ForeignKey(FuelCommandeCycle, on_delete=models.CASCADE, related_name="lignes")
+    site_id = models.CharField(max_length=64, db_index=True)
+    site_name = models.CharField(max_length=255, blank=True, default="")
+    statut_ge = models.CharField(max_length=16, blank=True, default="")
+    typologie = models.CharField(max_length=128, blank=True, default="")
+    statut_calcul = models.CharField(max_length=20, choices=Calcul.choices)
+    motif_calcul = models.CharField(max_length=255, blank=True, default="")
+    conso_3m_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    jours_couverts = models.IntegerField(null=True, blank=True)
+    mois_certifies = models.IntegerField(default=0)
+    conso_connue_3m_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True,
+                                            help_text="Conso retenue connue sur 3 mois, certifiée ou non (contrôle « commande sans conso »).")
+    conso_jour_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    stock_actuel_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    date_stock = models.DateField(null=True, blank=True)
+    capacite_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    marge_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    besoin_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    stock_final_estime_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    ref_ops_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    commande_m1_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    quantite_validee_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    controles = models.JSONField(default=list, blank=True, help_text="Contrôles levés : [{code, libelle, detail}]")
+    justification = models.TextField(blank=True, default="")
+    justifie_par = models.CharField(max_length=150, blank=True, default="")
+    justifie_le = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "fuel_commande_ligne"
+        ordering = ["site_id"]
+        constraints = [models.UniqueConstraint(fields=["cycle", "site_id"], name="uniq_fuel_commande_ligne")]

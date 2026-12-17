@@ -41,6 +41,8 @@ from fuel_tracking.views_stock import (
     TankDetailView,
     TankListView,
 )
+from fuel_tracking.views_commande_cycle import (CommandeBonView, CommandeCloturerView, CommandeCycleCalculerView, CommandeCycleView,
+                                                CommandeGelerView, CommandeLigneView, CommandeValiderOpsView)
 from fuel_tracking.views_comparison import ConsommationsExportView, ConsommationsPeriodesView, ConsommationsSanteView, ConsommationsSitesBoostesView, ConsommationsEvolutionView, ConsommationsValeursView, ConsommationsView, BilanMoisView
 from fuel_tracking.views_validation import (
     ValidationAuditView, ValidationExportView, ValidationForceView, ValidationLockView, ValidationParamsView, ValidationReplayView,
@@ -117,6 +119,13 @@ urlpatterns = [
     path("stock/imports/<int:pk>/relancer/", ImportBatchRelaunchView.as_view(), name="fuel-stock-import-relancer"),
     path("stock/gardiennage/", GuardScopeView.as_view(), name="fuel-stock-gardiennage"),
     path("stock/gardiennage/<int:pk>/cloturer/", GuardScopeCloseView.as_view(), name="fuel-stock-gardiennage-cloturer"),
+    path("commandes/cycle/", CommandeCycleView.as_view(), name="fuel-commande-cycle"),
+    path("commandes/cycle/calculer/", CommandeCycleCalculerView.as_view(), name="fuel-commande-cycle-calculer"),
+    path("commandes/cycle/lignes/<int:pk>/", CommandeLigneView.as_view(), name="fuel-commande-ligne"),
+    path("commandes/cycle/valider-ops/", CommandeValiderOpsView.as_view(), name="fuel-commande-valider-ops"),
+    path("commandes/cycle/geler/", CommandeGelerView.as_view(), name="fuel-commande-geler"),
+    path("commandes/cycle/bon/", CommandeBonView.as_view(), name="fuel-commande-bon"),
+    path("commandes/cycle/cloturer/", CommandeCloturerView.as_view(), name="fuel-commande-cloturer"),
     path("commandes/estimation/", FuelCommandeEstimationView.as_view(), name="fuel-commandes-estimation"),
     path("commandes/", FuelCommandeView.as_view(), name="fuel-commandes"),
 

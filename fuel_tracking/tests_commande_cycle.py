@@ -1,0 +1,127 @@
+"""Lot R4 (addendum PO-1 § 4) : besoin par site, garde-fous, contrôles, cycle en 5 étapes, critères A5 à A9."""
+from datetime import date, timedelta
+from decimal import Decimal
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from core.models import Site
+from fuel_tracking.services import commande_cycle as C
+
+P = C.PARAMS_DEFAUT
+J = date(2026, 12, 17)
+
+
+class BesoinTests(SimpleTestCase):
+    def test_besoin_arrondi_et_stock_final_positif(self):
+        b = C.besoin_site({"conso_3m_l": 900, "jours_couverts": 90}, {"stock_l": 100, "date": J, "capacite_l": 2000}, 31, P, None, J)
+        # 10 L/j × 31 = 310 + marge 46,5 − 100 = 256,5 → 300 L ; stock final = 100 + 300 − 310 = 90
+        self.assertEqual((b["statut_calcul"], b["besoin_l"], b["stock_final_estime_l"]), ("CALCULE", 300.0, 90.0))
+
+    def test_a5_releve_de_45_jours(self):
+        b = C.besoin_site({"conso_3m_l": 900, "jours_couverts": 90}, {"stock_l": 100, "date": J - timedelta(days=45)}, 31, P, None, J)
+        self.assertEqual((b["statut_calcul"], b["besoin_l"]), ("RELEVE_REQUIS", None))   # jamais supposé nul
+        self.assertIn("45 j", b["motif_calcul"])
+
+    def test_a6_conso_aberrante_exclue(self):
+        b = C.besoin_site({"conso_3m_l": 344.6 * 90, "jours_couverts": 90}, {"stock_l": 100, "date": J, "capacite_l": 3000}, 31, P, 60.0, J)
+        self.assertEqual((b["statut_calcul"], b["besoin_l"], b["stock_final_estime_l"]), ("ABERRANT", None, None))
+        b = C.besoin_site({"conso_3m_l": 900 * 90, "jours_couverts": 90}, {"stock_l": 100, "date": J, "capacite_l": 500}, 31, P, None, J)
+        self.assertEqual(b["statut_calcul"], "ABERRANT")   # plus que la cuve par jour
+
+    def test_stock_final_negatif_leve_une_erreur(self):
+        with mock.patch.object(C, "arrondir", return_value=0.0), self.assertRaises(C.CalculIncoherent):   # défaut simulé
+            C.besoin_site({"conso_3m_l": 900, "jours_couverts": 90}, {"stock_l": 0, "date": J}, 31, P, None, J)
+
+    def test_sans_historique_certifie(self):
+        self.assertEqual(C.besoin_site({}, {"stock_l": 1, "date": J}, 31, P, None, J)["statut_calcul"], "SANS_HISTORIQUE")
+
+    def test_controles(self):
+        codes = lambda *a: [c["code"] for c in C.controles_ligne(*a, P)]  # noqa: E731
+        self.assertEqual(codes(700, 0, None, 0, "GE_FIXE"), ["SANS_CONSO", "ECART_20"])   # ADABERE
+        self.assertEqual(codes(500, 450, 480, 1000, "GE_FIXE"), [])
+        self.assertEqual(codes(500, None, None, None, "SANS_GE"), ["SANS_GE_FIXE", "SANS_BESOIN"])
+        self.assertEqual(codes(500, 500, 300, 1000, "GE_FIXE"), ["ECART_20"])               # vs M-1
+        self.assertEqual(codes(0, None, None, 0, "SANS_GE"), [])
+
+    def test_typologie_et_rapprochement(self):
+        t = C.controles_typologie([{"typologie": "Hybrid Solar", "quantite_validee_l": 2570}], {"Hybrid Solar": 1000}, P)
+        self.assertEqual(t[0]["ecart_pct"], 157.0)
+        self.assertTrue(C.rapprochement(1000, 850, P)["ticket"])
+        self.assertFalse(C.rapprochement(1000, 950, P)["ticket"])
+        self.assertIsNone(C.rapprochement(1000, None, P)["ecart_l"])
+
+
+class CycleApiTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        U = get_user_model().objects
+        self.fm = U.create_user("fm", "f@x.sn", "p", role="analyst", role_fuel="FUEL_MANAGER")
+        self.edl = U.create_user("edl", "e@x.sn", "p", role="analyst", role_fuel="ENERGY_DESK_LOCAL")
+        self.sup = U.create_user("sup", "s@x.sn", "p", role="analyst", role_fuel="SUPPORT_REGIONAL")
+        for sid in ("ADABERE", "DKR_0001", "KLK_0670", "THS_0045"):
+            Site.objects.create(site_id=sid, name=sid, statut_ge="GE_FIXE", billing_typology="Outdoor")
+        from fuel_tracking.models import FuelSuiviCommandeSite
+
+        FuelSuiviCommandeSite.objects.create(month_year="2026-12", site_id="ADABERE", commande_avec_marge_l=Decimal("700"),
+                                             typologie_facturee="Outdoor")
+        self.c = APIClient()
+
+    def _calculer(self):
+        cert = {"ADABERE": {"conso_3m_l": 0.0, "jours_couverts": 90, "mois_certifies": 3},
+                "DKR_0001": {"conso_3m_l": 900.0, "jours_couverts": 90, "mois_certifies": 3},
+                "KLK_0670": {"conso_3m_l": 344.6 * 90, "jours_couverts": 90, "mois_certifies": 3},
+                "THS_0045": {"conso_3m_l": 900.0, "jours_couverts": 90, "mois_certifies": 3}}
+        connue = {k: v["conso_3m_l"] for k, v in cert.items()}
+        stocks = {"ADABERE": {"stock_l": 200.0, "date": J, "capacite_l": 2000.0}, "DKR_0001": {"stock_l": 100.0, "date": J, "capacite_l": 2000.0},
+                  "KLK_0670": {"stock_l": 100.0, "date": J, "capacite_l": 300.0},
+                  "THS_0045": {"stock_l": 100.0, "date": J - timedelta(days=45), "capacite_l": 2000.0}}
+        with mock.patch.object(C, "historique_certifie", return_value=(cert, connue)), mock.patch.object(C, "stocks_actuels", return_value=stocks), \
+                mock.patch("django.utils.timezone.localdate", return_value=J):
+            self.c.force_authenticate(self.fm)
+            r = self.c.post("/api/fuel-tracking/commandes/cycle/calculer/", {"mois": "2026-12"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_cycle_complet(self):
+        self._calculer()
+        with mock.patch("django.utils.timezone.localdate", return_value=J):
+            d = self.c.get("/api/fuel-tracking/commandes/cycle/").json()             # A8 : mois en cours par défaut
+        self.assertEqual(d["mois"], "2026-12")
+        L = {x["site_id"]: x for x in d["lignes"]}
+        self.assertEqual(L["THS_0045"]["statut_calcul"], "RELEVE_REQUIS")             # A5
+        self.assertEqual((L["KLK_0670"]["statut_calcul"], L["KLK_0670"]["stock_final_estime_l"]), ("ABERRANT", None))   # A6
+        self.assertEqual((L["ADABERE"]["quantite_validee_l"], L["ADABERE"]["bloquant"]), (700.0, True))
+        self.assertEqual(d["kpis"]["bouclage_l"], 0)
+        # A7 : validation Ops bloquée tant qu'ADABERE n'est pas justifié
+        r = self.c.post("/api/fuel-tracking/commandes/cycle/valider-ops/", {"mois": "2026-12"}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("ADABERE", r.json()["sites"])
+        self.assertEqual(self.c.post(f"/api/fuel-tracking/commandes/cycle/lignes/{L['ADABERE']['id']}/", {"quantite_l": 700}, format="json").status_code, 400)
+        r = self.c.post(f"/api/fuel-tracking/commandes/cycle/lignes/{L['ADABERE']['id']}/", {"quantite_l": 700, "justification": "GE réparé, reprise"}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/valider-ops/", {"mois": "2026-12"}, format="json").status_code, 200)
+        # étape 3 : gel ; la quantité n'est plus modifiable
+        self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/geler/", {"mois": "2026-12"}, format="json").status_code, 200)
+        self.assertEqual(self.c.post(f"/api/fuel-tracking/commandes/cycle/lignes/{L['ADABERE']['id']}/", {"quantite_l": 1, "justification": "x"}, format="json").status_code, 409)
+        self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/calculer/", {"mois": "2026-12"}, format="json").status_code, 400)
+        bon = self.c.get("/api/fuel-tracking/commandes/cycle/bon/?mois=2026-12")
+        self.assertIn("ADABERE;ADABERE;Outdoor;700", bon.content.decode())
+        # A9 : livraisons ENOC rapprochées ligne à ligne
+        with mock.patch.object(C, "livraisons_enoc", return_value={"ADABERE": 600.0}):
+            d = self.c.get("/api/fuel-tracking/commandes/cycle/?mois=2026-12").json()
+        L = {x["site_id"]: x for x in d["lignes"]}
+        self.assertEqual((L["ADABERE"]["livre_l"], L["ADABERE"]["ecart_l"], L["ADABERE"]["ticket"]), (600.0, -100.0, True))
+        # étape 5 : réservée à l'Energy Desk Manager local
+        self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/cloturer/", {"mois": "2026-12"}, format="json").status_code, 403)
+        self.c.force_authenticate(self.edl)
+        self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/cloturer/", {"mois": "2026-12"}, format="json").status_code, 200)
+
+    def test_support_regional_refuse(self):
+        self._calculer()
+        self.c.force_authenticate(self.sup)
+        self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/calculer/", {"mois": "2026-12"}, format="json").status_code, 403)
+        self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/valider-ops/", {"mois": "2026-12"}, format="json").status_code, 403)
