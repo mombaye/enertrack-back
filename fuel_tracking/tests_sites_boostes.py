@@ -93,6 +93,14 @@ class SitesBoostesTests(TestCase):
         self.assertEqual(par["PS_0001"]["boost"]["recu_l"], 220.0)
         self.assertTrue(par["PS_0001"]["correspondance"]["utilise"])
         self.assertIsNone(par["GE_0001"].get("boost"))
+        d = C.build(date(2026, 11, 1), date(2026, 11, 30), {"type_site": "booste"}, with_cph_quality=False)
+        self.assertEqual({r["site_id"].upper() for r in d["rows"]}, {"PS_0001", "GG_0001"})
+        self.assertEqual(d["facettes"]["types_site"]["booste"], 2)
+        self.assertEqual(d["facettes"]["types_site"]["sous_paliers"], {SB.SP_GG: 1, SB.SP_PS: 1})
+        d = C.build(date(2026, 11, 1), date(2026, 11, 30), {"type_site": SB.SP_PS}, with_cph_quality=False)
+        self.assertEqual([r["site_id"].upper() for r in d["rows"]], ["PS_0001"])
+        d = C.build(date(2026, 11, 1), date(2026, 11, 30), {"type_site": "habituel"}, with_cph_quality=False)
+        self.assertNotIn("PS_0001", {r["site_id"].upper() for r in d["rows"]})
         from fuel_tracking.services import stock_initial_sources as S
 
         en = {r["site_id"].upper(): r for r in S.enriched_copy(rows)}

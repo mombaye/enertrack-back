@@ -374,6 +374,13 @@ def _filter(rows: list[dict], p) -> list[dict]:
     eq(p.get("fabricant_ge"), lambda r: (r.get("ge") or {}).get("fabricant") or "AUCUN")
     eq(p.get("type_ge"), lambda r: (r.get("ge") or {}).get("type") or "AUCUN")
     eq(p.get("source_ge"), lambda r: (r.get("ge") or {}).get("source") or "AUCUN")
+    ts = (p.get("type_site") or "").strip()   # Type de site (17/12/2026) : sites sans GE boostés ou suivi habituel
+    if ts == "booste":
+        rows = [r for r in rows if r.get("boost")]
+    elif ts == "habituel":
+        rows = [r for r in rows if not r.get("boost")]
+    elif ts:
+        rows = [r for r in rows if (r.get("boost") or {}).get("sous_palier") == ts]
     ge = (p.get("avec_ge") or "").strip().lower()   # avec GE = le Type de GE s'affiche (décision du 25/11/2026)
     if ge in ("oui", "non"):
         rows = [r for r in rows if bool((r.get("ge") or {}).get("type")) == (ge == "oui")]
@@ -664,6 +671,10 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
     statut_counts = {}
     for r in _filter(rows, {**(params or {}), "statut_bilan": None}):
         statut_counts[r["stock"]["statut"]] = statut_counts.get(r["stock"]["statut"], 0) + 1
+    # nombre de sites par type de site avec les AUTRES filtres (liste déroulante « Type de site »)
+    from collections import Counter as _Counter
+
+    types_site = _Counter((r.get("boost") or {}).get("sous_palier") or "" for r in _filter(rows, {**(params or {}), "type_site": None}))
     rows = _filter(rows, params)
     order = (params.get("tri") or "site").strip()
     sev = {NON_CALCULABLE: 0, VARIATION_CALCULEE: 1, ESTIMATION: 2, PRET: 3, REFERENCE: 3, CERTIFIEE: 4}
@@ -705,6 +716,8 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
             "sources_stock": uniq(lambda r: r["stock"]["source_initial"]), "sources_runtime": uniq(lambda r: r["cph"]["runtime_source"]),
             "sources_puissance": uniq(lambda r: r["cph"]["power_source"]), "sources_target": uniq(lambda r: r["target"]["source"]),
             "fabricants_ge": uniq(lambda r: r["ge"]["fabricant"] or "AUCUN"), "types_ge": uniq(lambda r: r["ge"]["type"] or "AUCUN"),
+            "types_site": {"habituel": types_site.get("", 0), "booste": sum(n for k, n in types_site.items() if k),
+                           "sous_paliers": {k: n for k, n in sorted(types_site.items()) if k}},
             "sources_ge": uniq(lambda r: r["ge"]["source"] or "AUCUN"),
         },
         "seuils": {"couverture_instrumentee_min_pct": float(_cfg("FUEL_COMPARE_INSTR_MIN_COVERAGE_PCT", 80)), "tolerance_target_pct": TG.tolerance_pct(),
