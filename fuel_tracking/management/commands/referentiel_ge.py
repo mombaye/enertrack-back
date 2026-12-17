@@ -21,6 +21,9 @@ class Command(BaseCommand):
         self.stdout.write(f"  Statuts : {r['statuts']} ; non renseignés : {r['non_renseignes']}")
         self.stdout.write(f"  GE : {r['ge']} {r['ge_par_statut']}")
         self.stdout.write(f"  À corriger : {r['a_corriger']}")
+        if r.get("hors_gestion_des_sites"):
+            self.stdout.write(f"  Vus seulement par Stan / Snowflake / ENOC, absents de Gestion des sites (non listés) : "
+                              f"{r['hors_gestion_des_sites']}")
         if r["sources_absentes"]:
             self.stdout.write(self.style.WARNING(f"  Sources non lues : {', '.join(r['sources_absentes'])}"))
         par = {}

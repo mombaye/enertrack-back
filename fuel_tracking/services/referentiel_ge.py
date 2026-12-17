@@ -117,15 +117,17 @@ def decider(stan, base_ge: bool, sf_ge: bool, cloture_sans_ge: bool, base_palier
 # ── Lecture des sources ───────────────────────────────────────────────────────────────────────────────────────────────
 def _sources(mois: str) -> dict:
     from fuel_tracking.models import FuelConsommationMonthly as C
+    from fuel_tracking.views_bi import scope_q
 
     out, absentes = {}, []
     stan, conso = {}, {}
-    for sid, m, v in (C.objects.filter(month_year__lte=mois, facturation_avec_ge_fichier__isnull=False)
+    C = C.objects.filter(scope_q())   # Sénégal (ou pays vide) : les autres pays ne sont pas dans Gestion des sites
+    for sid, m, v in (C.filter(month_year__lte=mois, facturation_avec_ge_fichier__isnull=False)
                       .order_by("month_year").values_list("site_id", "month_year", "facturation_avec_ge_fichier")):
         stan[str(sid).upper()] = v           # ordre croissant : le dernier mois renseigné gagne
-    last = C.objects.filter(month_year__lte=mois).order_by("-month_year").values_list("month_year", flat=True).first()
+    last = C.filter(month_year__lte=mois).order_by("-month_year").values_list("month_year", flat=True).first()
     if last:
-        for r in C.objects.filter(month_year=last).values("site_id", "dg_count", "has_genset_snowflake", "has_genset_enoc", "nb_ge_enoc"):
+        for r in C.filter(month_year=last).values("site_id", "dg_count", "has_genset_snowflake", "has_genset_enoc", "nb_ge_enoc"):
             conso[str(r["site_id"]).upper()] = r
     out.update(stan=stan, conso=conso, conso_mois=last)
 
@@ -242,6 +244,7 @@ def calculer(mois: str | None = None, user: str = "", ecrire: bool = True) -> di
     now = timezone.now()
     issues: list[dict] = []
     statuts, ges_all, a_maj = {}, [], []
+    hors_gestion = 0
 
     def issue(code, site=None, detail=""):
         issues.append({"code": code, "libelle": CONTROLES[code], "site_id": site, "detail": detail})
@@ -254,8 +257,12 @@ def calculer(mois: str | None = None, user: str = "", ecrire: bool = True) -> di
                                      sid in src["boost"], dans_base=sid in src["base"])
         site = sites.get(sid)
         if site is None:
-            if st == GE_FIXE or sid in src["base"] or sid in src["stan"]:
-                issue("SITE_INCONNU", sid, f"vu dans : {source}")
+            # « À corriger » seulement si un fichier de Configuration (Base GE, clôture) cite le site : un site vu par le seul
+            # fichier Stan, Snowflake ou ENOC et absent de Gestion des sites est compté à part (prod du 17/12 : 4 342 lignes).
+            if sid in src["base"] or sid in src["cloture"]:
+                issue("SITE_INCONNU", sid, f"cité par {'la Base GE' if sid in src['base'] else 'la clôture'} ; statut déduit : {source}")
+            else:
+                hors_gestion += 1
             continue
         if site.statut_ge_manuel:
             st, source = site.statut_ge, f"Correction manuelle ({site.statut_ge_maj_par or 'n.d.'})"
@@ -306,7 +313,7 @@ def calculer(mois: str | None = None, user: str = "", ecrire: bool = True) -> di
               "ge_par_statut": {k: sum(1 for g in ges_all if g["statut_validation"] == k) for k in ("AUTO", "A_VALIDER", "VALIDE", "REJETE")},
               "a_corriger": len(issues), "sources_absentes": src["absentes"], "base_ge": src.get("base_fichier"),
               "mois_conso": src.get("conso_mois"), "calcule_le": now.isoformat(), "calcule_par": user or "calcul automatique",
-              "lignes_reprises": {k: len(v) for k, v in repris.items()}, "lignes_en_attente": _en_attente()}
+              "hors_gestion_des_sites": hors_gestion, "lignes_reprises": {k: len(v) for k, v in repris.items()}, "lignes_en_attente": _en_attente()}
     if not ecrire:
         return {**resume, "issues": issues}
     with transaction.atomic():

@@ -62,7 +62,7 @@ class CalculTests(TestCase):
                                                       inventory_kva=Decimal("30"), candidate_curve_ids=["OLY-GEP30"],
                                                       abaque_status="CANDIDAT_UNIQUE_A_VALIDER", match_status="A_VALIDER")
         self.src = sources(
-            stan={"DKR_0001": True, "BKL_0086": True},
+            stan={"DKR_0001": True, "BKL_0086": True, "ABJ_0001": True},   # ABJ_0001 : vu par Stan seul, hors Gestion des sites
             conso={"DKR_0001": {"dg_count": "2", "has_genset_snowflake": True, "has_genset_enoc": True, "nb_ge_enoc": 2},
                    "THS_0003": {"dg_count": None, "has_genset_snowflake": False, "has_genset_enoc": True, "nb_ge_enoc": 1}},
             base={"DKR_0001": {"ge": True, "palier": "Site facturé avec GE"}, "BKL_0086": {"ge": True},
@@ -91,7 +91,9 @@ class CalculTests(TestCase):
         self.assertIn(("GE_SEULEMENT_ENOC", "THS_0003"), codes)
         self.assertIn(("MULTI_GE_SANS_COURBE", "DKR_0001"), codes)
         self.assertIn(("REGION_ERRONEE", "KLK_0002"), codes)
-        self.assertIn(("SITE_INCONNU", "ZZZ_9999"), codes)
+        self.assertIn(("SITE_INCONNU", "ZZZ_9999"), codes)                    # cité par la Base GE
+        self.assertNotIn(("SITE_INCONNU", "ABJ_0001"), codes)                 # Stan seul : compté à part, pas listé
+        self.assertEqual(r["hors_gestion_des_sites"], 1)
         fusions = " ".join(i["detail"] for i in R.dernier_calcul()["issues"] if i["code"] == "VALEURS_A_FUSIONNER")
         self.assertIn("« Outdoor »", fusions)
         self.assertIn("#N/A", fusions)
