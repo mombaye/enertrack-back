@@ -18,7 +18,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from fuel_tracking.services.enoc_canonical import CAUSE_LABEL
-from fuel_tracking.views_cph import VALIDATOR_ROLES, IsCphValidator
+from fuel_tracking import droits_fuel as D
+from fuel_tracking.views_cph import IsCphValidator
 
 DEMAND_STATES = ("DEMANDE", "APPROUVEE")
 DECLARED_STATES = ("A_RAPPROCHER", "TERMINEE", "PREUVE_MANQUANTE", "QUANTITE_REELLE_MANQUANTE")
@@ -38,6 +39,14 @@ TOTALS = {
     "a_qualifier": ("Nature à qualifier (type inconnu)", Q(execution_state="NATURE_A_QUALIFIER")),
     "rejetes": ("Rejetés", Q(execution_state="REJETEE")),
 }
+
+def _peut_valider(user) -> bool:   # lot R7 : matrice des droits Fuel
+    return D.peut(user, D.VALIDER_QUANTITE)
+
+
+def _peut_importer(user) -> bool:
+    return D.peut(user, D.IMPORTER)
+
 
 
 def _f(v):
@@ -222,7 +231,7 @@ class EnocMovementListView(APIView):
         data = [row(q) for q in qs.order_by("-actual_operation_at", "-requested_at", "-id")[start:start + limit]]
         facets = enoc_facets()
         return Response({"data": data, "pagination": _pagination(page, limit, total), "totaux": totals, "facettes": facets,
-                         "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,
+                         "can_validate": _peut_valider(request.user),
                          "regles": [
                              "Truck validé : intégré si site identifié, quantité réellement introduite > 0 L et date réelle.",
                              "Carte Total validée : intégrée si site identifié, quantité déclarée > 0 L et date (réelle, sinon validation).",
@@ -252,7 +261,7 @@ class EnocMovementDetailView(APIView):
         return Response({**row(q), "sources_champs": q.field_sources, "contexte_rapprochement": reconciliation_context(q),
                          "brut": {"demande": raw.get("request"), "operation": raw.get("operation"),
                                   "operations": raw.get("operations")}, "historique": hist,
-                         "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES})
+                         "can_validate": _peut_valider(request.user)})
 
 
 class EnocMovementReconcileView(APIView):

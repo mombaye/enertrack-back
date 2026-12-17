@@ -10,3 +10,7 @@ class FuelTrackingConfig(AppConfig):
         from fuel_tracking.services import regle_certification
 
         regle_certification._connect()
+        # Matrice des droits Fuel (lot R7) : mode transition / strict recalculé à chaque modification d'un compte
+        from fuel_tracking import droits_fuel
+
+        droits_fuel._connect()

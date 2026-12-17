@@ -16,6 +16,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
     def get_token(cls, user):
         token = super().get_token(user)
         token["role"]     = user.role
+        token["role_fuel"] = user.role_fuel
         token["pays"]     = user.pays
         token["username"] = user.username
         token["email"]    = user.email
@@ -38,6 +39,7 @@ class UserSerializer(serializers.ModelSerializer):
             "first_name",
             "last_name",
             "role",
+            "role_fuel",
             "pays",
             "is_active",
             "date_joined",
@@ -59,7 +61,7 @@ class UserCreateSerializer(serializers.ModelSerializer):
         fields = [
             "username", "email",
             "first_name", "last_name",
-            "role", "pays",
+            "role", "role_fuel", "pays",
             "is_active",
             "password", "password2",
         ]
@@ -91,7 +93,7 @@ class UserUpdateSerializer(serializers.ModelSerializer):
         fields = [
             "username", "email",
             "first_name", "last_name",
-            "role", "pays",
+            "role", "role_fuel", "pays",
             "is_active",
             "password", "password2",
         ]

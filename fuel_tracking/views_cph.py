@@ -37,14 +37,24 @@ from fuel_tracking.services import cph_matching as M
 from fuel_tracking.services.cph_health import cph_health, freshness
 from fuel_tracking.services.cph_service import compute_period, compute_period_summary
 
-VALIDATOR_ROLES = {"admin", "manager"}
+from fuel_tracking import droits_fuel as D
+
+# Ancienne règle (rôles plateforme) : appliquée seulement pendant la transition du lot R7 (voir droits_fuel).
+VALIDATOR_ROLES = D.LEGACY_ROLES
 
 
 class IsCphValidator(BasePermission):
-    message = "Validation réservée aux rôles admin et manager."
+    """Validation d'une quantité (cuve, relevé, mouvement, classification ENOC) : matrice Fuel du lot R7."""
+    message = "Validation réservée au Fuel Manager et à l'Energy Desk Manager local (lot R7) ; un admin ne valide pas une quantité."
 
     def has_permission(self, request, view):
-        return bool(request.user and request.user.is_authenticated and getattr(request.user, "role", None) in VALIDATOR_ROLES)
+        return D.peut(request.user, D.VALIDER_QUANTITE)
+
+
+PeutValiderCph = D.permission(D.VALIDER_CPH)
+PeutImporter = D.permission(D.IMPORTER)
+PeutCertifier = D.permission(D.CERTIFIER)
+PeutCorrigerReferentiel = D.permission(D.CORRIGER_REFERENTIEL)
 
 
 def _f(v, places: int = 3):
@@ -581,7 +591,7 @@ def _meta(request=None) -> dict:
             "file_name": last_obs.file_name, "at": last_obs.uploaded_at,
             "rows_imported": last_obs.rows_imported, "rows_rejected": last_obs.rows_rejected,
         } if last_obs else None,
-        "can_validate": bool(request and getattr(request.user, "role", None) in VALIDATOR_ROLES),
+        "can_validate": bool(request and D.peut(request.user, D.VALIDER_CPH)),
         **{k: v for k, v in freshness().items() if k != "facts_last_date"},
     }
 
@@ -848,7 +858,7 @@ class CphObservationImportView(APIView):
 
 
 class CphAbaqueImportView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutValiderCph]
     parser_classes = [MultiPartParser]
 
     def post(self, request):
@@ -927,14 +937,14 @@ class CphReferentielView(APIView):
                 } for h in history.get(m.id, [])[:10]],
             })
         return Response({
-            "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,
+            "can_validate": D.peut(request.user, D.VALIDER_CPH),
             "curves": [curve_payload(c) for c in curves.values()],
             "mappings": mappings,
         })
 
 
 class CphMappingValidateView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutValiderCph]
 
     def post(self, request, pk):
         from fuel_tracking.models import CphCurve, CphInventoryMapping, CphMappingHistory
@@ -976,7 +986,7 @@ class CphMappingValidateView(APIView):
 
 class CphMappingUnvalidateView(APIView):
     """Rejet manuel : statut REJETE, l'automatique ne le réactive plus (une validation manuelle reste possible)."""
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutValiderCph]
 
     def post(self, request, pk):
         from fuel_tracking.models import CphInventoryMapping, CphMappingHistory
@@ -1004,7 +1014,7 @@ class CphMappingUnvalidateView(APIView):
 
 class CphMappingAutoMatchView(APIView):
     """Relance la correspondance automatique ; reset=true réévalue aussi les retraits manuels."""
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutValiderCph]
 
     def post(self, request):
         from fuel_tracking.models import CphCurve, CphInventoryMapping, CphMappingHistory
@@ -1018,7 +1028,7 @@ class CphMappingAutoMatchView(APIView):
 
 
 class CphCurveApproveView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutValiderCph]
     approve = True
 
     def post(self, request, curve_id):

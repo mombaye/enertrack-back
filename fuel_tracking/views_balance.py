@@ -21,7 +21,16 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from fuel_tracking.views_cph import VALIDATOR_ROLES, IsCphValidator
+from fuel_tracking import droits_fuel as D
+from fuel_tracking.views_cph import PeutCertifier, PeutImporter
+
+def _peut_valider(user) -> bool:   # lot R7 : matrice des droits Fuel
+    return D.peut(user, D.VALIDER_QUANTITE)
+
+
+def _peut_importer(user) -> bool:
+    return D.peut(user, D.IMPORTER)
+
 
 
 def _f(v):
@@ -179,7 +188,7 @@ class StockBalanceListView(APIView):
                 "sources": sorted(sources),
                 "causes": sorted({v for v in period.values_list("cause_principale", flat=True) if v}),
             },
-            "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,
+            "can_validate": _peut_valider(request.user),
             "formule": "conso_reelle = stock_initial + livraisons_truck + carte_total + transferts_entrants + rajouts "
                        "− transferts_sortants − retraits − vols − vidanges − stock_final",
             "seuils": __import__("fuel_tracking.services.stock_period_balance", fromlist=["cfg"]).cfg(),
@@ -204,7 +213,7 @@ class StockBalancePeriodsView(APIView):
 
 
 class StockBalanceComputeView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutImporter]
     parser_classes = [JSONParser]
 
     def post(self, request):
@@ -252,12 +261,12 @@ class StockBalanceDetailView(APIView):
             "priorite_valeurs": ["1. Litre directement déclaré", "2. cm converti, cuve validée avec plaque",
                                  "3. cm estimé, cuve géométrique sans plaque (ESTIMATION)", "4. cm estimé, cuve proposée à forte compatibilité (ESTIMATION)",
                                  "5. Aucun calcul si aucune cuve exploitable"],
-            "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,
+            "can_validate": _peut_valider(request.user),
         })
 
 
 class StockBalanceCertifyView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutCertifier]
     parser_classes = [JSONParser]
 
     def post(self, request, pk: int):

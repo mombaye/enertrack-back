@@ -20,7 +20,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from fuel_tracking.views_balance import parse_bound
-from fuel_tracking.views_cph import IsCphValidator
+from fuel_tracking.views_cph import PeutImporter
 
 
 def alert_codes(alertes) -> set:
@@ -50,7 +50,7 @@ def _paginate(rows, request, default=50):
 class ImportAnalyzeView(APIView):
     """Analyse sans import : feuilles, en-têtes, mapping documenté, couverture de sites propre au fichier."""
 
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutImporter]
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request):

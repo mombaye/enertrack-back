@@ -23,10 +23,11 @@ class Command(BaseCommand):
         self.stdout.write(f"  À corriger : {r['a_corriger']}")
         if r["sources_absentes"]:
             self.stdout.write(self.style.WARNING(f"  Sources non lues : {', '.join(r['sources_absentes'])}"))
+        par = {}
+        issues = r.get("issues") if o["dry_run"] else (R.dernier_calcul() or {}).get("issues")
+        for i in issues or []:
+            par[i["code"]] = par.get(i["code"], 0) + 1
+        for k, n in sorted(par.items(), key=lambda kv: -kv[1]):   # détail par contrôle, le plus fréquent d'abord
+            self.stdout.write(f"    {k} : {n}")
         if o["dry_run"]:
-            par = {}
-            for i in r.get("issues") or []:
-                par[i["code"]] = par.get(i["code"], 0) + 1
-            for k, n in sorted(par.items()):
-                self.stdout.write(f"    {k} : {n}")
             self.stdout.write(self.style.WARNING("Dry-run : rien n'a été écrit."))

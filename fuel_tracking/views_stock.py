@@ -30,7 +30,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from fuel_tracking.services import stock_registry as R
-from fuel_tracking.views_cph import VALIDATOR_ROLES, IsCphValidator
+from fuel_tracking import droits_fuel as D
+from fuel_tracking.views_cph import IsCphValidator, PeutImporter
 
 STALE_DAYS = 7
 FILL_CRITICAL = 15
@@ -54,6 +55,14 @@ ALERT_LABELS = {
 STATUT_LABELS = {"RETENU": "Stock retenu", "INDISPONIBLE": "Indisponible (action requise)", "AUCUNE_DONNEE": "Aucune donnée"}
 KPI_DENOMINATOR = "sites du référentiel Gestion des sites (périmètre du registre stock)"
 COUNTRY_LABELS = {"sen": "Sénégal", "civ": "Côte d'Ivoire", "cam": "Cameroun", "td": "Tchad", "bfa": "Burkina Faso"}
+
+def _peut_valider(user) -> bool:   # lot R7 : matrice des droits Fuel
+    return D.peut(user, D.VALIDER_QUANTITE)
+
+
+def _peut_importer(user) -> bool:
+    return D.peut(user, D.IMPORTER)
+
 
 
 def _f(v):
@@ -301,7 +310,7 @@ class StockRegistryView(APIView):
             "perimetre_ge": perimetre_ge,
             "alert_labels": ALERT_LABELS,
             "statut_labels": STATUT_LABELS,
-            "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,
+            "can_validate": _peut_valider(request.user),
             "regles": {
                 "tolerance_capacite_pct": R.tolerance_pct(),
                 "comparaison": "Loliforce / SCSS : même site, relevés en litres à moins de 48 h, capacité validée ; "
@@ -409,7 +418,7 @@ class StockRegistrySiteView(APIView):
                              "old_value": c.old_value, "new_value": c.new_value, "reason": c.reason,
                              "author": getattr(c.author, "username", None) or c.author_label, "created_at": c.created_at}
                             for c in corrections],
-            "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,
+            "can_validate": _peut_valider(request.user),
         })
 
 
@@ -561,7 +570,7 @@ class ImportBatchListView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def get_permissions(self):
-        return [IsCphValidator()] if self.request.method == "POST" else [IsAuthenticated()]
+        return [PeutImporter()] if self.request.method == "POST" else [IsAuthenticated()]
 
     def get(self, request):
         from fuel_tracking.models import FuelImportBatch
@@ -665,7 +674,7 @@ class ImportBatchRowsView(APIView):
 
 
 class ImportBatchRelaunchView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutImporter]
     parser_classes = [JSONParser, FormParser]
 
     def post(self, request, pk):
@@ -689,7 +698,7 @@ class GuardScopeView(APIView):
     parser_classes = [JSONParser]
 
     def get_permissions(self):
-        return [IsCphValidator()] if self.request.method == "POST" else [IsAuthenticated()]
+        return [PeutImporter()] if self.request.method == "POST" else [IsAuthenticated()]
 
     def get(self, request):
         from fuel_tracking.models import FuelGuardScope
@@ -730,7 +739,7 @@ class GuardScopeView(APIView):
 
 
 class GuardScopeCloseView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutImporter]
     parser_classes = [JSONParser]
 
     def post(self, request, pk):
@@ -763,7 +772,7 @@ class StockWorkQueueView(APIView):
         from fuel_tracking.services import stock_work_queue as W
 
         cat = request.query_params.get("categorie")
-        payload = {"can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES}
+        payload = {"can_validate": _peut_valider(request.user)}
         if not cat:
             return Response({**payload, "counters": W.counters()})
         try:
@@ -794,7 +803,7 @@ class EnocTypesView(APIView):
 
         return Response({"data": enoc_type_dictionary(),
                          "categories": [{"key": k, "label": v} for k, v in FuelEnocTypeMapping.Category.choices],
-                         "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,
+                         "can_validate": _peut_valider(request.user),
                          "regles": ["Une demande de livraison n'est jamais une livraison réelle.",
                                     "Carte Total : information de contrôle / preuve, jamais une livraison automatique.",
                                     "Type inconnu : file d'exceptions, jamais classé automatiquement comme mouvement réel.",
@@ -850,7 +859,7 @@ class ImportProcessIncomingView(APIView):
     """POST /api/fuel-tracking/stock/imports/traiter-dossier/ — traite IMMÉDIATEMENT les fichiers déposés dans incoming/* (au lieu d'attendre le cycle de 15 min).
     Réponse : un résultat par fichier traité (lot, statut, lignes acceptées/rejetées, période, motifs) + ce qui reste en attente. Idempotent (empreinte SHA-256)."""
 
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutImporter]
 
     def post(self, request):
         from pathlib import Path
@@ -967,7 +976,7 @@ class ClosingUploadView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     def get_permissions(self):
-        return [IsCphValidator()] if self.request.method == "POST" else [IsAuthenticated()]
+        return [PeutImporter()] if self.request.method == "POST" else [IsAuthenticated()]
 
     def get(self, request):
         from fuel_tracking.models import FuelImportBatch
@@ -975,7 +984,7 @@ class ClosingUploadView(APIView):
 
         batches = FuelImportBatch.objects.filter(source_type=SOURCE_TYPE).select_related("received_by").order_by("-received_at")[:10]
         return Response({"lots": [_closing_lot(b) for b in batches], "en_attente": pending_files(),
-                         "peut_envoyer": getattr(request.user, "role", None) in VALIDATOR_ROLES})
+                         "peut_envoyer": _peut_importer(request.user)})
 
     def post(self, request):
         from fuel_tracking.services import stock_import_pipeline as P
@@ -1021,7 +1030,7 @@ class ClosingUploadDetailView(APIView):
     supprime les stocks, mouvements, targets et lignes qu'il a créés, conserve le lot marqué « retiré » (qui, quand, quoi) et le
     fichier archivé, puis recalcule en arrière-plan les bilans des mois qu'il couvrait. Le fichier peut ensuite être réimporté.
     """
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutImporter]
     parser_classes = [JSONParser, FormParser]
 
     def delete(self, request, pk):

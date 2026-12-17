@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from fuel_tracking.services import referentiel_ge as R
-from fuel_tracking.views_cph import IsCphValidator
+from fuel_tracking.views_cph import PeutCorrigerReferentiel, PeutImporter
 
 
 def _ge(g) -> dict:
@@ -30,13 +30,24 @@ def _site(s) -> dict:
             "maj_le": s.statut_ge_maj_le, "maj_par": s.statut_ge_maj_par or None}
 
 
+class DroitsFuelView(APIView):
+    """GET /api/fuel-tracking/droits/ — rôle Fuel et actions permises à l'utilisateur connecté (lot R7). Le front n'affiche
+    que ce que le serveur acceptera ; le contrôle reste fait côté serveur (403)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking import droits_fuel as D
+
+        return Response(D.droits(request.user))
+
+
 class ReferentielGeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        from fuel_tracking.views_cph import VALIDATOR_ROLES
+        from fuel_tracking import droits_fuel as D
 
-        peut = getattr(request.user, "role", None) in VALIDATOR_ROLES
+        peut = D.peut(request.user, D.CORRIGER_REFERENTIEL)
         d = R.dernier_calcul()
         if d is None:
             return Response({"calcule": False, "detail": "Référentiel jamais calculé : lancez un recalcul.", "issues": [],
@@ -55,7 +66,7 @@ class ReferentielGeView(APIView):
 
 
 class ReferentielGeRecalculView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutImporter]
 
     def post(self, request):
         mois = (request.data.get("mois") or "").strip() or None
@@ -84,7 +95,7 @@ class ReferentielGeSiteView(APIView):
 
 
 class ReferentielGeSiteStatutView(APIView):
-    permission_classes = [IsCphValidator]
+    permission_classes = [PeutCorrigerReferentiel]
 
     def post(self, request, site_id):
         from core.models import Site
