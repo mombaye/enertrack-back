@@ -64,6 +64,7 @@ class ConsommationsView(APIView):
         if synth:   # synthèse du mois = totaux du tableau (décision du 25/11/2026)
             synth = dict(synth)
             analyse = synth.pop("_analyse", None)   # synthèse de l'analyse variation de stock Vs estimation théorique
+            data["vue_ensemble"] = synth.pop("_vue", None)   # vue Analyste « Vue d'ensemble » (refonte, 17/12/2026)
             prev = data.get("kpis_closing") or {"mois": d_from.strftime("%Y-%m"), "debut": d_from.isoformat(), "fin": d_to.isoformat()}
             data["kpis_closing"] = {**prev, "source": "TABLEAU_SUIVI_CONSO", "fichier": None, "kpis": {**(prev.get("kpis") or {}), **synth},
                                     "analyse": analyse}
@@ -189,6 +190,10 @@ def warm_cache(months: int = 2) -> list[dict]:
         if missing:   # jours de relevé sans faits Snowflake (hors fenêtre de la resynchro) : synchronisés en tâche de fond
             S.request_fact_days(missing)
             done[-1]["jours_snowflake_a_synchroniser"] = [d.isoformat() for d in missing]
+        try:   # totaux + synthèse du mois en cache (et historique des indicateurs de la Vue d'ensemble, 17/12/2026)
+            _cached_totals(a, b, {"date_debut": a.isoformat(), "date_fin": b.isoformat()}, rows)
+        except Exception:  # noqa: BLE001
+            pass
     return done
 
 
@@ -197,6 +202,7 @@ def _cached_totals(d_from, d_to, p, rows):
     version des données + dernier fichier Base GE + dernière relecture GE (tout changement de source change la clé)."""
     import hashlib
     import json
+    from datetime import timedelta
 
     from django.core.cache import cache
 
@@ -207,7 +213,7 @@ def _cached_totals(d_from, d_to, p, rows):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-totaux-v33:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v34:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -224,7 +230,15 @@ def _cached_totals(d_from, d_to, p, rows):
 
         # « Nbre de site » de l'en-tête = toujours le nombre de sites du fichier Base GE en vigueur (08/12/2026) ; le tableau ne change pas
         ref = latest_site_count()
-        out = (S.totals(full, enriched=True), {**table_kpis(full, d_from, d_to, ref), "_analyse": analyse_synthese(full)})
+        kp, an = table_kpis(full, d_from, d_to, ref), analyse_synthese(full)
+        from fuel_tracking.services.vue_ensemble import vue_ensemble
+
+        # historique des 6 indicateurs : mémorisé seulement pour un mois entier affiché SANS filtre
+        sans_filtre = not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end",
+                                                                                              CF.PARAM, "colonne", "tri")}
+        mois_entier = d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month
+        out = (S.totals(full, enriched=True), {**kp, "_analyse": an,
+                                               "_vue": vue_ensemble(full, kp, an, d_from, d_to, enregistrer=sans_filtre and mois_entier)})
     except Exception:  # noqa: BLE001 — jamais bloquant : le tableau s'affiche sans la ligne de totaux
         import logging
 

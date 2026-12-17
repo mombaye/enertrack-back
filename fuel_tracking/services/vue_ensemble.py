@@ -1,0 +1,158 @@
+"""Vue Analyste — onglet « Vue d'ensemble » de la refonte Suivis Consommations (spec v1.0 § 7.1 a, addendum v1.1), décision du
+user du 17/12/2026 : structure et libellés de la maquette, valeurs calculées par EnerTrack à partir des lignes ENRICHIES du
+tableau (mêmes chiffres que la synthèse et le tableau : aucune nouvelle règle de calcul).
+
+  - bandeau de clôture (4 étapes) : relevés de fin, validation (certifiés / non certifiés), envoi Finance et export ERP (pas
+    encore de gel J+3 dans le programme : « à venir », jamais présentés comme faits) ;
+  - 6 indicateurs avec un mini-historique de 6 mois (mois déjà calculés sans filtre ; mois jamais calculé = n.d.) ;
+  - certification des sites, règle 1 de la spec (|théorique − variation| ≤ max(50 L ; 5 %)) = « Alerte App Fuel » du tableau ;
+  - bilan matière (valeurs de la synthèse du mois) et qualité des données.
+Sites sans GE fixe boostés (addendum v1.1 § 2.2) : hors de tous ces compteurs. Valeur absente → None (jamais 0)."""
+from __future__ import annotations
+
+from datetime import date
+
+HIST_KEY = "fuel-vue-ensemble-hist-v1:"
+INDICATEURS = ("conso_theorique_l", "conso_variation_l", "mesure_theorique_pct", "vol_probable_l", "livraisons_l", "stock_fin_l")
+
+
+def _f(v):
+    return None if v is None else float(v)
+
+
+def _somme(vals):
+    vals = [float(v) for v in vals if v is not None]
+    return (round(sum(vals), 1) if vals else None), len(vals)
+
+
+def _mois(d: date, k: int) -> str:
+    y, m = d.year, d.month - k
+    while m <= 0:
+        y, m = y - 1, m + 12
+    return f"{y:04d}-{m:02d}"
+
+
+def _historique(mois: str, courant: dict, enregistrer: bool) -> dict:
+    """Valeurs des 6 indicateurs sur les 6 derniers mois (le mois affiché compris). Les mois déjà affichés sans filtre sont
+    mémorisés ; un mois jamais calculé reste None (barre en pointillés à l'écran)."""
+    from django.core.cache import cache
+
+    if enregistrer:
+        try:
+            cache.set(HIST_KEY + mois, courant, None)
+        except Exception:  # noqa: BLE001 — historique facultatif
+            pass
+    d = date.fromisoformat(mois + "-01")
+    out = {k: [] for k in INDICATEURS}
+    for i in range(5, -1, -1):
+        m = _mois(d, i)
+        try:
+            v = courant if m == mois else cache.get(HIST_KEY + m)
+        except Exception:  # noqa: BLE001
+            v = None
+        for k in INDICATEURS:
+            out[k].append({"mois": m, "valeur": (v or {}).get(k)})
+    return out
+
+
+def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_to: date, enregistrer: bool = False) -> dict:
+    """`rows` = lignes ENRICHIES (tous les sites du filtre) ; `synth` = table_kpis ; `analyse` = analyse_synthese."""
+    ge = [r for r in rows if not r.get("boost")]
+    av = lambda r: r.get("analyse_variation") or {}  # noqa: E731
+    val = lambda k: (synth.get(k) or {}).get("valeur")  # noqa: E731
+
+    # ── Certification (règle 1 de la spec v1.0 = Alerte App Fuel du tableau) ──
+    cert = [r for r in ge if av(r).get("alerte") == "Conforme"]
+    ecart = [r for r in ge if av(r).get("alerte") == "En écart"]
+    neg = [r for r in ge if av(r).get("alerte") == "Variation négative"]
+    rest = [r for r in ge if av(r).get("alerte") not in ("Conforme", "En écart", "Variation négative")]
+    sans_theo = [r for r in rest if av(r).get("conso_theorique_retenue_l") is None]
+    sans_var = [r for r in rest if av(r).get("conso_theorique_retenue_l") is not None]
+    n = len(ge)
+    certification = {
+        "sites": n, "certifies": len(cert), "pct_certifies": round(100 * len(cert) / n) if n else None,
+        "non_certifies": {"total": len(ecart) + len(neg), "ecart": len(ecart), "variation_negative": len(neg)},
+        "non_calculables": {"total": len(rest), "sans_theorique": len(sans_theo), "sans_variation": len(sans_var)},
+        "certifies_manuellement": None,   # workflow de certification manuelle : lot à venir
+        "regle": "|théorique − variation| ≤ max(50 L ; 5 % de la théorique) — règle 1, avant garde-fou petits sites",
+    }
+
+    # ── 6 indicateurs ──
+    tot, meme = analyse.get("total") or {}, analyse.get("meme_perimetre") or {}
+    vols = [r for r in ge if (_f((r.get("ravitaillement") or {}).get("vole_l")) or 0) > 0]
+    liv, n_liv = _somme(_f((r.get("ravitaillement") or {}).get(k)) for r in ge for k in ("eydon_l", "carte_total_l", "ajout_l"))
+    sites_liv = sum(1 for r in ge if any((_f((r.get("ravitaillement") or {}).get(k)) or 0) > 0 for k in ("eydon_l", "carte_total_l", "ajout_l")))
+    courant = {
+        "conso_theorique_l": tot.get("conso_theorique_l"), "conso_variation_l": tot.get("variation_l"),
+        "mesure_theorique_pct": meme.get("variation_pct_theorique"), "vol_probable_l": val("vol_probable_l"),
+        "livraisons_l": liv, "stock_fin_l": val("estimation_stock_fin_l"),
+    }
+    mois = d_to.strftime("%Y-%m")
+    hist = _historique(mois, courant, enregistrer)
+    prec = lambda k: hist[k][-2]["valeur"]  # noqa: E731
+    diff = lambda k: None if courant[k] is None or prec(k) is None else round(courant[k] - prec(k), 1)  # noqa: E731
+    indicateurs = [
+        {"cle": "conso_theorique_l", "libelle": "Conso théorique estimée", "valeur": courant["conso_theorique_l"], "unite": "L",
+         "sites": tot.get("sites_theorique"), "ecart_mois_precedent": diff("conso_theorique_l"),
+         "definition": "Σ CPH × temps de marche GE retenu, sites avec une conso théorique."},
+        {"cle": "conso_variation_l", "libelle": "Conso par variation de stock", "valeur": courant["conso_variation_l"], "unite": "L",
+         "sites": tot.get("sites_variation"), "ecart_mois_precedent": diff("conso_variation_l"),
+         "definition": "Σ (stock début + livré + autres mouvements − pertes − stock fin) entre les dates de relevés."},
+        {"cle": "mesure_theorique_pct", "libelle": "Mesuré / théorique, même périmètre", "valeur": courant["mesure_theorique_pct"], "unite": "%",
+         "sites": meme.get("sites"), "ecart_l": (None if meme.get("delta_l") is None else meme.get("delta_l")),
+         "definition": "Variation de stock ÷ conso théorique sur les seuls sites qui ont les deux valeurs."},
+        {"cle": "vol_probable_l", "libelle": "Quantité probablement volée", "valeur": courant["vol_probable_l"], "unite": "L",
+         "sites": len(vols), "drill": "voles",
+         "definition": "Σ quantités volées déclarées dans ENOC (avant qualification par le validateur : addendum v1.1, lot P à venir)."},
+        {"cle": "livraisons_l", "libelle": "Livraisons de la période", "valeur": courant["livraisons_l"], "unite": "L",
+         "sites": sites_liv, "definition": "EYDON + cartes TOTAL + ajouts (ponctions reçues), ENOC."},
+        {"cle": "stock_fin_l", "libelle": f"Stock estimé fin de mois", "valeur": courant["stock_fin_l"], "unite": "L",
+         "precedent": val("estimation_stock_fin_prec_l"),
+         "definition": "Σ « Estimation Qté laissée au dernier jour du mois » (bloc ESTIMATION STOCK FUEL)."},
+    ]
+    for i in indicateurs:
+        i["historique"] = hist[i["cle"]]
+
+    # ── Bilan matière ──
+    ini, livree, autre, fin = val("stock_initial_l"), val("livree_l"), val("autre_l"), val("stock_final_l")
+    sorties = None if None in (ini, fin) else round(ini + (livree or 0) + (autre or 0) - fin, 1)
+    bilan = {
+        "sites_factures": val("nb_sites"), "sites_ge": val("nb_sites_ge"), "conso_moyenne_jour_l": val("conso_moyenne_jour_l"),
+        "lignes": [
+            {"cle": "stock_initial_l", "libelle": "Stock aux relevés de début", "signe": "", "valeur": ini},
+            {"cle": "livree_l", "libelle": "Livré entre les relevés", "signe": "+", "valeur": livree},
+            {"cle": "autre_l", "libelle": "Autres mouvements", "signe": "+", "valeur": autre},
+            {"cle": "appoint_initial_l", "libelle": "Stock d'appoint", "signe": "+", "valeur": val("appoint_initial_l")},
+            {"cle": "stock_final_l", "libelle": "Stock aux relevés de fin", "signe": "−", "valeur": fin},
+            {"cle": "sorties_l", "libelle": "Sorties de cuve", "signe": "=", "valeur": sorties, "total": True},
+            {"cle": "perdue_l", "libelle": "Vols et vidanges ENOC (avant qualification)", "signe": "−", "valeur": val("perdue_l")},
+            {"cle": "conso_releves_l", "libelle": "Consommé (variation, sites complets)", "signe": "=", "valeur": val("conso_releves_l"), "total": True},
+            {"cle": "check_l", "libelle": "Écart résiduel (CHECK)", "signe": "", "valeur": val("check_l"), "controle": True},
+        ],
+        "note": ("Commandes Aktivco du mois suivant (et non livrées) : non disponibles. Les vols et vidanges ENOC sont encore déduits "
+                 "tels quels : l'addendum v1.1 les remplacera par les pertes qualifiées par le validateur et l'écart non expliqué (lot P)."),
+    }
+
+    # ── Qualité des données ──
+    et = lambda r: r.get("estimation_theorique") or {}  # noqa: E731
+    q = lambda lib, k, extra=None: {"libelle": lib, "sites": k, "total": n, "pct": round(100 * k / n) if n else None, **(extra or {})}  # noqa: E731
+    qualite = [
+        q("Temps de marche disponible", sum(1 for r in ge if et(r).get("tm_retenu_h") is not None)),
+        q("Puissance retenue disponible", sum(1 for r in ge if et(r).get("p_retenue_kw") is not None)),
+        q("Conso théorique calculée", sum(1 for r in ge if av(r).get("conso_theorique_retenue_l") is not None)),
+        q("Variation de stock calculable", sum(1 for r in ge if av(r).get("variation_l") is not None)),
+        {"libelle": "Variation négative (livraison absente d'ENOC ?)", "sites": len(neg), "total": n, "pct": None, "drill": "negatives"},
+    ]
+
+    # ── Bandeau de clôture ──
+    releves = sum(1 for r in ge if (r.get("stock_final_sources") or {}).get("retenue_l") is not None)
+    cloture = [
+        {"cle": "releves", "libelle": "J+1 · Relevés de stock", "detail": f"{releves} / {n} sites relevés", "etat": "fait" if n and releves == n else "en_cours"},
+        {"cle": "validation", "libelle": "Validation Energy Desk",
+         "detail": f"{len(cert)} certifiés auto · {len(ecart) + len(neg)} non certifiés", "etat": "en_cours"},
+        {"cle": "envoi", "libelle": "J+3 · Envoi Finance", "detail": "gel du mois non disponible (lot à venir)", "etat": "a_venir"},
+        {"cle": "erp", "libelle": "Export ERP", "detail": "stock valorisé : prix du litre non disponible", "etat": "a_venir"},
+    ]
+    return {"mois": mois, "periode": [d_from.isoformat(), d_to.isoformat()], "cloture": cloture, "indicateurs": indicateurs,
+            "certification": certification, "bilan": bilan, "qualite": qualite,
+            "sites_boostes": {"sites": len(rows) - n, "note": "Sites sans GE fixe boostés : hors de ces compteurs (addendum v1.1)."}}
