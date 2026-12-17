@@ -617,7 +617,9 @@ def analyse_synthese(rows: list[dict]) -> dict:
     meme = {"libelle": "Même périmètre : sites avec conso théorique ET variation de stock", **bloc(deux)}
     meme["variation_pct_theorique"] = (round(100 * meme["variation_l"] / meme["conso_theorique_l"], 1)
                                        if deux and meme["conso_theorique_l"] else None)
-    return {"groupes": out, "par_type": par_type, "total": {"libelle": "Tous les sites du tableau", **bloc(tous)}, "meme_perimetre": meme,
+    from fuel_tracking.services.conso_estimee import synthese as _estimee
+
+    return {"groupes": out, "par_type": par_type, "conso_estimee": _estimee(rows), "total": {"libelle": "Tous les sites du tableau", **bloc(tous)}, "meme_perimetre": meme,
             "comparaison": comparaison_significative(tous)}
 
 

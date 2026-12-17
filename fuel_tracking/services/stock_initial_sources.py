@@ -3310,6 +3310,10 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             _ab = _analyse_boost(r)
             if _ab is not None:
                 r["analyse_variation"] = _ab
+        # Point 3 (17/12/2026) : variation n.d. mais preuve de conso → conso et stock ESTIMÉS (affichage, jamais un relevé)
+        from fuel_tracking.services.conso_estimee import bloc as _conso_estimee
+
+        r["conso_estimee"] = _conso_estimee(r, caps.get(r["site_id"]))
         r["analyse_mensuelle"] = monthly_analysis(r, lines, seuil=seuil_mensuel)
         pm = period_month(r)
         mk = pm.strftime("%Y-%m") if pm else None
@@ -3668,6 +3672,7 @@ TOTAL_FIELDS = {
     "analyse_mensuelle": ("conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l"),
     "analyse_target": ("target_l_j", "target_mois_l", "estimation_mois_l", "delta_l"),
     "estimation_stock": ("stock_debut_mois_l", "stock_fin_mois_l"),
+    "conso_estimee": ("conso_l", "stock_final_l", "stock_initial_l"),
 }
 # Colonnes texte : « total » = nombre de sites renseignés (case vide / « n.d. » non comptée)
 TOTAL_COUNTS = {"estimation_theorique": ("fabricant_ge", "type_ge", "source_ge", "tm_source", "p_retenue_source")}
