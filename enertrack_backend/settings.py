@@ -569,6 +569,9 @@ FUEL_ENOC_VALIDEES_COMPTEES = os.getenv("FUEL_ENOC_VALIDEES_COMPTEES", "1").lowe
 # 16/12/2026 — statut de fiabilité Fuel Sensor (3 contrôles cuve : capacité, livraisons ENOC, jauge manuelle) : statuts qui laissent
 # retenir le Fuel Sensor pour le stock des mois sans fichier de clôture. Vide = contrôle désactivé.
 FUEL_FMS_CERTIFICATION_STATUTS = os.getenv("FUEL_FMS_CERTIFICATION_STATUTS", "CERTIFIE,PROBABLE,SANS_PREUVE")
+# Sites facturés SANS GE qui reçoivent du carburant (Pure Solar boostés, manque secteur…) affichés au Suivi Carburant ;
+# sans cuve : variation = carburant reçu, conso théorique non disponible (décision du user du 17/12/2026). 0 = désactivé.
+FUEL_SITES_BOOSTES = os.getenv("FUEL_SITES_BOOSTES", "1").strip().lower() not in ("0", "false", "non", "no", "")
 FUEL_ENOC_METHODE_FM = os.getenv("FUEL_ENOC_METHODE_FM", "1").lower() in ("1", "true", "yes", "on")
 # Option (à valider après simulation, 16/12/2026) : ticket validé non clôturé écarté s'il y a une livraison clôturée (intégrée) sur
 # le même site à ±N jours de sa validation (probable doublon de la même opération). 0 = désactivée.

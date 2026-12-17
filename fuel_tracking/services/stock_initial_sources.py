@@ -3304,6 +3304,12 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             ecarter_estime_incoherent(r, seuil)
         if fms_incoherent_ecarte():
             ecarter_fms_incoherent(r, seuil)
+        if r.get("boost"):   # site sans GE et sans cuve (Pure Solar boosté…) : variation = carburant reçu (17/12/2026)
+            from fuel_tracking.services.sites_boostes import analyse as _analyse_boost
+
+            _ab = _analyse_boost(r)
+            if _ab is not None:
+                r["analyse_variation"] = _ab
         r["analyse_mensuelle"] = monthly_analysis(r, lines, seuil=seuil_mensuel)
         pm = period_month(r)
         mk = pm.strftime("%Y-%m") if pm else None

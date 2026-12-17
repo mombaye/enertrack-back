@@ -615,11 +615,27 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
     orig = {s.upper(): s for s in [*cph_by_site, *balances]}   # identifiant tel que le calcul le connaît (casse)
     ids = sorted(set(balances) | {s for s, r in cph_by_site.items() if r.get("perimetre", "GE") == "GE"}
                  | {orig.get(s, s) for s in bge})
+    # Sites facturés SANS GE qui ont reçu du carburant (Pure Solar boostés…), décision du 17/12/2026 : ajoutés au tableau
+    boost = {}
+    try:
+        from fuel_tracking.services.sites_boostes import sites_boostes
+
+        boost = sites_boostes(d_from, d_to)
+    except Exception:  # noqa: BLE001 — jamais bloquant pour le tableau
+        import logging
+
+        logging.getLogger(__name__).exception("Sites boostés non calculés")
+    if boost:
+        connus = {s.upper() for s in ids}
+        ids = sorted(set(ids) | {orig.get(s, s) for s in boost if s not in connus})
     from fuel_tracking.services.output_app_fuel import sites_without_genset as _sans_ge
 
     sans_ge_ops = _sans_ge(d_from.strftime("%Y-%m"), latest=True)
     rows = [_row(cph_by_site.get(sid), balances.get(sid), d_from, d_to, days, targets.get(sid.upper()), {}, sans_ge_ops,
-                 site_id=sid, site_name=bge.get(sid.upper())) for sid in ids]
+                 site_id=sid, site_name=bge.get(sid.upper()) or (boost.get(sid.upper()) or {}).get("nom")) for sid in ids]
+    for r in rows:
+        if r["site_id"].upper() in boost:
+            r["boost"] = boost[r["site_id"].upper()]
     # Correspondance avec la base du fichier Closing : un site sans correspondance est AFFICHÉ mais jamais utilisé dans les totaux et indicateurs.
     # Périmètre = sites avec GE selon l'inventaire Snowflake. Sites SANS GE selon Snowflake (ou déclarés « sans GE et sans cuve ») :
     # hors périmètre carburant, non affichés. Sites absents de l'inventaire : affichés pour information, exclus des totaux.
@@ -627,10 +643,15 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
 
     base = perimeter_sites(d_from.strftime("%Y-%m"))
     sf = snowflake_sites()
-    sans_ge = (((sf[0] - sf[1]) - base) if sf is not None else sites_without_genset(d_from.strftime("%Y-%m"), latest=True)) - set(bge)
+    sans_ge = (((sf[0] - sf[1]) - base) if sf is not None else sites_without_genset(d_from.strftime("%Y-%m"), latest=True)) - set(bge) - set(boost)
     n_sans_ge = sum(1 for r in rows if r["site_id"].upper() in sans_ge)
     rows = [r for r in rows if r["site_id"].upper() not in sans_ge]
     for r in rows:
+        if r.get("boost"):   # site sans GE qui a reçu du carburant : dans le périmètre (sa conso est réelle)
+            r["correspondance"] = {"base_closing": False, "utilise": True,
+                                   "motif": f"Site facturé sans GE ({r['boost']['sous_palier']}) qui a reçu du carburant sur la période : "
+                                            "ajouté au suivi (décision du 17/12/2026)."}
+            continue
         ok = (not base) or r["site_id"].upper() in base
         motif = None if ok else ("Site hors périmètre (ni GE dans l'inventaire Snowflake, ni stock dans les fichiers de clôture) : affiché pour information, "
                                  "exclu des totaux et des indicateurs." if sf is not None

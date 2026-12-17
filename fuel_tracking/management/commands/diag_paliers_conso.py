@@ -21,10 +21,9 @@ from django.core.management.base import BaseCommand, CommandError
 
 from fuel_tracking.services import stock_initial_sources as S
 
-AVEC, SANS, HORS, ND = "Site facturé avec GE", "Site facturé sans GE", "Site Hors Scope ESCO", "Statut non renseigné"
-SP_GE, SP_PS, SP_GG, SP_AUTRE, SP_RIEN = ("GE installé non facturé", "Pure Solar boosté", "Good Grid en manque secteur",
-                                         "Autre sans GE avec carburant", "Sans carburant")
-ABSENT = "Absent de la Base GE"
+from fuel_tracking.services.sites_boostes import (ABSENT, AVEC, HORS, ND, SANS, SP_AUTRE, SP_GE, SP_GG, SP_PS,  # noqa: F401
+                                                  SP_RIEN, base_ge_sites, palier, qte, sous_palier)
+
 ORDRE = (AVEC, SANS, HORS, ND, ABSENT)
 FAITE = S.PONCTION_FAITE
 REJET = S.REFUEL_REJECTED
@@ -33,62 +32,6 @@ REJET = S.REFUEL_REJECTED
 def L(x: float) -> str:
     """Litres arrondis, milliers séparés par une espace."""
     return f"{x:,.0f}".replace(",", " ")
-
-
-def palier(statut) -> str:
-    t = " ".join(str(statut or "").split()).lower()
-    if "hors scope" in t:
-        return HORS
-    if "avec ge" in t:
-        return AVEC
-    if "sans ge" in t:
-        return SANS
-    return ND
-
-
-def sous_palier(pal: str, details, ge_declare: bool, carburant: bool) -> str | None:
-    """Sous-palier d'un site facturé sans GE (None pour les autres paliers)."""
-    if pal != SANS:
-        return None
-    if ge_declare:
-        return SP_GE
-    if not carburant:
-        return SP_RIEN
-    d = " ".join(str(details or "").split()).lower()
-    if "pure solar" in d:
-        return SP_PS
-    if "good grid" in d:
-        return SP_GG
-    return SP_AUTRE
-
-
-def qte(ferme: bool, actual, integ, appr, req) -> float | None:
-    """Quantité d'un ticket : clôturé → réalisée (sinon intégrée, sinon approuvée) ; non clôturé → approuvée, sinon demandée."""
-    for v in ((actual, integ, appr) if ferme else (appr, req)):
-        if v is not None and float(v) > 0:
-            return float(v)
-    return None
-
-
-def base_ge_sites() -> tuple[dict, str | None]:
-    """site → {statut, details, typo, ge} pour TOUS les sites du dernier fichier Base GE (première occurrence)."""
-    from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
-    from fuel_tracking.services.base_ge import declare_ge
-
-    b = B.objects.filter(source_type="BASE_GE").exclude(status__in=("REJECTED", "FAILED")).order_by("-received_at").first()
-    if b is None:
-        return {}, None
-    out = {}
-    for res, brut, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
-                           .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
-        k = (res or brut or "").strip().upper()
-        if not k or k in out:
-            continue
-        raw = raw or {}
-        inv = raw.get("inventaire") or {}
-        out[k] = {"statut": inv.get("statut_facture_ge"), "details": inv.get("details_typologie_facturee_standard"),
-                  "typo": inv.get("typo_simple") or raw.get("typo_simple"), "ge": declare_ge(raw)}
-    return out, b.file_name
 
 
 class Command(BaseCommand):
