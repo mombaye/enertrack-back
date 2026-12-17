@@ -5,7 +5,7 @@ facturés SANS GE (Pure Solar boostés par GE mobile, Good Grid en manque secteu
 Palier = colonne « Statut Site facturé avec ou sans GE » du dernier fichier Base GE (VF7) : Site facturé avec GE / Site facturé
 sans GE / Site Hors Scope ESCO. Sous-palier des sites facturés sans GE, selon ce qui s'est passé dans le mois :
   - « GE installé non facturé » : la Base GE déclare un GE (type, fabricant ou kVA) alors que le site est facturé sans GE ;
-  - « Pure Solar boosté » / « Good Grid en manque secteur » / « Autre sans GE avec carburant » : carburant dans le mois
+  - « Pure Solar boosté » / « Good Grid en manque secteur » / « Autre sans GE avec carburant » : carburant dans le mois (17/12 : + tickets validés en attente et ponctions reçues)
     (ticket ENOC de ravitaillement clôturé, ou temps de marche GE / conso mesurée Snowflake en base) ;
   - « Sans carburant » : rien de tout cela (affiché tel quel, jamais 0 L).
 Sources (en base, aucune lecture Snowflake ni ENOC) : dernier fichier Base GE, tickets ENOC copiés (FuelEnocQualifiedMovement),
@@ -121,15 +121,36 @@ class Command(BaseCommand):
         b = timezone.make_aware(datetime.combine(d1 + timedelta(days=1), datetime.min.time()), tz)
 
         sites = defaultdict(lambda: {"clos_l": 0.0, "clos_n": 0, "attente_l": 0.0, "attente_n": 0, "autres": Counter(),
+                                     "recue_l": 0.0, "recue_n": 0, "donnee_l": 0.0, "donnee_n": 0, "sources": Counter(), "dests": Counter(),
                                      "dg_h": 0.0, "dse_h": 0.0, "mesure_l": 0.0, "jours_fms": 0})
+        ponctions = []
         # tickets ENOC du mois (date de l'opération, sinon de la demande)
         from django.db.models import Q
-        for sid, fam, st, qa, qi, qp, qr in (EQ.objects.filter(Q(actual_operation_at__gte=a, actual_operation_at__lt=b)
-                                                               | Q(actual_operation_at__isnull=True, requested_at__gte=a, requested_at__lt=b))
-                                             .exclude(site_id_resolved__isnull=True).exclude(site_id_resolved="")
-                                             .values_list("site_id_resolved", "type_family", "raw_status", "actual_quantity_l",
-                                                          "integrated_quantity_l", "approved_quantity_l", "requested_quantity_l")):
-            s, st = sites[sid.upper()], str(st or "").lower()
+        for sid, fam, st, qa, qi, qp, qr, src, ref, tst in (
+                EQ.objects.filter(Q(actual_operation_at__gte=a, actual_operation_at__lt=b)
+                                  | Q(actual_operation_at__isnull=True, requested_at__gte=a, requested_at__lt=b))
+                .exclude(site_id_resolved__isnull=True).exclude(site_id_resolved="")
+                .values_list("site_id_resolved", "type_family", "raw_status", "actual_quantity_l", "integrated_quantity_l",
+                             "approved_quantity_l", "requested_quantity_l", "ponction_source_site_resolved", "enoc_reference",
+                             "transfer_status")):
+            sid, st = sid.upper(), str(st or "").lower()
+            s = sites[sid]
+            if fam == "PONCTION":   # site_id = destinataire, site source = celui qui donne le carburant
+                if st in REJET:
+                    continue
+                ferme = st in FAITE
+                q = qte(ferme, qa, qi, qp, qr) or 0
+                src = (src or "").upper() or None
+                s["recue_l"] += q
+                s["recue_n"] += 1
+                s["sources"][src or "source inconnue"] += q
+                if src:
+                    sites[src]["donnee_l"] += q
+                    sites[src]["donnee_n"] += 1
+                    sites[src]["dests"][sid] += q
+                ponctions.append({"ticket": ref, "destinataire": sid, "source": src, "statut": st, "faite": ferme, "litres": round(q, 1),
+                                  "transfert": tst})
+                continue
             if fam not in S.REFUEL_FAMILIES:
                 s["autres"][fam or "inconnu"] += 1
                 continue
@@ -161,82 +182,134 @@ class Command(BaseCommand):
         lignes = []
         for sid in sorted(set(inv) | set(sites)):
             i, s = inv.get(sid), sites.get(sid) or sites.default_factory()
-            carbu = s["clos_l"] > 0 or s["dg_h"] > 0 or s["dse_h"] > 0 or s["mesure_l"] > 0
+            # carburant dans le mois : livraison clôturée, ticket validé en attente (règle G), ponction reçue, marche GE ou conso mesurée
+            carbu = (s["clos_l"] > 0 or s["attente_l"] > 0 or s["recue_l"] > 0 or s["dg_h"] > 0 or s["dse_h"] > 0 or s["mesure_l"] > 0)
             pal = palier(i["statut"]) if i else ABSENT
-            if pal == ABSENT and not (carbu or s["attente_n"]):
+            if pal == ABSENT and not (carbu or s["donnee_n"]):
                 continue
             sp = sous_palier(pal, i and i["details"], bool(i and i["ge"]), carbu)
+            entre = s["clos_l"] + s["attente_l"] + s["recue_l"]
             lignes.append({"site": sid, "palier": pal, "sous_palier": sp or "", "details": (i or {}).get("details") or "",
                            "typo": (i or {}).get("typo") or "", "ge_declare": bool(i and i["ge"]), "dans_tableau": bool(i and i["ge"]),
                            "carburant": carbu, "cuve_l": caps.get(sid), "fuel_sensor_jours": s["jours_fms"],
                            "tickets_clos": s["clos_n"], "livre_clos_l": round(s["clos_l"], 1), "tickets_attente": s["attente_n"],
-                           "attente_l": round(s["attente_l"], 1), "marche_dg_h": round(s["dg_h"], 1), "marche_dse_h": round(s["dse_h"], 1),
+                           "attente_l": round(s["attente_l"], 1), "ponctions_recues": s["recue_n"], "ponction_recue_l": round(s["recue_l"], 1),
+                           "ponctions_donnees": s["donnee_n"], "ponction_donnee_l": round(s["donnee_l"], 1),
+                           # règle proposée pour un site sans GE et sans cuve : conso = tout ce qui est entré (livré + attente + ponctions)
+                           "conso_proposee_l": round(entre, 1) if pal == SANS and not caps.get(sid) and entre > 0 else None,
+                           "marche_dg_h": round(s["dg_h"], 1), "marche_dse_h": round(s["dse_h"], 1),
                            "conso_mesuree_l": round(s["mesure_l"], 1),
+                           "sources_ponction": ", ".join(f"{k} ({v:.0f} L)" for k, v in s["sources"].most_common()),
+                           "destinataires_ponction": ", ".join(f"{k} ({v:.0f} L)" for k, v in s["dests"].most_common()),
                            "autres_tickets": ", ".join(f"{k} ×{n}" for k, n in s["autres"].most_common())})
+        par_site = {r["site"]: r for r in lignes}
+        for pn in ponctions:
+            rs, rd = par_site.get(pn["source"] or ""), par_site.get(pn["destinataire"])
+            pn["palier_destinataire"] = (rd["palier"] + (f" › {rd['sous_palier']}" if rd["sous_palier"] else "")) if rd else ABSENT
+            pn["palier_source"] = (rs["palier"] + (f" › {rs['sous_palier']}" if rs["sous_palier"] else "")) if rs else ("" if not pn["source"] else ABSENT)
+            pn["source_au_tableau"] = bool(rs and rs["dans_tableau"])
+            pn["destinataire_au_tableau"] = bool(rd and rd["dans_tableau"])
 
         w(f"Diagnostic des paliers — {d0:%d/%m/%Y} au {d1:%d/%m/%Y} — Base GE : {fichier} — lecture seule\n")
         groupes = defaultdict(list)
         for r in lignes:
             groupes[(r["palier"], r["sous_palier"])].append(r)
-        en_tete = (f"{'Palier / sous-palier':<48}{'sites':>7}{'au tableau':>11}{'avec carb.':>11}{'cuve':>6}{'F.Sensor':>9}"
-                   f"{'tickets clos':>13}{'livré clos (L)':>15}{'en attente (L)':>15}{'marche GE (h)':>14}")
-        w(en_tete)
-        w("─" * len(en_tete))
+        synthese = []
         ordre_sp = ("", SP_PS, SP_GG, SP_AUTRE, SP_GE, SP_RIEN)
         for (pal, sp) in sorted(groupes, key=lambda k: (ORDRE.index(k[0]), ordre_sp.index(k[1]))):
-            g = groupes[(pal, sp)]
-            lib = pal + (f" › {sp}" if sp else "")
-            w(f"{lib:<48}{len(g):>7}{sum(r['dans_tableau'] for r in g):>11}{sum(r['carburant'] for r in g):>11}"
-              f"{sum(1 for r in g if r['cuve_l']):>6}{sum(1 for r in g if r['fuel_sensor_jours']):>9}{sum(r['tickets_clos'] for r in g):>13}"
-              f"{sum(r['livre_clos_l'] for r in g):>15,.0f}{sum(r['attente_l'] for r in g):>15,.0f}"
-              f"{sum(r['marche_dg_h'] for r in g):>14,.0f}".replace(",", " "))
-        tot = lignes
+            synthese.append((pal + (f" › {sp}" if sp else ""), groupes[(pal, sp)]))
+        synthese.append(("Total", lignes))
+        COLS = (("sites", 7, len), ("au tableau", 11, lambda g: sum(r["dans_tableau"] for r in g)),
+                ("avec carb.", 11, lambda g: sum(r["carburant"] for r in g)), ("cuve", 6, lambda g: sum(1 for r in g if r["cuve_l"])),
+                ("livré clos (L)", 15, lambda g: L(sum(r["livre_clos_l"] for r in g))), ("en attente (L)", 15, lambda g: L(sum(r["attente_l"] for r in g))),
+                ("ponct. reçues (L)", 18, lambda g: L(sum(r["ponction_recue_l"] for r in g))),
+                ("ponct. données (L)", 19, lambda g: L(sum(r["ponction_donnee_l"] for r in g))),
+                ("marche GE (h)", 14, lambda g: L(sum(r["marche_dg_h"] for r in g))))
+        en_tete = f"{'Palier / sous-palier':<50}" + "".join(f"{c:>{n}}" for c, n, _ in COLS)
+        w(en_tete)
         w("─" * len(en_tete))
-        w(f"{'Total':<48}{len(tot):>7}{sum(r['dans_tableau'] for r in tot):>11}{sum(r['carburant'] for r in tot):>11}"
-          f"{sum(1 for r in tot if r['cuve_l']):>6}{sum(1 for r in tot if r['fuel_sensor_jours']):>9}{sum(r['tickets_clos'] for r in tot):>13}"
-          f"{sum(r['livre_clos_l'] for r in tot):>15,.0f}{sum(r['attente_l'] for r in tot):>15,.0f}"
-          f"{sum(r['marche_dg_h'] for r in tot):>14,.0f}".replace(",", " "))
+        for lib, g in synthese:
+            if lib == "Total":
+                w("─" * len(en_tete))
+            w(f"{lib[:50]:<50}" + "".join(f"{f(g):>{n}}" for _c, n, f in COLS))
 
-        hors = [r for r in lignes if not r["dans_tableau"] and r["livre_clos_l"] > 0]
-        livre_tot = sum(r["livre_clos_l"] for r in lignes)
-        livre_hors = sum(r["livre_clos_l"] for r in hors)
-        w(f"\nCarburant livré (tickets clôturés) sur des sites ABSENTS du tableau Suivi Carburant : {len(hors)} sites, "
-          f"{L(livre_hors)} L sur {L(livre_tot)} L ({100 * livre_hors / livre_tot:.1f} %)" if livre_tot else
-          "\nAucun ticket de ravitaillement clôturé sur le mois.")
-        sans_cuve = [r for r in hors if not r["cuve_l"]]
-        w(f"  dont sans cuve connue (conso = livré si la règle est validée) : {len(sans_cuve)} sites, "
-          f"{L(sum(r['livre_clos_l'] for r in sans_cuve))} L")
-        fam = Counter()
-        for r in lignes:
-            if r["palier"] == SANS:
-                for x in filter(None, r["autres_tickets"].split(", ")):
-                    k, n = x.rsplit(" ×", 1)
-                    fam[k] += int(n)
-        if fam:
-            w("  Autres tickets ENOC (hors ravitaillement) sur les sites facturés sans GE : "
-              + ", ".join(f"{k} ×{n}" for k, n in fam.most_common()))
+        # ── Conso des sites facturés sans GE ─────────────────────────────────────────────────────────────────────────────
+        sans = [r for r in lignes if r["palier"] == SANS and r["sous_palier"] != SP_GE]
+        w("\nSites facturés SANS GE (hors « GE installé non facturé », déjà au tableau) — carburant entré dans le mois :")
+        for lib, cle in (("livraisons clôturées", "livre_clos_l"), ("tickets validés en attente (règle G)", "attente_l"),
+                         ("ponctions reçues d'un autre site", "ponction_recue_l")):
+            g = [r for r in sans if r[cle] > 0]
+            w(f"  {lib:<42}{len(g):>5} sites {L(sum(r[cle] for r in g)):>9} L")
+        prop = [r for r in sans if r["conso_proposee_l"]]
+        avec_cuve = [r for r in sans if r["cuve_l"] and (r["livre_clos_l"] + r["attente_l"] + r["ponction_recue_l"]) > 0]
+        w(f"  → conso proposée (sans cuve : conso = livré + attente + ponctions) : {len(prop)} sites, "
+          f"{L(sum(r['conso_proposee_l'] for r in prop))} L")
+        if avec_cuve:
+            w(f"  → {len(avec_cuve)} site(s) sans GE AVEC une cuve et du carburant entré : variation de stock à calculer comme les autres")
+        conso_ge = sum(r["livre_clos_l"] + r["attente_l"] for r in lignes if r["palier"] == AVEC)
+        if conso_ge:
+            w(f"  Pour comparaison, entrées des sites facturés avec GE : {L(conso_ge)} L "
+              f"(sans GE = {100 * sum(r['conso_proposee_l'] for r in prop) / conso_ge:.1f} %)")
 
-        for sp in (SP_PS, SP_GG, SP_GE, SP_AUTRE):
-            g = sorted((r for r in lignes if r["sous_palier"] == sp), key=lambda r: (-r["livre_clos_l"], -r["marche_dg_h"]))
+        # ── Ponctions ───────────────────────────────────────────────────────────────────────────────────────────────────
+        vers_sans = [pn for pn in ponctions if pn["palier_destinataire"].startswith(SANS)]
+        if ponctions:
+            w(f"\nPonctions du mois : {len(ponctions)} tickets, {L(sum(pn['litres'] for pn in ponctions))} L "
+              f"(faites : {sum(pn['faite'] for pn in ponctions)}, validées non faites : {sum(not pn['faite'] for pn in ponctions)})")
+            w(f"  vers des sites facturés sans GE : {len(vers_sans)} tickets, {L(sum(pn['litres'] for pn in vers_sans))} L")
+            depuis_tab = [pn for pn in vers_sans if pn["source_au_tableau"]]
+            w(f"    dont prises sur un site AU TABLEAU : {len(depuis_tab)} tickets, {L(sum(pn['litres'] for pn in depuis_tab))} L "
+              "— aujourd'hui comptées en retrait du site source (sa variation baisse d'autant), jamais en conso du site boosté")
+            sans_src = [pn for pn in ponctions if not pn["source"]]
+            if sans_src:
+                w(f"  ⚠ {len(sans_src)} ponction(s) sans site source connu ({L(sum(pn['litres'] for pn in sans_src))} L)")
+            par_src = Counter()
+            for pn in vers_sans:
+                par_src[pn["palier_source"] or "source inconnue"] += pn["litres"]
+            for k, v in par_src.most_common():
+                w(f"    source {k:<60}{L(v):>9} L")
+
+        for sp in (SP_PS, SP_GG, SP_AUTRE):
+            g = sorted((r for r in lignes if r["sous_palier"] == sp),
+                       key=lambda r: -(r["livre_clos_l"] + r["attente_l"] + r["ponction_recue_l"]))
             if not g:
                 continue
-            w(f"\n{sp} — top {min(o['top'], len(g))} (livré clôturé, puis marche GE) :")
+            w(f"\n{sp} — top {min(o['top'], len(g))} sur {len(g)} (carburant entré) :")
             for r in g[:o["top"]]:
-                w(f"  {r['site']:<12} {r['details'][:28]:<28} livré {r['livre_clos_l']:>7,.0f} L ({r['tickets_clos']} t.)  "
-                  f"attente {r['attente_l']:>6,.0f} L  marche GE {r['marche_dg_h']:>6.1f} h  cuve {('%.0f L' % r['cuve_l']) if r['cuve_l'] else 'aucune':>8}"
-                  f"  F.Sensor {r['fuel_sensor_jours']:>2} j".replace(",", " "))
-        w("\nLecture : « avec carb. » = ticket de ravitaillement clôturé, temps de marche GE ou conso mesurée dans le mois. "
-          "« en attente » = tickets validés non clôturés (comptés comme livraison par la règle G). Rien n'a été écrit.")
+                w(f"  {r['site']:<12} {r['details'][:24]:<24} livré {L(r['livre_clos_l']):>5} L  attente {L(r['attente_l']):>5} L  "
+                  f"ponctions {L(r['ponction_recue_l']):>5} L  cuve {('%.0f L' % r['cuve_l']) if r['cuve_l'] else 'aucune':>8}"
+                  + (f"  ← {r['sources_ponction'][:60]}" if r["sources_ponction"] else ""))
+
+        # ── Listes à corriger ─────────────────────────────────────────────────────────────────────────────────────────
+        base_ge = [r for r in lignes if r["palier"] == AVEC and not r["dans_tableau"]]
+        w(f"\nÀ COMPLÉTER DANS LA BASE GE — {len(base_ge)} site(s) facturé(s) AVEC GE mais sans type, fabricant ni kVA "
+          "(donc absents du tableau) :")
+        for r in base_ge:
+            w(f"  {r['site']:<12} {r['details'][:22]:<22} {r['typo'][:22]:<22}"
+              + (f"  carburant : livré {L(r['livre_clos_l'])} L, attente {L(r['attente_l'])} L" if r["carburant"] else ""))
+        fact = [r for r in lignes if r["sous_palier"] == SP_GE]
+        w(f"\nÀ VÉRIFIER AVEC LA FACTURATION — {len(fact)} site(s) avec un GE dans la Base GE mais facturé(s) SANS GE "
+          f"({sum(r['carburant'] for r in fact)} avec du carburant dans le mois, {sum(1 for r in fact if r['cuve_l'])} avec une cuve) :")
+        for k, n in Counter(r["details"] for r in fact).most_common():
+            w(f"  {k:<40}{n:>5} sites")
+        hs = [r for r in lignes if r["palier"] == HORS and r["dans_tableau"]]
+        if hs:
+            w(f"\nHORS SCOPE ESCO AFFICHÉS AU TABLEAU — {len(hs)} site(s) : " + ", ".join(r["site"] for r in hs))
+
+        w("\nLecture : « avec carb. » = livraison clôturée, ticket validé en attente, ponction reçue, marche GE ou conso mesurée "
+          "dans le mois. « en attente » = tickets validés non clôturés (comptés comme livraison par la règle G). "
+          "Ponction : site du ticket = destinataire, site source = celui qui donne. Rien n'a été écrit.")
         if o["xlsx"] is not None:
-            chemin = self.ecrire_xlsx(o["xlsx"], d0, lignes, fichier)
+            chemin = self.ecrire_xlsx(o["xlsx"], d0, lignes, fichier, synthese, COLS, ponctions, base_ge, fact, hs)
             w(f"\nClasseur écrit : {chemin}")
 
-    def ecrire_xlsx(self, chemin, d0, lignes, fichier) -> str:
+    def ecrire_xlsx(self, chemin, d0, lignes, fichier, synthese, cols_synth, ponctions, base_ge, fact, hs) -> str:
         from pathlib import Path
 
         import openpyxl
         from django.conf import settings
         from openpyxl.styles import Font, PatternFill
+        from openpyxl.utils import get_column_letter
 
         p = Path(chemin) if chemin else Path(settings.BASE_DIR) / "data_imports" / f"diag_paliers_{d0:%Y-%m}.xlsx"
         wb = openpyxl.Workbook()
@@ -246,23 +319,47 @@ class Command(BaseCommand):
                   "Palier : colonne « Statut Site facturé avec ou sans GE » de la Base GE.",
                   "Sous-palier (sites facturés sans GE) : GE installé non facturé ; Pure Solar boosté ; Good Grid en manque secteur ; "
                   "Autre sans GE avec carburant ; Sans carburant.",
-                  "Carburant = ticket ENOC de ravitaillement clôturé, temps de marche GE ou conso mesurée Snowflake dans le mois.",
-                  "Au tableau = site actuellement affiché dans Suivi Carburant (GE déclaré dans la Base GE)."):
+                  "Carburant = livraison clôturée, ticket validé en attente (règle G), ponction reçue, marche GE ou conso mesurée.",
+                  "Ponction : le site du ticket est le destinataire ; le site source donne le carburant (retrait de sa cuve).",
+                  "Conso proposée (site sans GE et sans cuve) = livré + en attente + ponctions reçues : à valider par le Fuel Manager.",
+                  "Au tableau = site actuellement affiché dans Suivi Carburant (GE déclaré dans la Base GE).", "",
+                  "Feuilles : Synthèse · Sites · Ponctions · Base GE à compléter · Facturation à vérifier · Hors scope au tableau."):
             ws.append([t])
         ws["A1"].font = Font(bold=True, size=13)
         ws.column_dimensions["A"].width = 120
+
+        def feuille(nom, entetes, lignes_):
+            f = wb.create_sheet(nom)
+            f.append(list(entetes))
+            for c in f[1]:
+                c.font = Font(bold=True, color="FFFFFF")
+                c.fill = PatternFill("solid", fgColor="1F3864")
+            for r in lignes_:
+                f.append([("Oui" if v else "Non") if isinstance(v, bool) else v for v in r])
+            f.freeze_panes = "B2"
+            if f.max_row > 1:
+                f.auto_filter.ref = f.dimensions
+            for i, c in enumerate(entetes, 1):
+                f.column_dimensions[get_column_letter(i)].width = max(12, min(48, len(str(c)) + 4))
+            return f
+
+        def nombre(v):
+            return float(v.replace(" ", "")) if isinstance(v, str) and v.replace(" ", "").replace("-", "").isdigit() else v
+
+        feuille("Synthèse", ["Palier / sous-palier"] + [c for c, _n, _f in cols_synth],
+                [[lib] + [nombre(f(g)) for _c, _n, f in cols_synth] for lib, g in synthese])
         cols = list(lignes[0].keys()) if lignes else []
-        ws2 = wb.create_sheet("Sites")
-        ws2.append(cols)
-        for c in ws2[1]:
-            c.font = Font(bold=True, color="FFFFFF")
-            c.fill = PatternFill("solid", fgColor="1F3864")
-        for r in lignes:
-            ws2.append([("Oui" if r[c] else "Non") if isinstance(r[c], bool) else r[c] for c in cols])
-        ws2.freeze_panes = "B2"
-        ws2.auto_filter.ref = ws2.dimensions
-        for i, c in enumerate(cols, 1):
-            ws2.column_dimensions[openpyxl.utils.get_column_letter(i)].width = max(12, min(40, len(c) + 4))
+        feuille("Sites", cols, [[r[c] for c in cols] for r in lignes])
+        pc = ["ticket", "destinataire", "palier_destinataire", "destinataire_au_tableau", "source", "palier_source", "source_au_tableau",
+              "statut", "faite", "litres", "transfert"]
+        feuille("Ponctions", pc, [[pn.get(c) for c in pc] for pn in sorted(ponctions, key=lambda x: -x["litres"])])
+        bc = ["site", "details", "typo", "carburant", "livre_clos_l", "attente_l", "ponction_recue_l", "cuve_l"]
+        feuille("Base GE à compléter", bc, [[r[c] for c in bc] for r in base_ge])
+        fc = ["site", "details", "typo", "carburant", "cuve_l", "fuel_sensor_jours", "livre_clos_l", "attente_l", "ponction_recue_l",
+              "ponction_donnee_l", "marche_dg_h"]
+        feuille("Facturation à vérifier", fc, [[r[c] for c in fc] for r in sorted(fact, key=lambda r: (not r["carburant"], r["site"]))])
+        hc = ["site", "typo", "details", "carburant", "livre_clos_l", "attente_l", "marche_dg_h"]
+        feuille("Hors scope au tableau", hc, [[r[c] for c in hc] for r in hs])
         p.parent.mkdir(parents=True, exist_ok=True)
         wb.save(p)
         return str(p)

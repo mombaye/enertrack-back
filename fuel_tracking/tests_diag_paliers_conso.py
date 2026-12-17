@@ -47,17 +47,39 @@ class CommandeTests(TestCase):
         t = timezone.make_aware(datetime(2026, 11, 10, 9))
         EQ.objects.create(enoc_movement=EM.objects.create(source_id="X1"), enoc_reference="FUEL-X1", site_id_resolved="PS_0001",
                           type_family="TRUCK", raw_status="closed", requested_at=t, actual_operation_at=t, actual_quantity_l=Decimal(120))
+        # 17/12 : ticket validé en attente (règle G) et ponction GE_0001 → PS_0002
+        EQ.objects.create(enoc_movement=EM.objects.create(source_id="X2"), enoc_reference="FUEL-X2", site_id_resolved="PS_0002",
+                          type_family="TRUCK", raw_status="validated", requested_at=t, approved_quantity_l=Decimal(40))
+        EQ.objects.create(enoc_movement=EM.objects.create(source_id="X3"), enoc_reference="FUEL-X3", site_id_resolved="PS_0002",
+                          type_family="PONCTION", raw_status="done", requested_at=t, actual_operation_at=t,
+                          actual_quantity_l=Decimal(60), ponction_source_site_resolved="GE_0001")
+        EQ.objects.create(enoc_movement=EM.objects.create(source_id="X4"), enoc_reference="FUEL-X4", site_id_resolved="PS_0002",
+                          type_family="PONCTION", raw_status="rejected", requested_at=t, approved_quantity_l=Decimal(999),
+                          ponction_source_site_resolved="GE_0001")
         out = StringIO()
         call_command("diag_paliers_conso", "--mois", "2026-11", stdout=out)
         txt = out.getvalue()
         self.assertIn("Site facturé sans GE › Pure Solar boosté", txt)
-        self.assertIn("Site facturé sans GE › Sans carburant", txt)
-        self.assertIn("ABSENTS du tableau Suivi Carburant : 1 sites, 120 L", txt)
+        self.assertNotIn("Sans carburant", txt.split("\n\n")[1])   # PS_0002 reclassé : attente + ponction
         self.assertIn("PS_0001", txt)
+        self.assertRegex(txt, r"conso proposée .*: 2 sites, 220 L")   # 120 livré + 40 attente + 60 ponction
+        self.assertIn("Ponctions du mois : 1 tickets, 60 L", txt)
+        self.assertRegex(txt, r"dont prises sur un site AU TABLEAU : 1 tickets, 60 L")
+        self.assertIn("À COMPLÉTER DANS LA BASE GE — 0 site", txt)
         import os
+        import tempfile
+
         import openpyxl
-        call_command("diag_paliers_conso", "--mois", "2026-11", "--xlsx", "/tmp/diag_paliers_test.xlsx", stdout=StringIO())
-        wb = openpyxl.load_workbook("/tmp/diag_paliers_test.xlsx")
-        self.assertEqual(wb.sheetnames, ["Lisez-moi", "Sites"])
+        chemin = os.path.join(tempfile.mkdtemp(), "diag.xlsx")
+        call_command("diag_paliers_conso", "--mois", "2026-11", "--xlsx", chemin, stdout=StringIO())
+        wb = openpyxl.load_workbook(chemin)
+        self.assertEqual(wb.sheetnames, ["Lisez-moi", "Synthèse", "Sites", "Ponctions", "Base GE à compléter",
+                                         "Facturation à vérifier", "Hors scope au tableau"])
         self.assertEqual(wb["Sites"].max_row, 4)
-        os.remove("/tmp/diag_paliers_test.xlsx")
+        sites = {r[0]: r for r in wb["Sites"].iter_rows(min_row=2, values_only=True)}
+        cols = [c.value for c in wb["Sites"][1]]
+        self.assertEqual(sites["GE_0001"][cols.index("ponction_donnee_l")], 60)
+        self.assertEqual(sites["PS_0002"][cols.index("conso_proposee_l")], 100)
+        self.assertEqual(wb["Ponctions"].max_row, 2)
+        self.assertEqual(wb["Synthèse"]["A2"].value, "Site facturé avec GE")
+        os.remove(chemin)
