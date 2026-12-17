@@ -408,3 +408,41 @@ class StockReportView(APIView):
         resp["Content-Disposition"] = f'attachment; filename="{name}.csv"'
         resp["X-Report-Rows"] = str(len(rows))
         return resp
+
+
+class CuvesCritiquesView(APIView):
+    """GET /api/fuel-tracking/stock/cuves-critiques/ — lot R5 (addendum PO-1 § 5) : cuves des sites avec GE à moins de 15 %
+    (même compteur que le Dashboard), triées par autonomie en jours = stock / conso journalière, la plus courte d'abord.
+    Relevé de plus de 30 jours, absent, ou conso journalière inconnue → autonomie « inconnue » (null), en fin de liste.
+    Conso journalière = celle du dernier bilan de stock calculé du site (conso réelle / jours entre les relevés)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from django.db.models import Q
+        from django.utils import timezone
+
+        from fuel_tracking.models import FuelStockBalance, FuelStockSnapshot
+        from fuel_tracking.services import bilan_mois as BM
+        from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge, ensemble, identifiants_bruts
+
+        ref = ensemble()
+        ge_q = Q(site_id__in=identifiants_bruts(ref)) if ref is not None else Q(has_genset=True)
+        snaps = list(FuelStockSnapshot.objects.filter(ge_q, snapshot_year__isnull=True, stock_snowflake_pct__lt=BM.SEUIL_CRITIQUE_PCT)
+                     .values("site_id", "site_name", "stock_snowflake_l", "capacity_snowflake_l", "stock_snowflake_pct", "stock_snowflake_date"))
+        conso: dict[str, tuple] = {}
+        for sid, cj, fin in (FuelStockBalance.objects.filter(site_id__in=[s["site_id"] for s in snaps], conso_journaliere_l__gt=0)
+                             .order_by("site_id", "-observation_end").values_list("site_id", "conso_journaliere_l", "observation_end")):
+            conso.setdefault(sid, (cj, fin))
+        today = timezone.localdate()
+        lignes = []
+        for s in snaps:
+            cj, fin = conso.get(s["site_id"], (None, None))
+            a = BM.autonomie(s["stock_snowflake_l"], s["stock_snowflake_date"], cj, today)
+            lignes.append({"site_id": s["site_id"], "site_name": s["site_name"], "stock_l": BM._f(s["stock_snowflake_l"]),
+                           "capacite_l": BM._f(s["capacity_snowflake_l"]), "stock_pct": BM._f(s["stock_snowflake_pct"]),
+                           "date_releve": s["stock_snowflake_date"], "conso_jour_l": BM._f(cj),
+                           "conso_jour_source": f"bilan de stock au {fin.date().isoformat()}" if fin else None, **a})
+        lignes.sort(key=lambda x: (x["autonomie_j"] is None, x["autonomie_j"] or 0, x["stock_pct"] or 0))
+        return Response({"total": len(lignes), "seuil_pct": BM.SEUIL_CRITIQUE_PCT, "releve_max_j": BM.RELEVE_MAX_J,
+                         "autonomie_inconnue": sum(1 for x in lignes if x["autonomie_j"] is None), "lignes": lignes,
+                         "perimetre_ge": _bloc_ge([x["site_id"] for x in lignes], regle_ecran="Stock Snowflake < 15 %")})

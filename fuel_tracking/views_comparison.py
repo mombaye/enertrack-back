@@ -373,3 +373,44 @@ class ConsommationsEvolutionView(APIView):
     def get(self, request):
         return Response(C.evolution(12))
 
+
+
+class BilanMoisView(APIView):
+    """GET /api/fuel-tracking/consommations/bilan-mois/?date_debut=&date_fin= — lot R5 (addendum PO-1 § 5) : bilan du mois sur
+    le même périmètre au début et à la fin, ventilé en conso retenue + pertes qualifiées + écart non expliqué, avec CHECK = 0.
+    Mêmes lignes que Suivis Consommations (aucun second calcul) ; cache 10 min, clé = période + version des données."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        import hashlib
+        import json
+
+        from django.core.cache import cache
+
+        from fuel_tracking.services import bilan_mois as BM
+        from fuel_tracking.services import stock_initial_sources as S
+
+        p = request.query_params
+        try:
+            d_from, d_to, is_default = _period(p)
+        except ValueError as e:
+            return Response({"detail": str(e)}, status=400)
+        if d_from is None:
+            return Response({"detail": "Aucun bilan de stock calculé : lancez le calcul des bilans.", "calcule": False}, status=200)
+        q = {"date_debut": d_from.isoformat(), "date_fin": d_to.isoformat()}
+        key = "fuel-bilan-mois-v1:" + hashlib.sha1(json.dumps([str(d_from), str(d_to), _data_version()]).encode()).hexdigest()
+        try:
+            hit = cache.get(key)
+        except Exception:  # noqa: BLE001
+            hit = None
+        if hit is None:
+            rows = _cached_build(d_from, d_to, q)["rows"]
+            hit = BM.bilan(S.enriched_copy(rows))
+            try:
+                cache.set(key, hit, 600)
+            except Exception:  # noqa: BLE001
+                pass
+        out = {k: v for k, v in hit.items() if k != "lignes"}
+        if p.get("lignes") in ("1", "true"):
+            out["lignes"] = hit["lignes"]
+        return Response({"calcule": True, "periode": {"debut": d_from, "fin": d_to, "par_defaut": is_default}, **out})

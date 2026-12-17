@@ -13,7 +13,7 @@ from fuel_tracking.views import (
 )
 from fuel_tracking.views_balance import (StockBalanceCertifyView, StockBalanceComputeView, StockBalanceDetailView,
                                          StockBalanceListView, StockBalancePeriodsView, StockBalanceReconciliationView)
-from fuel_tracking.views_mvp import (StockReportListView, StockReportView, ImportAnalyzeView, ImportBatchReportView, PrioritiesView, StockReadingsView,
+from fuel_tracking.views_mvp import (StockReportListView, StockReportView, ImportAnalyzeView, ImportBatchReportView, PrioritiesView, CuvesCritiquesView, StockReadingsView,
                                      TanksToProcessView)
 from fuel_tracking.views_referentiel import (DroitsFuelView, ReferentielGeRecalculView, ReferentielGeSiteStatutView, ReferentielGeSiteView,
                                              ReferentielGeView)
@@ -41,7 +41,7 @@ from fuel_tracking.views_stock import (
     TankDetailView,
     TankListView,
 )
-from fuel_tracking.views_comparison import ConsommationsExportView, ConsommationsPeriodesView, ConsommationsSanteView, ConsommationsSitesBoostesView, ConsommationsEvolutionView, ConsommationsValeursView, ConsommationsView
+from fuel_tracking.views_comparison import ConsommationsExportView, ConsommationsPeriodesView, ConsommationsSanteView, ConsommationsSitesBoostesView, ConsommationsEvolutionView, ConsommationsValeursView, ConsommationsView, BilanMoisView
 from fuel_tracking.views_validation import (
     ValidationAuditView, ValidationExportView, ValidationForceView, ValidationLockView, ValidationParamsView, ValidationReplayView,
     ValidationRunDetailView, ValidationRunsView, ValidationSiteView,
@@ -105,6 +105,7 @@ urlpatterns = [
     path("stock/releves/", StockReadingsView.as_view(), name="fuel-stock-readings"),
     path("stock/cuves-a-traiter/", TanksToProcessView.as_view(), name="fuel-stock-tanks-to-process"),
     path("stock/priorites/", PrioritiesView.as_view(), name="fuel-stock-priorities"),
+    path("stock/cuves-critiques/", CuvesCritiquesView.as_view(), name="fuel-stock-cuves-critiques"),
     path("stock/rapports/", StockReportListView.as_view(), name="fuel-stock-reports"),
     path("stock/rapports/<str:kind>/", StockReportView.as_view(), name="fuel-stock-report"),
     path("stock/imports/traiter-dossier/", ImportProcessIncomingView.as_view(), name="fuel-stock-imports-process"),
@@ -121,6 +122,7 @@ urlpatterns = [
 
     path("consommations/", ConsommationsView.as_view(), name="fuel-consommations"),
     path("consommations/evolution/", ConsommationsEvolutionView.as_view(), name="fuel-consommations-evolution"),
+    path("consommations/bilan-mois/", BilanMoisView.as_view(), name="fuel-bilan-mois"),
     path("consommations/sites-boostes/", ConsommationsSitesBoostesView.as_view(), name="fuel-consommations-sites-boostes"),
     path("consommations/sante/", ConsommationsSanteView.as_view(), name="fuel-consommations-sante"),
     path("consommations/periodes/", ConsommationsPeriodesView.as_view(), name="fuel-consommations-periodes"),
