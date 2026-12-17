@@ -257,7 +257,26 @@ def process_bytes(data: bytes, file_name: str, source_type: str, *, origin: str 
         except OSError:
             logger.exception("[stock_registry] rapport non écrit pour le lot %s", batch.pk)
     batch.save()
+    if source_type in REFERENTIEL_SOURCES and batch.status in (B.Status.ACCEPTED, B.Status.VALIDATION_REQUIRED):
+        demander_referentiel_ge()
     return batch
+
+
+# Lot R2 (17/12/2026) : les données GE et cuves viennent des fichiers de Configuration → référentiel recalculé après leur import
+REFERENTIEL_SOURCES = ("BASE_GE", "CLOSING", "FIABILITE_CAPTEURS", "BASE_CUVES")
+
+
+def demander_referentiel_ge() -> None:
+    """Recalcul du référentiel GE en tâche de fond, une fois l'import enregistré ; jamais bloquant pour l'import."""
+    def _go():
+        try:
+            from fuel_tracking.tasks import referentiel_ge
+
+            referentiel_ge.delay()
+        except Exception:  # noqa: BLE001 — broker indisponible : la tâche quotidienne de 06h23 rattrapera
+            logger.exception("[referentiel_ge] recalcul non demandé après import")
+
+    transaction.on_commit(_go)
 
 
 PROCESSING_MAX_S = 2 * 3600   # un lot « En traitement » depuis plus longtemps a été interrompu (worker tué, limite de temps)

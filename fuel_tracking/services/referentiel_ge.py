@@ -1,13 +1,14 @@
 """Référentiel unique des sites et des GE (addendum PO-1, lot R2 ; règle validée par le user le 17/12/2026).
 
-Statut GE d'un site (core.Site.statut_ge), dans cet ordre :
-  0. correction manuelle dans Gestion des sites (statut_ge_manuel) : l'emporte toujours, jamais écrasée ;
-  1. fichier Stan (FuelConsommationMonthly.facturation_avec_ge_fichier, dernier mois renseigné ≤ mois) : Oui → GE fixe,
-     Non → sans GE ;
-  2. sinon, GE déclaré par la Base GE (type, fabricant ou kVA renseigné) ou par Snowflake (dg_count > 0) → GE fixe ;
-  3. sinon, « sans GE et sans cuve » dans le fichier de clôture → sans GE ;
-  4. sinon, Base GE « facturé sans GE » ou « hors scope ESCO » → sans GE ;
-  5. sinon : non renseigné (NULL, jamais « sans GE »).
+Statut GE d'un site (core.Site.statut_ge). Les fichiers importés dans la rubrique Configuration du module Carburant font foi
+(décision du user du 17/12/2026 : « les données GE proviennent des fichiers importés sur la partie Configuration ») :
+  0. correction manuelle (statut_ge_manuel) : l'emporte toujours, jamais écrasée ;
+  1. fichier Base GE (Configuration) : GE déclaré (type, fabricant ou kVA renseigné) ou « Site facturé avec GE » → GE fixe ;
+     « Site facturé sans GE » ou « Hors Scope ESCO » sans GE déclaré → sans GE ;
+  2. site absent de la Base GE : fichier de clôture (Configuration) « sans GE et sans cuve » → sans GE ;
+  3. en repli seulement (site absent des fichiers de Configuration) : fichier Stan, puis Snowflake (dg_count > 0) ;
+  4. sinon : non renseigné (NULL, jamais « sans GE »).
+  Recalcul automatique après chaque import Base GE, clôture, Fiabilité capteurs ou Base cuves (stock_import_pipeline).
   Un site « sans GE » qui a reçu du carburant sur le mois (sites boostés, addendum v1.1 lot M) → GE mobile ponctuel.
   Sources qui se contredisent : la priorité ci-dessus s'applique ET le site part dans la liste « À corriger ».
 
@@ -73,24 +74,39 @@ def norm_valeur(v) -> str:
 
 
 # ── Règle (fonction pure, testée) ─────────────────────────────────────────────────────────────────────────────────────
-def decider(stan, base_ge: bool, sf_ge: bool, cloture_sans_ge: bool, base_palier: str | None, booste: bool) -> tuple[str | None, str, list[str]]:
-    """(statut, source, contradictions) d'un site — voir l'en-tête du module."""
+def decider(stan, base_ge: bool, sf_ge: bool, cloture_sans_ge: bool, base_palier: str | None, booste: bool,
+            dans_base: bool | None = None) -> tuple[str | None, str, list[str]]:
+    """(statut, source, contradictions) d'un site — voir l'en-tête du module. `dans_base` : site présent dans le dernier
+    fichier Base GE (par défaut : GE déclaré ou palier renseigné)."""
     contra = []
-    if stan is True:
-        statut, src = GE_FIXE, "Fichier Stan : facturé avec GE"
+    dans_base = (base_ge or bool(base_palier)) if dans_base is None else dans_base
+    sans = ("Site facturé sans GE", "Site Hors Scope ESCO")
+    if dans_base and (base_ge or base_palier == "Site facturé avec GE"):
+        statut = GE_FIXE
+        src = "Base GE (Configuration) : " + ("GE déclaré" if base_ge else "facturé avec GE")
+        if base_ge and base_palier in sans:
+            src += f" (non facturé : {base_palier})"
         if cloture_sans_ge:
-            contra.append("Stan dit « avec GE », la clôture dit « sans GE et sans cuve »")
-    elif stan is False:
-        statut, src = SANS_GE, "Fichier Stan : facturé sans GE"
-        if base_ge or sf_ge:
-            contra.append("Stan dit « sans GE », " + " et ".join(n for n, v in (("la Base GE", base_ge), ("Snowflake", sf_ge)) if v)
-                          + " déclare un GE")
-    elif base_ge or sf_ge:
-        statut, src = GE_FIXE, " + ".join(n for n, v in (("Base GE", base_ge), ("Snowflake (dg_count > 0)", sf_ge)) if v)
+            contra.append("la Base GE déclare un GE, la clôture dit « sans GE et sans cuve »")
+        if stan is False:
+            contra.append("la Base GE déclare un GE, le fichier Stan dit « facturé sans GE »")
+    elif dans_base and base_palier in sans:
+        statut, src = SANS_GE, f"Base GE (Configuration) : {base_palier}"
+        if stan is True:
+            contra.append("la Base GE dit « sans GE », le fichier Stan dit « facturé avec GE »")
+        if sf_ge:
+            contra.append("la Base GE dit « sans GE », Snowflake compte un GE")
     elif cloture_sans_ge:
-        statut, src = SANS_GE, "Clôture : sans GE et sans cuve"
-    elif base_palier in ("Site facturé sans GE", "Site Hors Scope ESCO"):
-        statut, src = SANS_GE, f"Base GE : {base_palier}"
+        statut, src = SANS_GE, "Clôture (Configuration) : sans GE et sans cuve"
+        if stan is True or sf_ge:
+            contra.append("la clôture dit « sans GE et sans cuve », " + " et ".join(
+                n for n, v in (("le fichier Stan", stan is True), ("Snowflake", sf_ge)) if v) + " déclare un GE")
+    elif stan is not None:      # repli : site absent des fichiers de Configuration
+        statut, src = (GE_FIXE, "Repli — fichier Stan : facturé avec GE") if stan else (SANS_GE, "Repli — fichier Stan : facturé sans GE")
+        if stan is False and sf_ge:
+            contra.append("Stan dit « sans GE », Snowflake compte un GE")
+    elif sf_ge:
+        statut, src = GE_FIXE, "Repli — Snowflake (dg_count > 0)"
     else:
         return None, "Aucune source", contra
     if statut == SANS_GE and booste:
@@ -227,7 +243,7 @@ def calculer(mois: str | None = None, user: str = "", ecrire: bool = True) -> di
         b = src["base"].get(sid) or {}
         sf_ge = _sf_count(c) > 0 or bool(src["sf"].get(sid))
         st, source, contra = decider(src["stan"].get(sid), bool(b.get("ge")), sf_ge, sid in src["cloture"], b.get("palier"),
-                                     sid in src["boost"])
+                                     sid in src["boost"], dans_base=sid in src["base"])
         site = sites.get(sid)
         if site is None:
             if st == GE_FIXE or sid in src["base"] or sid in src["stan"]:
@@ -235,10 +251,11 @@ def calculer(mois: str | None = None, user: str = "", ecrire: bool = True) -> di
             continue
         if site.statut_ge_manuel:
             st, source = site.statut_ge, f"Correction manuelle ({site.statut_ge_maj_par or 'n.d.'})"
-        for t in contra:
-            issue("SOURCES_CONTRADICTOIRES", sid, t + f" → retenu : {st or 'non renseigné'}")
         if b.get("ge") and sid in src["cloture"]:
             issue("GE_BASE_SANS_GE_CLOTURE", sid, "la Base GE déclare un GE, la clôture dit « sans GE et sans cuve »")
+            contra = [t for t in contra if "clôture" not in t]   # déjà signalé par ce contrôle
+        for t in contra:
+            issue("SOURCES_CONTRADICTOIRES", sid, t + f" → retenu : {st or 'non renseigné'}")
         if c and c.get("has_genset_enoc") and not c.get("has_genset_snowflake"):
             issue("GE_SEULEMENT_ENOC", sid, f"ENOC : {c.get('nb_ge_enoc') or '?'} GE ; Snowflake : aucun")
         elif c and c.get("has_genset_snowflake") and not c.get("has_genset_enoc"):

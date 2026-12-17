@@ -22,19 +22,29 @@ def sources(**kw):
 
 
 class DeciderTests(TestCase):
-    def test_priorites(self):
+    def test_fichiers_de_configuration_d_abord(self):
+        """Décision du 17/12/2026 : Base GE puis clôture (Configuration) font foi ; Stan et Snowflake en repli seulement."""
         d = R.decider
-        self.assertEqual(d(True, False, False, False, None, False)[0], R.GE_FIXE)
-        st, _src, contra = d(False, True, False, False, None, False)       # Stan l'emporte, contradiction signalée
-        self.assertEqual(st, R.SANS_GE)
+        AVEC, SANS, HORS = "Site facturé avec GE", "Site facturé sans GE", "Site Hors Scope ESCO"
+        self.assertEqual(d(None, True, False, False, None, False)[0], R.GE_FIXE)            # GE déclaré dans la Base GE
+        self.assertEqual(d(None, False, False, False, AVEC, False)[0], R.GE_FIXE)
+        st, src, contra = d(False, True, False, False, AVEC, False)                         # Base GE l'emporte sur Stan
+        self.assertEqual(st, R.GE_FIXE)
+        self.assertIn("Base GE", src)
         self.assertTrue(contra)
-        self.assertEqual(d(None, True, False, True, None, False)[0], R.GE_FIXE)   # Base GE avant la clôture
-        self.assertEqual(d(None, False, True, False, None, False)[0], R.GE_FIXE)  # Snowflake
-        self.assertEqual(d(None, False, False, True, None, False)[0], R.SANS_GE)
-        self.assertEqual(d(None, False, False, False, "Site facturé sans GE", False)[0], R.SANS_GE)
-        self.assertEqual(d(None, False, False, False, None, False)[0], None)      # non renseigné, jamais « sans GE »
-        self.assertEqual(d(False, False, False, False, None, True)[0], R.GE_MOBILE)  # sans GE + carburant reçu
-        self.assertEqual(d(True, False, False, False, None, True)[0], R.GE_FIXE)   # un GE fixe n'est pas « boosté »
+        st, _src, contra = d(True, False, True, False, SANS, False)                         # Base GE « sans GE » l'emporte
+        self.assertEqual(st, R.SANS_GE)
+        self.assertEqual(len(contra), 2)
+        self.assertEqual(d(None, False, False, False, HORS, False)[0], R.SANS_GE)
+        self.assertEqual(d(None, True, False, False, SANS, False)[0], R.GE_FIXE)            # GE installé non facturé
+        st, src, contra = d(True, False, False, True, None, False, dans_base=False)         # absent de la Base : clôture
+        self.assertEqual((st, bool(contra)), (R.SANS_GE, True))
+        self.assertIn("Clôture", src)
+        self.assertEqual(d(True, False, False, False, None, False, dans_base=False)[1], "Repli — fichier Stan : facturé avec GE")
+        self.assertEqual(d(None, False, True, False, None, False, dans_base=False)[0], R.GE_FIXE)   # repli Snowflake
+        self.assertEqual(d(None, False, False, False, None, False, dans_base=False)[0], None)     # jamais « sans GE » par défaut
+        self.assertEqual(d(None, False, False, False, SANS, True)[0], R.GE_MOBILE)                 # sans GE + carburant reçu
+        self.assertEqual(d(None, True, False, False, AVEC, True)[0], R.GE_FIXE)                    # un GE fixe n'est pas « boosté »
 
 
 class CalculTests(TestCase):
@@ -116,6 +126,16 @@ class CalculTests(TestCase):
         from fuel_tracking.models import CphMappingHistory
 
         self.assertIn("BKL_0086", CphMappingHistory.objects.latest("pk").comment)
+
+
+class ImportConfigurationTests(TestCase):
+    def test_recalcul_demande_apres_import_base_ge(self):
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        with mock.patch("fuel_tracking.tasks.referentiel_ge.delay") as delay, self.captureOnCommitCallbacks(execute=True):
+            P.demander_referentiel_ge()
+        delay.assert_called_once()
+        self.assertEqual(set(P.REFERENTIEL_SOURCES), {"BASE_GE", "CLOSING", "FIABILITE_CAPTEURS", "BASE_CUVES"})
 
 
 class ApiTests(TestCase):
