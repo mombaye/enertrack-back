@@ -121,8 +121,10 @@ def process_file(batch, file_bytes: bytes, file_name: str) -> dict:
             if ni:
                 stats["fuel_sensor_non_installe"] += 1
             if resolved is None:
-                msgs.append({"code": "SITE_INCONNU", "message": "Site absent de Gestion des sites : conservé sous l'identifiant brut."})
-                status = Row.ValidationStatus.WARNING
+                from fuel_tracking.services.sites_en_attente import CODE, MESSAGE   # lot R2 : en attente, jamais chargé
+
+                msgs.append({"code": CODE, "message": MESSAGE})
+                status = Row.ValidationStatus.PENDING
                 stats["sites_inconnus"] += 1
         out.append(Row(batch=batch, sheet_name=name, row_number=k, raw_payload=raw, site_id_raw=site_raw, site_id_resolved=resolved,
                        validation_status=status, messages=msgs, row_fingerprint=F.fingerprint(SOURCE_TYPE, key, fuel, debit)))
@@ -141,7 +143,7 @@ def statuts() -> dict[str, dict]:
     out: dict[str, dict] = {}
     for sid_res, sid_raw, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
                                   .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
-        key = (sid_res or sid_raw or "").strip().upper()
+        key = (sid_res or "").strip().upper()   # lot R2 : site inconnu en attente, jamais lu
         if key and key not in out:
             raw = raw or {}
             fs = raw.get("fuel_sensor_fiable")

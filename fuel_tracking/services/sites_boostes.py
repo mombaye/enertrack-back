@@ -97,7 +97,7 @@ def base_ge_sites() -> tuple[dict, str | None]:
     out = {}
     for res, brut, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
                            .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
-        k = (res or brut or "").strip().upper()
+        k = (res or "").strip().upper()   # lot R2 : ligne à site inconnu en attente, jamais lue
         if not k or k in out:
             continue
         raw = raw or {}

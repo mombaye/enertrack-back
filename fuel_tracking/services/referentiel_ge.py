@@ -226,6 +226,14 @@ def calculer(mois: str | None = None, user: str = "", ecrire: bool = True) -> di
     if not mois:
         t = date.today().replace(day=1) - timedelta(days=1)
         mois = t.strftime("%Y-%m")
+    repris = {}
+    if ecrire:   # lignes d'import en attente (site inconnu) : reprises si le site existe maintenant
+        from fuel_tracking.services.sites_en_attente import reprendre
+
+        try:
+            repris = reprendre()
+        except Exception:  # noqa: BLE001 — jamais bloquant pour le référentiel
+            log.exception("Référentiel GE : reprise des lignes en attente impossible")
     src = _sources(mois)
     sites = {s.site_id.upper(): s for s in Site.objects.all()}
     connus = set(src["stan"]) | {k for k, c in src["conso"].items() if c.get("has_genset_snowflake") or c.get("has_genset_enoc")} \
@@ -297,7 +305,8 @@ def calculer(mois: str | None = None, user: str = "", ecrire: bool = True) -> di
               "non_renseignes": sum(1 for v in statuts.values() if v is None), "ge": len(ges_all),
               "ge_par_statut": {k: sum(1 for g in ges_all if g["statut_validation"] == k) for k in ("AUTO", "A_VALIDER", "VALIDE", "REJETE")},
               "a_corriger": len(issues), "sources_absentes": src["absentes"], "base_ge": src.get("base_fichier"),
-              "mois_conso": src.get("conso_mois"), "calcule_le": now.isoformat(), "calcule_par": user or "calcul automatique"}
+              "mois_conso": src.get("conso_mois"), "calcule_le": now.isoformat(), "calcule_par": user or "calcul automatique",
+              "lignes_reprises": {k: len(v) for k, v in repris.items()}, "lignes_en_attente": _en_attente()}
     if not ecrire:
         return {**resume, "issues": issues}
     with transaction.atomic():
@@ -335,6 +344,22 @@ def calculer(mois: str | None = None, user: str = "", ecrire: bool = True) -> di
                 FuelTankMaster.objects.filter(pk=t.pk).update(fuel_sensor=fs, fuel_sensor_fiable=fiable)
     _memoriser({**resume, "issues": issues})
     return resume
+
+
+def _en_attente() -> dict:
+    """Lignes d'import en attente (site inconnu) du dernier fichier Base GE et Fiabilité capteurs."""
+    from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
+    from fuel_tracking.services.sites_en_attente import SOURCES
+
+    out = {}
+    try:
+        for s in SOURCES:
+            b = B.objects.filter(source_type=s).exclude(status__in=("REJECTED", "FAILED")).order_by("-received_at", "-pk").first()
+            if b is not None:
+                out[s] = Row.objects.filter(batch=b, site_id_resolved__isnull=True, validation_status="PENDING").count()
+    except Exception:  # noqa: BLE001
+        log.exception("Référentiel GE : lignes en attente non comptées")
+    return out
 
 
 def _fusions(issue, libelle: str, valeurs) -> None:

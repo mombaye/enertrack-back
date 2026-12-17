@@ -268,6 +268,11 @@ class StockRegistryView(APIView):
 
     def get(self, request):
         rows, kpis = build_registry_rows()
+        # Lot R2 (17/12/2026) : « N sites avec un stock retenu sur M sites avec GE du référentiel » (avant tout filtre). Le
+        # registre garde tous les sites (une cuve peut exister sans GE) ; seul l'effectif GE est commun aux 7 écrans.
+        from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge
+
+        perimetre_ge = _bloc_ge([r["site_id"] for r in rows if r["statut"] == "RETENU"], regle_ecran="Sites de Gestion des sites")
         q = request.query_params
         search = (q.get("search") or "").strip().lower()
         if search:
@@ -293,6 +298,7 @@ class StockRegistryView(APIView):
             "data": rows[start:start + limit],
             "pagination": _pagination(page, limit, total),
             "kpis": kpis,
+            "perimetre_ge": perimetre_ge,
             "alert_labels": ALERT_LABELS,
             "statut_labels": STATUT_LABELS,
             "can_validate": getattr(request.user, "role", None) in VALIDATOR_ROLES,

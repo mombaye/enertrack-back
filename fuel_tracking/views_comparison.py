@@ -313,7 +313,7 @@ def _cached_build(d_from, d_to, p):
 
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne", "seuil", "seuil_target", "seuil_mensuel")}
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version()], default=str)
-    key = "fuel-conso-build-v10:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-build-v11:" + hashlib.sha1(raw.encode()).hexdigest()
     try:   # 14/12/2026 : Redis indisponible → calcul direct, l'écran ne tombe pas en 500
         data = cache.get(key)
     except Exception:

@@ -556,7 +556,14 @@ def snowflake_sites() -> tuple[set[str], set[str]] | None:
 def perimeter_sites(month: str) -> set[str]:
     """PÉRIMÈTRE de suivi carburant d'un mois (base de tous les totaux, KPI et contrôles), décision du 18/11/2026 :
       sites AVEC GE selon l'inventaire Snowflake + sites qui ont un stock de carburant dans les fichiers de clôture (sans ceux
-      déclarés « sans GE et sans cuve ») — aucun site qui a du carburant n'est perdu si l'inventaire Snowflake est incomplet."""
+      déclarés « sans GE et sans cuve ») — aucun site qui a du carburant n'est perdu si l'inventaire Snowflake est incomplet.
+    Lot R2 (17/12/2026) : dès que le référentiel GE est calculé, le périmètre est celui-là (sites « GE fixe », tirés des
+    fichiers de Configuration) — le même pour les 7 écrans Fuel ; la règle ci-dessus ne sert plus qu'en repli."""
+    from fuel_tracking.services.perimetre_ge import ensemble
+
+    ref = ensemble()
+    if ref is not None:
+        return ref
     sf = snowflake_sites()
     return (sf[1] if sf is not None else set()) | fuel_stock_sites(month) | base_ge_sites()
 
@@ -655,6 +662,9 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
     # hors périmètre carburant, non affichés. Sites absents de l'inventaire : affichés pour information, exclus des totaux.
     from fuel_tracking.services.output_app_fuel import sites_without_genset
 
+    from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge, ensemble as _ensemble_ge
+
+    ref_ge = _ensemble_ge()
     base = perimeter_sites(d_from.strftime("%Y-%m"))
     sf = snowflake_sites()
     sans_ge = (((sf[0] - sf[1]) - base) if sf is not None else sites_without_genset(d_from.strftime("%Y-%m"), latest=True)) - set(bge) - set(boost)
@@ -667,11 +677,15 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
                                             "hors total de variation, hors « Nbre de sites avec GE » et hors des 3 analyses (addendum v1.1)."}
             continue
         ok = (not base) or r["site_id"].upper() in base
-        motif = None if ok else ("Site hors périmètre (ni GE dans l'inventaire Snowflake, ni stock dans les fichiers de clôture) : affiché pour information, "
+        motif = None if ok else ("Site hors des sites avec GE du référentiel (fichiers de Configuration) : affiché pour information, "
+                                 "exclu des totaux et des indicateurs." if ref_ge is not None else
+                                 "Site hors périmètre (ni GE dans l'inventaire Snowflake, ni stock dans les fichiers de clôture) : affiché pour information, "
                                  "exclu des totaux et des indicateurs." if sf is not None
                                  else "Site absent du fichier Closing (base de référence) : affiché pour information, exclu des totaux et des indicateurs.")
         r["correspondance"] = {"base_closing": ok, "utilise": ok, "motif": motif}
     _attach_ge(rows)   # fabricant / type / source de GE, comme dans le tableau : filtrables
+    perimetre_ge = _bloc_ge([r["site_id"] for r in rows if r["correspondance"]["utilise"] and not r.get("boost")], ref_ge,
+                            "Inventaire Snowflake + clôture + Base GE")
     # nombre de sites par statut avec les AUTRES filtres (le filtre de statut lui-même ne doit pas vider les compteurs)
     # liste des sites de la période (pour les suggestions de la barre de recherche), avant tout filtre
     site_options = [{"id": sid, "nom": nom} for sid, nom in sorted({(r["site_id"], r["site_name"] or "") for r in rows})]
@@ -712,7 +726,7 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
                  "sans_ge_exclus": n_sans_ge,
                  "sans_correspondance": {"sites": sum(1 for r in rows if not r["correspondance"]["utilise"]), "base_closing_sites": len(base),
                                          "note": "Sites hors du fichier Closing : affichés, non utilisés dans les totaux."}},
-        "rows": rows, "labels": LABELS, "aide": HELP,
+        "rows": rows, "labels": LABELS, "aide": HELP, "perimetre_ge": perimetre_ge,
         # KPI dynamiques : période exacte affichée et, si un filtre est actif, seulement les sites affichés
         "kpis_closing": _closing_kpis(d_from, d_to, {r["site_id"].upper() for r in rows if r["correspondance"]["utilise"]}
                                       if _has_filter(params) else None),

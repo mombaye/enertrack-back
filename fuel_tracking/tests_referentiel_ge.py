@@ -166,3 +166,46 @@ class ApiTests(TestCase):
         self.assertIn("statut_ge", SiteSerializer.Meta.read_only_fields)
         d = self.c.get("/api/fuel-tracking/referentiel-ge/sites/DKR_0001/").json()
         self.assertEqual((d["statut_ge"], d["ge"], d["cuves"]), ("GE_FIXE", [], []))
+
+
+class PerimetreGeTests(TestCase):
+    """Lot R2 § 2.2 : un seul ensemble « sites avec GE » (statut GE fixe du référentiel) pour les 7 écrans Fuel."""
+
+    def setUp(self):
+        cache.clear()
+
+    def test_referentiel_non_calcule_regle_de_l_ecran(self):
+        from fuel_tracking.services import perimetre_ge as P
+
+        Site.objects.create(site_id="DKR_0001", name="A")
+        self.assertIsNone(P.ensemble())
+        b = P.bloc(["DKR_0001"], regle_ecran="Snowflake")
+        self.assertEqual((b["disponible"], b["sites_avec_ge"], b["calcules"]), (False, None, 1))
+        self.assertTrue(P.garder(None, "XYZ"))
+
+    def test_meme_ensemble_et_n_calcules_sur_m(self):
+        from fuel_tracking.models import FuelStockSnapshot
+        from fuel_tracking.services import perimetre_ge as P
+        from fuel_tracking.services.conso_comparison import perimeter_sites
+
+        Site.objects.create(site_id="DKR_0001", name="A", statut_ge="GE_FIXE")
+        Site.objects.create(site_id="DKR_0002", name="B", statut_ge="GE_FIXE")
+        Site.objects.create(site_id="DKR_0003", name="C", statut_ge="SANS_GE")
+        Site.objects.create(site_id="DKR_0004", name="D", statut_ge="GE_MOBILE")
+        self.assertEqual(P.ensemble(), {"DKR_0001", "DKR_0002"})          # GE fixe seulement (spec § 2.2)
+        self.assertEqual(perimeter_sites("2026-11"), {"DKR_0001", "DKR_0002"})   # Suivis Conso et Validation conso
+        b = P.bloc(["dkr_0001", "DKR_0003"])
+        self.assertEqual((b["sites_avec_ge"], b["calcules"], b["hors_perimetre"]), (2, 1, 1))
+        self.assertEqual(b["libelle"], "1 calculés sur 2 sites avec GE")
+        self.assertEqual(P.bloc(["DKR_0001", "DKR_0002"])["libelle"], "2 sites avec GE")
+
+        # Stock : le référentiel l'emporte sur has_genset (Snowflake / ENOC)
+        FuelStockSnapshot.objects.create(site_id="DKR_0001", has_genset=False, stock_enoc_l=Decimal("100"))
+        FuelStockSnapshot.objects.create(site_id="DKR_0003", has_genset=True, stock_enoc_l=Decimal("50"))
+        c = APIClient()
+        c.force_authenticate(get_user_model().objects.create_user("an", "a@x.sn", "p", role="admin"))
+        d = c.get("/api/fuel-tracking/stock/").json()
+        self.assertEqual((d["kpis"]["sites_avec_ge"], d["kpis"]["sites_sans_ge"]), (1, 1))
+        self.assertEqual(d["perimetre_ge"]["libelle"], "1 calculés sur 2 sites avec GE")
+        ge_only = c.get("/api/fuel-tracking/stock/?has_genset=true").json()
+        self.assertEqual([r["site_id"] for r in ge_only["data"]], ["DKR_0001"])

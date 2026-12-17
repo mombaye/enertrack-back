@@ -152,8 +152,10 @@ def process_base_ge_file(batch, file_bytes: bytes, file_name: str) -> dict:
             else:
                 stats["types"] += 1
             if resolved is None:
-                msgs.append({"code": "SITE_INCONNU", "message": "Site absent de Gestion des sites : conservé sous l'identifiant brut."})
-                status = Row.ValidationStatus.WARNING
+                from fuel_tracking.services.sites_en_attente import CODE, MESSAGE   # lot R2 : en attente, jamais chargé
+
+                msgs.append({"code": CODE, "message": MESSAGE})
+                status = Row.ValidationStatus.PENDING
                 stats["sites_inconnus"] += 1
         out.append(Row(batch=batch, sheet_name=name, row_number=k, raw_payload=raw, site_id_raw=site_raw, site_id_resolved=resolved,
                        validation_status=status, messages=msgs, row_fingerprint=F.fingerprint("BASE_GE", key, typ)))
@@ -176,7 +178,7 @@ def _latest_rows() -> tuple[dict, str | None]:
                                   .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
         if not (raw or {}).get("type_ge"):
             continue
-        key = (sid_res or sid_raw or "").upper()
+        key = (sid_res or "").strip().upper()   # lot R2 : site inconnu en attente, jamais lu
         if key and key not in out:
             out[key] = raw
     return out, b.file_name
@@ -196,7 +198,7 @@ def latest_sites() -> dict[str, str | None]:
     out: dict[str, str | None] = {}
     for sid_res, sid_raw, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
                                   .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
-        key = (sid_res or sid_raw or "").strip().upper()
+        key = (sid_res or "").strip().upper()   # lot R2 : site inconnu en attente, jamais lu
         if filtre and not (raw or {}).get("declare_ge"):
             continue
         if key and key not in out:
@@ -344,7 +346,7 @@ def latest_batteries() -> tuple[dict[str, float], str | None]:
     seen = set()
     for sid_res, sid_raw, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
                                   .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
-        key = (sid_res or sid_raw or "").strip().upper()
+        key = (sid_res or "").strip().upper()   # lot R2 : site inconnu en attente, jamais lu
         if not key or key in seen:
             continue
         seen.add(key)
@@ -366,7 +368,7 @@ def latest_inventaire() -> tuple[dict[str, dict], str | None]:
     out: dict[str, dict] = {}
     for sid_res, sid_raw, raw in (Row.objects.filter(batch=b).exclude(validation_status="REJECTED").order_by("row_number")
                                   .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
-        key = (sid_res or sid_raw or "").strip().upper()
+        key = (sid_res or "").strip().upper()   # lot R2 : site inconnu en attente, jamais lu
         inv = (raw or {}).get("inventaire")
         if key and inv and key not in out:
             out[key] = inv

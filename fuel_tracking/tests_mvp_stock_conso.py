@@ -2278,6 +2278,10 @@ class BaseGeImportTests(MvpBase):
                            [None, "KDG_2714", "S1", "SDMO", "K33", 30, 3460],
                            [None, "DKR_2842", "S2", "SDMO", "K22", 20, None],
                            [None, "ZIG_0008", "S3", None, None, None, 0]])
+        from core.models import Site
+
+        for sid in ("KDG_2714", "DKR_2842", "ZIG_0008"):   # lot R2 : un site inconnu de Gestion des sites reste en attente
+            Site.objects.get_or_create(site_id=sid, defaults={"name": sid})
         P.process_bytes(data, "Base_GE_VF6.xlsx", "BASE_GE", origin="UPLOAD")
         caps, f = BG.latest_batteries()
         self.assertEqual((caps, f), ({"KDG_2714": 3460.0}, "Base_GE_VF6.xlsx"))
@@ -2303,6 +2307,10 @@ class BaseGeImportTests(MvpBase):
                            [None, "BGE_0002", "TYPO SEULE", None, None, "A_Ax_S1", None, None, None, 570],
                            [None, "BGE_0003", "SANS GE", None, None, None, None, None, None, 760],
                            [None, "BGE_0004", "ZERO", 0, "0", None, None, None, 0, None]])
+        from core.models import Site
+
+        for sid in ("BGE_0001", "BGE_0002", "BGE_0003", "BGE_0004"):   # lot R2 : site inconnu = ligne en attente
+            Site.objects.get_or_create(site_id=sid, defaults={"name": sid})
         b = P.process_bytes(data, "Base_GE_VF6 2.xlsx", "BASE_GE", origin="UPLOAD")
         self.assertTrue(b.summary["perimetre_ge"])
         self.assertEqual(b.summary["sites_perimetre"], 1)
@@ -2321,8 +2329,9 @@ class BaseGeImportTests(MvpBase):
         self.assertEqual(computed_kpis(date(2026, 10, 1), date(2026, 10, 31), {"BGE_0001"})["nb_sites"]["valeur"], 4)   # filtre : idem
 
     def test_tous_les_sites_du_fichier_affiches(self):
-        """Suivi Carburant : chaque site du fichier Base GE est une ligne du tableau, même sans bilan de stock, sans calcul CPH,
-        absent de Gestion des sites ou « sans GE » selon l'inventaire Snowflake ; valeurs absentes = n.d., jamais 0."""
+        """Suivi Carburant : chaque site du fichier Base GE est une ligne du tableau, même sans bilan de stock, sans calcul CPH
+        ou « sans GE » selon l'inventaire Snowflake ; valeurs absentes = n.d., jamais 0. Lot R2 (17/12/2026) : un site absent
+        de Gestion des sites ET de l'inventaire Snowflake est mis en attente (BGE_0009), jamais chargé."""
         from datetime import date
 
         from fuel_tracking.models import FuelSiteInventory as INV
@@ -2335,7 +2344,12 @@ class BaseGeImportTests(MvpBase):
         data = self._xlsx([[None, "Site ID", "NOM", "Type de GE", "Puissance GE (KVA)"],
                            [None, "BGE_0001", "SITE FICHIER", "SDMO - K22", 22],
                            [None, "SGE_0007", "SITE SANS GE SF", "SDMO - K33", 33],
-                           [None, "BGE_0003", None, None, None]])                               # type vide : site gardé
+                           [None, "BGE_0003", None, None, None],                                # type vide : site gardé
+                           [None, "BGE_0009", "INCONNU", "SDMO - K22", 22]])                    # site inconnu : en attente
+        from core.models import Site
+
+        Site.objects.create(site_id="BGE_0001", name="SITE FICHIER")
+        Site.objects.create(site_id="BGE_0003", name="")
         P.process_bytes(data, "Base_GE_VF6.xlsx", "BASE_GE", origin="UPLOAD")
         self.assertEqual(CC.base_ge_sites(), {"BGE_0001", "SGE_0007", "BGE_0003"})
         self.assertTrue({"BGE_0001", "SGE_0007", "BGE_0003"} <= CC.perimeter_sites("2026-10"))
@@ -5168,8 +5182,16 @@ class FiabiliteCapteursImportTests(TestCase):
         self.assertEqual(st["DKR_0001"]["debitmetre"], False)
         self.assertEqual((st["DKR_0002"]["fuel_sensor"], st["DKR_0002"]["debitmetre"]), (False, None))   # vide = non renseigné
         self.assertNotIn("DKR_0003", st)                                  # « peut-être » : ligne rejetée, jamais devinée
-        self.assertEqual(st["THS_9999"]["fuel_sensor"], True)            # site inconnu : conservé sous l'identifiant brut
+        # Lot R2 (17/12/2026) : site inconnu de Gestion des sites → ligne EN ATTENTE, jamais chargée (avant : identifiant brut)
+        self.assertNotIn("THS_9999", st)
         self.assertEqual((b.summary["rejetees"], b.summary["doublons"], b.summary["sites_inconnus"]), (1, 1, 1))
+        from fuel_tracking.models import FuelImportRow
+        from fuel_tracking.services.sites_en_attente import reprendre
+
+        self.assertEqual(FuelImportRow.objects.get(batch=b, site_id_raw="THS_9999").validation_status, "PENDING")
+        Site.objects.create(site_id="THS_9999", name="Thiès")            # le site est créé : la ligne est reprise sans réimport
+        self.assertEqual(reprendre(), {"FIABILITE_CAPTEURS": ["THS_9999"]})
+        self.assertEqual(FC.statuts()["THS_9999"]["fuel_sensor"], True)
         P.process_bytes(self._xlsx([["DKR_0001", "Dakar 1", "Non", "Non"]]), "fiabilite_v2.xlsx", "FIABILITE_CAPTEURS", origin="UPLOAD", move_files=False)
         st = FC.statuts()
         self.assertEqual(st["DKR_0001"]["fuel_sensor"], False)           # le dernier fichier remplace le précédent

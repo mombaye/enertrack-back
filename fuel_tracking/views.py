@@ -112,8 +112,18 @@ def _effective_ge_q(file_ge_site_ids):
     Snowflake/ENOC (has_genset=True) OU Typo simple Base GE.xlsx contient
     "GE". Ainsi, un site marqué facturation_avec_ge_fichier=False est
     définitivement exclu même si Snowflake dit has_genset=True.
+
+    Lot R2 (17/12/2026) : dès que le référentiel GE est calculé, la condition
+    est « site au statut GE fixe du référentiel » (fichiers de Configuration),
+    la même pour les 7 écrans Fuel ; la règle ci-dessus n'est plus qu'un repli.
     """
     from django.db.models import Q
+
+    from fuel_tracking.services.perimetre_ge import ensemble, identifiants_bruts
+
+    ref = ensemble()
+    if ref is not None:
+        return Q(site_id__in=identifiants_bruts(ref))
 
     # Stan authoritative when imported
     stan_yes = Q(facturation_avec_ge_fichier=True)
@@ -617,6 +627,11 @@ class FuelConsommationDashboardView(APIView):
             base_qs.order_by("month_year").values_list("month_year", flat=True).distinct()
         )
         total_ge_sites = base_qs.filter(month_year=all_months[-1]).count() if all_months else 0
+        from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge
+
+        _mois_ge = (request.query_params.get("to_month") or request.query_params.get("month") or "").strip() or (all_months[-1] if all_months else None)
+        perimetre_ge = _bloc_ge(base_qs.filter(month_year=_mois_ge).values_list("site_id", flat=True) if _mois_ge else [],
+                                regle_ecran="Fichier Stan, sinon Snowflake / ENOC ou Base GE")
 
         requested_month = (request.query_params.get("month") or "").strip()
         from_month = (request.query_params.get("from_month") or "").strip()
@@ -668,6 +683,7 @@ class FuelConsommationDashboardView(APIView):
             "ge_detection": ge_detection,
             "stan_kpis": dashboard_stan_kpis,
             "sites_hors_referentiel": sites_hors_referentiel,
+            "perimetre_ge": perimetre_ge,
         })
 
 
@@ -757,6 +773,12 @@ class FuelCommandeView(APIView):
             "nb_sites_commande_positive": kpis["nb_sites_commande_positive"],
             "nb_sites_stock_negatif": kpis["nb_sites_stock_negatif"],
         }
+        # Lot R2 (17/12/2026) : la liste reste celle du fichier Ops (on ne masque aucune commande) ; le bloc dit combien de
+        # sites du fichier sont parmi les sites avec GE du référentiel, et chaque ligne hors de cet ensemble est marquée.
+        from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge, ensemble as _ensemble_ge, garder
+
+        _ref = _ensemble_ge()
+        perimetre_ge = _bloc_ge(kpis_qs.values_list("site_id", flat=True), _ref, "Sites du fichier Ops")
 
         try:
             page = max(1, int(request.query_params.get("page", 1)))
@@ -776,6 +798,7 @@ class FuelCommandeView(APIView):
             return {
                 "site_id": row.site_id,
                 "hors_referentiel": not in_referential(row.site_id, ref_ids),
+                "hors_perimetre_ge": not garder(_ref, row.site_id),
                 "site_name": row.site_name,
                 "typologie_contractuelle": row.typologie_contractuelle,
                 "load_commande": float(row.load_commande),
@@ -807,6 +830,7 @@ class FuelCommandeView(APIView):
                 "kpis": kpis,
                 "sites_hors_referentiel": sites_hors_referentiel,
             },
+            "perimetre_ge": perimetre_ge,
         })
 
 
@@ -896,8 +920,16 @@ class FuelCommandeEstimationView(APIView):
         from fuel_tracking.views_bi import scope_q
 
         # Périmètre Sénégal (demande métier 2026-11) : mêmes sites que les vues BI.
+        # Lot R2 (17/12/2026) : sites avec GE = statut GE fixe du référentiel (même ensemble que les 6 autres écrans Fuel) ;
+        # has_genset (Snowflake / ENOC) seulement si le référentiel n'a jamais été calculé.
+        from django.db.models import Q
+
+        from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge, ensemble as _ensemble_ge, identifiants_bruts
+
+        _ref = _ensemble_ge()
+        _ge_q = Q(site_id__in=identifiants_bruts(_ref)) if _ref is not None else Q(has_genset=True)
         rows, _ = restrict(FuelConsommationMonthly.objects.filter(
-            scope_q(), month_year__in=available_months, has_genset=True,
+            _ge_q, scope_q(), month_year__in=available_months,
         ))
         rows = rows.values(
             "site_id", "site_name", "month_year", "year", "month",
@@ -935,7 +967,8 @@ class FuelCommandeEstimationView(APIView):
 
         stock_by_site = {
             # Stock COURANT uniquement : les snapshots fin de mois archivés (snapshot_year renseigné) sont dans la même table.
-            s.site_id: s for s in FuelStockSnapshot.objects.filter(site_id__in=by_site.keys(), has_genset=True, snapshot_year__isnull=True)
+            s.site_id: s for s in FuelStockSnapshot.objects.filter(site_id__in=by_site.keys(), snapshot_year__isnull=True)
+            if _ref is not None or s.has_genset   # référentiel calculé : le site est déjà dans le périmètre GE
         }
 
         last_ops_month = FuelSuiviCommandeSite.objects.order_by("-month_year").values_list("month_year", flat=True).first()
@@ -1028,6 +1061,7 @@ class FuelCommandeEstimationView(APIView):
             "marge_pct": marge,
             "kpis": kpis,
             "sites": results,
+            "perimetre_ge": _bloc_ge([r["site_id"] for r in results], _ref, "Snowflake / ENOC (has_genset), Sénégal"),
         })
 
 
@@ -1081,19 +1115,28 @@ class FuelStockListView(APIView):
         # filtre has_genset=false soit demandé ou non — évite qu'ils
         # retombent à 0 par contradiction avec le filtre actif. Seuils
         # identiques à FillBar (StockSheet.tsx) : critique <15%, alerte <40%.
+        # Lot R2 (17/12/2026) : « avec GE » = statut GE fixe du référentiel (fichiers de Configuration), le même ensemble que
+        # les 6 autres écrans Fuel ; has_genset (Snowflake / ENOC) seulement si le référentiel n'a jamais été calculé.
+        from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge, ensemble as _ensemble_ge, identifiants_bruts
+
+        _ref = _ensemble_ge()
+        ge_q = Q(site_id__in=identifiants_bruts(_ref)) if _ref is not None else Q(has_genset=True)
+        sans_ge_q = ~ge_q if _ref is not None else Q(has_genset=False)
         ge_counts = qs.aggregate(
-            sites_avec_ge=Count("id", filter=Q(has_genset=True)),
-            sites_sans_ge=Count("id", filter=Q(has_genset=False)),
-            sites_stock_critique=Count("id", filter=Q(has_genset=True, stock_snowflake_pct__lt=15)),
-            sites_stock_alerte=Count("id", filter=Q(has_genset=True, stock_snowflake_pct__gte=15, stock_snowflake_pct__lt=40)),
-            sites_sans_aucun_stock=Count("id", filter=Q(has_genset=True, stock_snowflake_l__isnull=True, stock_enoc_l__isnull=True)),
+            sites_avec_ge=Count("id", filter=ge_q),
+            sites_sans_ge=Count("id", filter=sans_ge_q),
+            sites_stock_critique=Count("id", filter=ge_q & Q(stock_snowflake_pct__lt=15)),
+            sites_stock_alerte=Count("id", filter=ge_q & Q(stock_snowflake_pct__gte=15, stock_snowflake_pct__lt=40)),
+            sites_sans_aucun_stock=Count("id", filter=ge_q & Q(stock_snowflake_l__isnull=True, stock_enoc_l__isnull=True)),
         )
+        perimetre_ge = _bloc_ge(qs.filter(ge_q).filter(Q(stock_snowflake_l__isnull=False) | Q(stock_enoc_l__isnull=False))
+                                .values_list("site_id", flat=True), _ref, "Snowflake / ENOC (has_genset)")
 
         has_genset_param = (request.query_params.get("has_genset") or "").strip().lower()
         if has_genset_param in ("true", "1"):
-            qs = qs.filter(has_genset=True)
+            qs = qs.filter(ge_q)
         elif has_genset_param in ("false", "0"):
-            qs = qs.filter(has_genset=False)
+            qs = qs.filter(sans_ge_q)
 
         agg = qs.aggregate(
             total_sites=Count("id"),
@@ -1177,4 +1220,5 @@ class FuelStockListView(APIView):
             "sources": sources,
             "kpis": kpis,
             "sites_hors_referentiel": sites_hors_referentiel,
+            "perimetre_ge": perimetre_ge,   # lot R2 : « N avec un stock connu sur M sites avec GE »
         })

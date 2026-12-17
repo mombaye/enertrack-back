@@ -454,7 +454,14 @@ def build_inputs(month: date, sites: set[str] | None = None, p: dict | None = No
                                                         "Spec §16.4 / §16.5 : format ERP et prix de valorisation non arrêtés (valorisation_xof vide).",
                                                         "Spec §3.1 : cos φ par GE et date de mise en service absents du référentiel (0,8 ; vieillissement inactif).",
                                                         "Spec §3.1 / R-03 : attributs facturé / fuel géré / hub non historisés : périmètre = périmètre Suivi Carburant (18/11)."],
-                 "fenetre": [lo.isoformat(), hi.isoformat()], "nb_sites": len(out)}
+                 "fenetre": [lo.isoformat(), hi.isoformat()], "nb_sites": len(out),
+                 "perimetre_ge": _bloc_ge(out)}   # lot R2 : « N calculés sur M sites avec GE », figé dans le run
+
+
+def _bloc_ge(out) -> dict:
+    from fuel_tracking.services.perimetre_ge import bloc
+
+    return bloc(list(out), regle_ecran="Périmètre Suivi Carburant (inventaire Snowflake + clôture + Base GE)")
 
 
 def parse_inputs(inp: dict) -> dict:

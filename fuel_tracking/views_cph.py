@@ -612,6 +612,12 @@ class CphPeriodView(APIView):
         except ValueError as e:
             return Response({"detail": str(e)}, status=400)
         synthesis = _synthesis(rows)
+        # Lot R2 (17/12/2026) : « N calculés sur M sites avec GE du référentiel » — le calcul CPH exige les heures de
+        # marche Snowflake, il reste donc sur les sites que Snowflake suit ; l'écart avec le référentiel est affiché.
+        from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge
+
+        perimetre_ge = _bloc_ge([r["site_id"] for r in rows if _ge(r) and r["cph_days"] > 0],
+                                regle_ecran="Inventaire Snowflake (dg_count > 0)")
         filtered = _apply_table_filters(rows, request.query_params)
         try:
             page = max(1, int(request.query_params.get("page", 1)))
@@ -623,7 +629,7 @@ class CphPeriodView(APIView):
         page_rows = filtered[(page - 1) * limit: page * limit]
         return Response({
             "start": start, "end": end, "days": (end - start).days + 1,
-            "synthesis": synthesis,
+            "synthesis": synthesis, "perimetre_ge": perimetre_ge,
             "data": [_site_summary(r) for r in page_rows],
             "pagination": {"page": page, "limit": limit, "total": total, "totalPages": total_pages,
                            "hasNext": page < total_pages, "hasPrev": page > 1},
