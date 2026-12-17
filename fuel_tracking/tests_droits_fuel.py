@@ -35,7 +35,7 @@ class DroitsFuelTests(TestCase):
     def test_matrice_stricte_des_qu_un_energy_desk_local_existe(self):
         edl = get_user_model().objects.create_user("edl", "edl@x.sn", "p", role="analyst", role_fuel=D.ENERGY_DESK_LOCAL)
         self.assertTrue(D.mode_strict())                                 # cache vidé par le signal de création
-        self.assertEqual(self._post(self.admin).status_code, 403)       # un admin ne valide pas une quantité
+        self.assertEqual(self._post(self.admin).status_code, 200)       # l'admin garde tous les droits (décision 17/12)
         r = self._post(self.support)
         self.assertEqual(r.status_code, 403)                            # support régional : aucune écriture
         self.assertIn("lot R7", r.json()["detail"])
@@ -56,4 +56,4 @@ class DroitsFuelTests(TestCase):
         self.assertEqual(d["actions"], {"importer": True, "certifier": False, "valider_quantite": True, "valider_cph": False,
                                         "corriger_referentiel": False, "envoyer_demande": True})
         c.force_authenticate(self.admin)
-        self.assertFalse(any(c.get("/api/fuel-tracking/droits/").json()["actions"].values()))
+        self.assertTrue(all(c.get("/api/fuel-tracking/droits/").json()["actions"].values()))   # admin : tout

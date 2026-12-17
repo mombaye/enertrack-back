@@ -8,11 +8,14 @@
 | Support régional Energy Desk | oui     | aucune écriture sur les quantités ni sur les validations                            |
 | O&M                          | oui     | justification des écarts de commande                                                |
 | Direction                    | oui     | aucune                                                                              |
-| Admin plateforme             | oui     | utilisateurs, paramètres techniques ; ne valide AUCUNE quantité                     |
+| Admin plateforme             | oui     | TOUT (décision du 17/12/2026, l'emporte sur la spec R7 « un admin ne valide pas »)  |
 
 TRANSITION (pour ne bloquer personne au déploiement) : tant qu'AUCUN compte actif n'a le rôle « Energy Desk Manager
 local » (seul valideur), l'ancienne règle s'applique (rôles plateforme admin / manager valident tout). Dès qu'un compte
-actif reçoit ce rôle, la matrice ci-dessus s'applique strictement à tous, admins compris."""
+actif reçoit ce rôle, la matrice ci-dessus s'applique strictement à tous les autres comptes.
+
+ADMIN : le rôle plateforme « admin » voit et fait tout dans le module Fuel, dans les deux modes (décision du user du
+17/12/2026 : « le compte admin doit avoir la vue sur toutes ces parties », précisé « tout voir et tout faire »)."""
 from __future__ import annotations
 
 from django.core.cache import cache
@@ -40,6 +43,7 @@ MATRICE = {
     CORRIGER_REFERENTIEL: {ENERGY_DESK_LOCAL},
     ENVOYER_DEMANDE: {FUEL_MANAGER, ENERGY_DESK_LOCAL},
 }
+ADMIN = "admin"
 LEGACY_ROLES = {"admin", "manager"}       # ancienne règle (rôle plateforme), active pendant la transition
 _CACHE_KEY = "fuel-droits-strict-v1"
 
@@ -62,6 +66,8 @@ def vider_cache() -> None:
 def peut(user, action: str) -> bool:
     if not (user and getattr(user, "is_authenticated", False) and getattr(user, "is_active", True)):
         return False
+    if getattr(user, "role", None) == ADMIN:   # l'admin plateforme a tous les droits Fuel (décision du 17/12/2026)
+        return True
     if not mode_strict():
         return getattr(user, "role", None) in LEGACY_ROLES
     return getattr(user, "role_fuel", "") in MATRICE.get(action, set())
@@ -77,7 +83,7 @@ def permission(action: str):
     """Classe de permission DRF pour une action de la matrice."""
 
     class _P(BasePermission):
-        message = f"Action réservée aux rôles Fuel : {', '.join(sorted(MATRICE[action]))} (lot R7)."
+        message = f"Action réservée aux rôles Fuel : {', '.join(sorted(MATRICE[action]))} et à l'admin (lot R7)."
 
         def has_permission(self, request, view):
             return peut(request.user, action)

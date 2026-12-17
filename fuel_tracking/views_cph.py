@@ -45,7 +45,7 @@ VALIDATOR_ROLES = D.LEGACY_ROLES
 
 class IsCphValidator(BasePermission):
     """Validation d'une quantité (cuve, relevé, mouvement, classification ENOC) : matrice Fuel du lot R7."""
-    message = "Validation réservée au Fuel Manager et à l'Energy Desk Manager local (lot R7) ; un admin ne valide pas une quantité."
+    message = "Validation réservée au Fuel Manager, à l'Energy Desk Manager local et à l'admin (lot R7)."
 
     def has_permission(self, request, view):
         return D.peut(request.user, D.VALIDER_QUANTITE)
