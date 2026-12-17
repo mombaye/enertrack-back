@@ -15,6 +15,8 @@ from fuel_tracking.views_balance import (StockBalanceCertifyView, StockBalanceCo
                                          StockBalanceListView, StockBalancePeriodsView, StockBalanceReconciliationView)
 from fuel_tracking.views_mvp import (StockReportListView, StockReportView, ImportAnalyzeView, ImportBatchReportView, PrioritiesView, StockReadingsView,
                                      TanksToProcessView)
+from fuel_tracking.views_referentiel import (ReferentielGeRecalculView, ReferentielGeSiteStatutView, ReferentielGeSiteView,
+                                             ReferentielGeView)
 from fuel_tracking.views_enoc import EnocMovementDetailView, EnocMovementListView, EnocMovementReconcileView, StockSiteBalanceView
 from fuel_tracking.views_stock import (
     EnergyAuditView,
@@ -131,6 +133,10 @@ urlpatterns = [
     path("cph/referentiel/", CphReferentielView.as_view(), name="fuel-cph-referentiel"),
     path("cph/abaque/import/", CphAbaqueImportView.as_view(), name="fuel-cph-abaque-import"),
     path("cph/mappings/auto-match/", CphMappingAutoMatchView.as_view(), name="fuel-cph-mapping-auto-match"),
+    path("referentiel-ge/", ReferentielGeView.as_view(), name="fuel-referentiel-ge"),
+    path("referentiel-ge/recalculer/", ReferentielGeRecalculView.as_view(), name="fuel-referentiel-ge-recalcul"),
+    path("referentiel-ge/sites/<str:site_id>/", ReferentielGeSiteView.as_view(), name="fuel-referentiel-ge-site"),
+    path("referentiel-ge/sites/<str:site_id>/statut/", ReferentielGeSiteStatutView.as_view(), name="fuel-referentiel-ge-site-statut"),
     path("cph/mappings/<int:pk>/validate/", CphMappingValidateView.as_view(), name="fuel-cph-mapping-validate"),
     path("cph/mappings/<int:pk>/unvalidate/", CphMappingUnvalidateView.as_view(), name="fuel-cph-mapping-unvalidate"),
     path("cph/curves/<str:curve_id>/approve/", CphCurveApproveView.as_view(), name="fuel-cph-curve-approve"),

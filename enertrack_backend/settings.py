@@ -300,6 +300,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'fuel_tracking.resync_fuel_daily_facts_nightly',
         'schedule': crontab(hour=2, minute=41),
     },
+    # Lot R2 : référentiel unique des sites et des GE + liste « À corriger » (après la relecture nocturne des GE)
+    'fuel-referentiel-ge-daily': {
+        'task': 'fuel_tracking.referentiel_ge',
+        'schedule': crontab(hour=6, minute=23),
+    },
     'fuel-cph-health-daily': {
         'task': 'fuel_tracking.check_cph_health_daily',
         'schedule': crontab(hour=6, minute=53),

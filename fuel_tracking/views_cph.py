@@ -957,10 +957,15 @@ class CphMappingValidateView(APIView):
         m.match_reasons = [f"validé manuellement par {request.user.username} : {comment}"]
         m.save(update_fields=["validated_curve", "validated_by", "validated_at", "validation_comment",
                               "match_status", "match_method", "matched_at", "match_reasons"])
+        # Lot R2 (critère A4) : tous les GE du référentiel qui portent cette plaque passent en « validé » ; sites tracés
+        from fuel_tracking.services.referentiel_ge import appliquer_plaque
+
+        touches = appliquer_plaque(m)
         M.record_history(CphMappingHistory, m, old_status, old_curve, curve_id, "validation manuelle", m.validated_at,
-                         user=request.user, comment=comment)
+                         user=request.user, comment=comment + (f" — GE mis à jour sur {len(touches)} site(s) : {', '.join(touches[:50])}"
+                                                               if touches else ""))
         return Response({"id": m.id, "validated_curve_id": curve_id, "validated_at": m.validated_at,
-                         "match_status": m.match_status})
+                         "match_status": m.match_status, "sites_touches": touches})
 
 
 class CphMappingUnvalidateView(APIView):
@@ -983,9 +988,12 @@ class CphMappingUnvalidateView(APIView):
         m.match_reasons = [f"correspondance rejetée par {request.user.username}" + (f" : {comment}" if comment else "")]
         m.save(update_fields=["validated_curve", "validated_by", "validated_at", "validation_comment",
                               "match_status", "match_method", "matched_at", "match_reasons"])
-        M.record_history(CphMappingHistory, m, old_status, old_curve, None, "rejet manuel", now,
-                         user=request.user, comment=comment)
-        return Response({"id": pk, "validated_curve_id": None, "match_status": m.match_status})
+        from fuel_tracking.services.referentiel_ge import appliquer_plaque
+
+        touches = appliquer_plaque(m)   # lot R2 : GE qui portent cette plaque → « rejeté »
+        M.record_history(CphMappingHistory, m, old_status, old_curve, None, "rejet manuel", now, user=request.user,
+                         comment=comment + (f" — GE mis à jour sur {len(touches)} site(s) : {', '.join(touches[:50])}" if touches else ""))
+        return Response({"id": pk, "validated_curve_id": None, "match_status": m.match_status, "sites_touches": touches})
 
 
 class CphMappingAutoMatchView(APIView):

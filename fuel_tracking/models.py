@@ -622,6 +622,45 @@ class FuelRapprochementThreshold(models.Model):
         return f"Seuils rapprochement [{self.label}] OK≤max({self.seuil_ok_l}L,{self.seuil_ok_pct}%) AJ≤max({self.seuil_aj_l}L,{self.seuil_a_justifier_pct}%)"
 
 
+class FuelGenset(models.Model):
+    """Référentiel unique des GE (addendum PO-1, lot R2, 17/12/2026) : un enregistrement par GE de chaque site « GE fixe ».
+    Construit par services/referentiel_ge.py : plaque lue (Base GE d'abord, puis Snowflake / ENOC), courbe CPH via la
+    correspondance de la plaque (CphInventoryMapping) ; statut de validation = statut de la correspondance de la plaque
+    (valider une plaque valide tous les GE qui la portent, critère A4). Valeur absente → NULL, jamais inventée."""
+
+    class StatutValidation(models.TextChoices):
+        AUTO = "AUTO", "Auto"
+        A_VALIDER = "A_VALIDER", "À valider"
+        VALIDE = "VALIDE", "Validé"
+        REJETE = "REJETE", "Rejeté"
+
+    ge_id = models.CharField(max_length=160, unique=True, help_text="<site_id>-GE<n>")
+    site_id = models.CharField(max_length=128, db_index=True)
+    numero = models.PositiveSmallIntegerField(default=1)
+    fabricant = models.CharField(max_length=120, blank=True, default="")
+    plaque_lue = models.CharField(max_length=200, blank=True, default="")
+    plaque_normalisee = models.CharField(max_length=200, blank=True, default="", db_index=True)
+    plaque_source = models.CharField(max_length=200, blank=True, default="")
+    modele_valide = models.CharField(max_length=160, blank=True, default="")
+    courbe_cph = models.ForeignKey("CphCurve", null=True, blank=True, on_delete=models.SET_NULL, related_name="gensets")
+    kva = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    prp_kw = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    statut_validation = models.CharField(max_length=10, choices=StatutValidation.choices, default=StatutValidation.A_VALIDER)
+    statut_motif = models.CharField(max_length=255, blank=True, default="")
+    valide_par = models.CharField(max_length=150, blank=True, default="")
+    valide_le = models.DateTimeField(null=True, blank=True)
+    actif = models.BooleanField(default=True, help_text="Faux si le GE n'apparaît plus dans les sources au dernier calcul.")
+    maj_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["site_id", "numero"]
+        verbose_name = "GE (référentiel)"
+        verbose_name_plural = "GE (référentiel)"
+
+    def __str__(self):
+        return f"{self.ge_id} {self.plaque_lue or 'plaque n.d.'} [{self.statut_validation}]"
+
+
 class RegleCertification(models.Model):
     """Règle UNIQUE de certification du module Fuel (addendum PO-1, lot R1, décision de Steve du 17/12/2026 ; spec v1.0 § 5.6) :
         écart = conso théorique − conso retenue ; seuil = max(seuil_fixe_l ; seuil_pct % × conso théorique)
@@ -1335,6 +1374,9 @@ class FuelTankMaster(models.Model):
     validation_reason = models.TextField(null=True, blank=True)
     validated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     validated_at = models.DateTimeField(null=True, blank=True)
+    # Lot R2 (17/12/2026) : statut du Fuel Sensor du site, repris du dernier fichier « Fiabilité capteurs » par le référentiel
+    fuel_sensor = models.CharField(max_length=14, blank=True, default="", help_text="OUI / NON / NON_INSTALLE ; vide = non renseigné.")
+    fuel_sensor_fiable = models.BooleanField(null=True, blank=True)
     active = models.BooleanField(default=True)
     comment = models.TextField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)

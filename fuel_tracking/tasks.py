@@ -358,6 +358,19 @@ def refresh_ge_info(self):
     return res
 
 
+@shared_task(bind=True, name="fuel_tracking.referentiel_ge", soft_time_limit=1800, time_limit=1900)
+def referentiel_ge(self, mois: str | None = None):
+    """Lot R2 : recalcul quotidien du référentiel unique des sites et des GE (statut GE, GE, capteurs) et de la liste
+    « À corriger » ; mois par défaut = mois précédent. Une source illisible est ignorée et signalée dans le résumé."""
+    from fuel_tracking.services.referentiel_ge import calculer
+
+    try:
+        return calculer(mois, user="tâche quotidienne")
+    except Exception:
+        logger.exception("[fuel_tracking] Échec du recalcul du référentiel GE")
+        return None
+
+
 @shared_task(bind=True, name="fuel_tracking.sync_fact_days", soft_time_limit=3 * 3600, time_limit=3 * 3600 + 300)
 @_exclusive("sync_fact_days", 3 * 3600)
 def sync_fact_days(self, days: list):

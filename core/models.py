@@ -106,6 +106,23 @@ class Site(models.Model):
 
     meter_status = models.CharField(max_length=50, null=True, blank=True)
 
+    # Référentiel unique GE (addendum PO-1, lot R2, 17/12/2026) : statut GE du site, calculé par
+    # fuel_tracking.services.referentiel_ge (Stan → Base GE / Snowflake → clôture → sites boostés) ; une correction manuelle
+    # (statut_ge_manuel=True) l'emporte sur les fichiers et n'est jamais écrasée. NULL = non renseigné (jamais « sans GE »).
+    STATUT_GE = [
+        ("GE_FIXE", "GE fixe"),
+        ("SANS_GE", "Sans GE"),
+        ("GE_MOBILE", "GE mobile ponctuel"),
+    ]
+    statut_ge = models.CharField(max_length=12, choices=STATUT_GE, null=True, blank=True, db_index=True)
+    nb_ge = models.IntegerField(null=True, blank=True)
+    statut_ge_source = models.CharField(max_length=120, blank=True, default="")
+    statut_ge_motif = models.TextField(blank=True, default="")
+    statut_ge_manuel = models.BooleanField(default=False)
+    statut_ge_mois = models.CharField(max_length=7, blank=True, default="", help_text="Mois (AAAA-MM) du dernier calcul.")
+    statut_ge_maj_le = models.DateTimeField(null=True, blank=True)
+    statut_ge_maj_par = models.CharField(max_length=150, blank=True, default="")
+
     # Métadonnées
     zone = models.CharField(max_length=3, choices=ZONE_CHOICES, null=True, blank=True)
     country = models.CharField(max_length=3, choices=COUNTRY_CHOICES, default='sen')

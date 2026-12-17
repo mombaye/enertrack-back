@@ -1,0 +1,148 @@
+"""Lot R2 (addendum PO-1, 17/12/2026) : référentiel unique des sites et des GE, liste « À corriger », critères A4 et A13."""
+from decimal import Decimal
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.test import TestCase
+from rest_framework.test import APIClient
+
+from core.models import Site
+from fuel_tracking.models import CphCurve, CphInventoryMapping, FuelConsommationMonthly, FuelGenset
+from fuel_tracking.services import referentiel_ge as R
+
+SRC = "fuel_tracking.services.referentiel_ge._sources"
+
+
+def sources(**kw):
+    base = {"stan": {}, "conso": {}, "conso_mois": "2026-11", "base": {}, "base_fichier": "Base GE VF5.xlsx", "base_types": {},
+            "base_fab": {}, "sf": {}, "enoc": {}, "cloture": set(), "boost": set(), "fiab": {}, "absentes": []}
+    base.update(kw)
+    return base
+
+
+class DeciderTests(TestCase):
+    def test_priorites(self):
+        d = R.decider
+        self.assertEqual(d(True, False, False, False, None, False)[0], R.GE_FIXE)
+        st, _src, contra = d(False, True, False, False, None, False)       # Stan l'emporte, contradiction signalée
+        self.assertEqual(st, R.SANS_GE)
+        self.assertTrue(contra)
+        self.assertEqual(d(None, True, False, True, None, False)[0], R.GE_FIXE)   # Base GE avant la clôture
+        self.assertEqual(d(None, False, True, False, None, False)[0], R.GE_FIXE)  # Snowflake
+        self.assertEqual(d(None, False, False, True, None, False)[0], R.SANS_GE)
+        self.assertEqual(d(None, False, False, False, "Site facturé sans GE", False)[0], R.SANS_GE)
+        self.assertEqual(d(None, False, False, False, None, False)[0], None)      # non renseigné, jamais « sans GE »
+        self.assertEqual(d(False, False, False, False, None, True)[0], R.GE_MOBILE)  # sans GE + carburant reçu
+        self.assertEqual(d(True, False, False, False, None, True)[0], R.GE_FIXE)   # un GE fixe n'est pas « boosté »
+
+
+class CalculTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        for sid, zone, scope, conf in (("DKR_0001", "DKR", "IN_SCOPE", "Outdoor"), ("BKL_0086", "BKL", "OUT_OF_SCOPE", "outdoor"),
+                                       ("KLK_0002", "KLD", "IN_SCOPE", "#N/A"), ("DBL_2207", "DBL", "IN_SCOPE", None),
+                                       ("THS_0003", "THS", "IN_SCOPE", None)):
+            Site.objects.create(site_id=sid, name=sid, zone=zone, scope_status=scope, configuration=conf)
+        self.curve = CphCurve.objects.create(curve_id="OLY-GEP30", manufacturer="OLYMPIAN", model="GEP30-1", model_key="gep301",
+                                             prp_kva=Decimal("30"), prp_kw=Decimal("24"), conso_25_l_h=Decimal("3"),
+                                             conso_50_l_h=Decimal("4"), conso_75_l_h=Decimal("5.5"), conso_100_l_h=Decimal("7"),
+                                             coef_a=Decimal("0"), coef_b=Decimal("4"), coef_c=Decimal("3"))
+        self.map = CphInventoryMapping.objects.create(inventory_label="OLYMPIAN GEP30-1", inventory_label_normalized="olympian gep30-1",
+                                                      inventory_kva=Decimal("30"), candidate_curve_ids=["OLY-GEP30"],
+                                                      abaque_status="CANDIDAT_UNIQUE_A_VALIDER", match_status="A_VALIDER")
+        self.src = sources(
+            stan={"DKR_0001": True, "BKL_0086": True},
+            conso={"DKR_0001": {"dg_count": "2", "has_genset_snowflake": True, "has_genset_enoc": True, "nb_ge_enoc": 2},
+                   "THS_0003": {"dg_count": None, "has_genset_snowflake": False, "has_genset_enoc": True, "nb_ge_enoc": 1}},
+            base={"DKR_0001": {"ge": True, "palier": "Site facturé avec GE"}, "BKL_0086": {"ge": True},
+                  "DBL_2207": {"ge": True, "palier": "Site facturé avec GE"}, "ZZZ_9999": {"ge": True}},
+            base_types={"DKR_0001": ("OLYMPIAN GEP30-1", 30), "BKL_0086": ("OLYMPIAN GEP30-1", 30)},
+            base_fab={"DKR_0001": "FG WILSON", "BKL_0086": "FG Wilson"},
+            sf={"DKR_0001": [(1, ("OLYMPIAN", "sf"), ("GEP30-1", "sf")), (2, ("SDMO", "sf"), ("K22", "sf"))]},
+            cloture={"DBL_2207"})
+
+    def calcul(self, **kw):
+        with mock.patch(SRC, return_value=self.src):
+            return R.calculer("2026-11", user="test", **kw)
+
+    def test_statuts_ge_et_controles(self):
+        r = self.calcul()
+        st = dict(Site.objects.values_list("site_id", "statut_ge"))
+        self.assertEqual(st, {"DKR_0001": R.GE_FIXE, "BKL_0086": R.GE_FIXE, "KLK_0002": None, "DBL_2207": R.GE_FIXE, "THS_0003": None})
+        self.assertEqual(Site.objects.get(site_id="DKR_0001").nb_ge, 2)
+        g1, g2 = FuelGenset.objects.filter(site_id="DKR_0001").order_by("numero")
+        self.assertEqual((g1.plaque_lue, g1.fabricant, g1.kva, g1.statut_validation), ("OLYMPIAN GEP30-1", "FG WILSON", Decimal("30"), "A_VALIDER"))
+        self.assertTrue(g1.plaque_source.startswith("Base GE"))
+        self.assertEqual((g2.plaque_lue, g2.plaque_source), ("K22", "Snowflake"))
+        codes = {(i["code"], i["site_id"]) for i in R.dernier_calcul()["issues"]}
+        self.assertIn(("OUT_OF_SCOPE_AVEC_GE", "BKL_0086"), codes)           # A13
+        self.assertIn(("GE_BASE_SANS_GE_CLOTURE", "DBL_2207"), codes)
+        self.assertIn(("GE_SEULEMENT_ENOC", "THS_0003"), codes)
+        self.assertIn(("MULTI_GE_SANS_COURBE", "DKR_0001"), codes)
+        self.assertIn(("REGION_ERRONEE", "KLK_0002"), codes)
+        self.assertIn(("SITE_INCONNU", "ZZZ_9999"), codes)
+        fusions = " ".join(i["detail"] for i in R.dernier_calcul()["issues"] if i["code"] == "VALEURS_A_FUSIONNER")
+        self.assertIn("« Outdoor »", fusions)
+        self.assertIn("#N/A", fusions)
+        self.assertIn("« FG WILSON »", fusions)
+        self.assertEqual(r["statuts"][R.GE_FIXE], 3)
+        self.assertEqual(R.sites_avec_ge(), {"DKR_0001", "BKL_0086", "DBL_2207"})
+
+    def test_correction_manuelle_jamais_ecrasee(self):
+        Site.objects.filter(site_id="DBL_2207").update(statut_ge=R.SANS_GE, statut_ge_manuel=True, statut_ge_maj_par="fm")
+        self.calcul()
+        s = Site.objects.get(site_id="DBL_2207")
+        self.assertEqual((s.statut_ge, s.statut_ge_manuel), (R.SANS_GE, True))
+        self.assertFalse(FuelGenset.objects.filter(site_id="DBL_2207", actif=True).exists())
+
+    def test_dry_run_n_ecrit_rien(self):
+        r = self.calcul(ecrire=False)
+        self.assertTrue(r["issues"])
+        self.assertFalse(Site.objects.exclude(statut_ge=None).exists())
+        self.assertFalse(FuelGenset.objects.exists())
+
+    def test_a4_valider_une_plaque_valide_tous_ses_sites(self):
+        self.calcul()
+        u = get_user_model().objects.create_user("mgr", "m@x.sn", "p", role="manager")
+        c = APIClient()
+        c.force_authenticate(u)
+        resp = c.post(f"/api/fuel-tracking/cph/mappings/{self.map.pk}/validate/", {"curve_id": "OLY-GEP30", "comment": "plaque vue"},
+                      format="json")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["sites_touches"], ["BKL_0086", "DKR_0001"])
+        for g in FuelGenset.objects.filter(plaque_normalisee="olympian gep30-1"):
+            self.assertEqual((g.statut_validation, g.courbe_cph_id, g.modele_valide, g.valide_par), ("VALIDE", self.curve.pk, "GEP30-1", "mgr"))
+        from fuel_tracking.models import CphMappingHistory
+
+        self.assertIn("BKL_0086", CphMappingHistory.objects.latest("pk").comment)
+
+
+class ApiTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        Site.objects.create(site_id="DKR_0001", name="A", zone="DKR")
+        self.c = APIClient()
+
+    def login(self, role):
+        self.c.force_authenticate(get_user_model().objects.create_user(role, f"{role}@x.sn", "p", role=role))
+
+    def test_analyste_ne_peut_ni_recalculer_ni_corriger(self):
+        self.login("analyst")
+        self.assertEqual(self.c.post("/api/fuel-tracking/referentiel-ge/recalculer/", {}, format="json").status_code, 403)
+        self.assertEqual(self.c.post("/api/fuel-tracking/referentiel-ge/sites/DKR_0001/statut/", {"statut_ge": "GE_FIXE", "motif": "x"},
+                                     format="json").status_code, 403)
+        self.assertEqual(self.c.get("/api/fuel-tracking/referentiel-ge/").json()["calcule"], False)
+
+    def test_correction_manuelle_tracee_et_serialiseur_en_lecture_seule(self):
+        self.login("manager")
+        r = self.c.post("/api/fuel-tracking/referentiel-ge/sites/DKR_0001/statut/", {"statut_ge": "GE_FIXE"}, format="json")
+        self.assertEqual(r.status_code, 400)   # motif obligatoire
+        r = self.c.post("/api/fuel-tracking/referentiel-ge/sites/DKR_0001/statut/", {"statut_ge": "GE_FIXE", "motif": "GE vu sur site"},
+                        format="json")
+        self.assertEqual((r.status_code, r.json()["statut_ge"], r.json()["manuel"], r.json()["maj_par"]), (200, "GE_FIXE", True, "manager"))
+        from core.serializers import SiteSerializer
+
+        self.assertIn("statut_ge", SiteSerializer.Meta.read_only_fields)
+        d = self.c.get("/api/fuel-tracking/referentiel-ge/sites/DKR_0001/").json()
+        self.assertEqual((d["statut_ge"], d["ge"], d["cuves"]), ("GE_FIXE", [], []))
