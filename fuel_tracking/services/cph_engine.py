@@ -129,6 +129,7 @@ NOMINAL_POWER_FACTOR = Decimal("0.8")
 MC_RUNTIME_INDISPONIBLE = "RUNTIME_INDISPONIBLE"
 MC_RUNTIME_NON_QUALIFIE = "RUNTIME_NON_QUALIFIE"
 MC_PUISSANCE_INDISPONIBLE = "PUISSANCE_INDISPONIBLE"
+PW_SAISIE = "PUISSANCE_SAISIE"   # lot R3 § 4 : puissance du GE saisie (Energy Desk Manager local)
 MC_PUISSANCE_HORS_LIMITE = "PUISSANCE_HORS_LIMITE"
 MC_PUISSANCE_NOMINALE_ABSENTE = "PUISSANCE_NOMINALE_ABSENTE"
 MC_RENDEMENT_INVALIDE = "RENDEMENT_REDRESSEUR_INVALIDE"
@@ -210,6 +211,8 @@ class SiteContext:
     facture_avec_ge: bool | None = None     # fichier ESCO « Facturation avec GE » (information, non bloquant)
     site_type: str | None = None            # On-Grid / Off-Grid (Base GE, sinon Snowflake)
     configuration_fichier: str | None = None  # Indoor / Outdoor déclaré dans le fichier de facturation
+    puissance_saisie_kw: Decimal | None = None  # lot R3 § 4 : puissance du GE saisie (dernier recours, tracée)
+    puissance_saisie_detail: str | None = None
 
 
 @dataclass
@@ -748,6 +751,13 @@ def compute_day(ctx: SiteContext, d: date, fact: dict | None, sources_eval: dict
     else:
         pw.update(code=MC_PUISSANCE_INDISPONIBLE,
                   reason=f"{MC_PUISSANCE_INDISPONIBLE} : aucun échantillon fourni à la cascade §8.3")
+
+    # Lot R3 § 4 : aucune puissance mesurée (cascade §8.3) → puissance du GE saisie par l'Energy Desk Manager local, si
+    # elle existe. Jamais quand la mesure dépasse le plafond (la mesure reste la référence et le blocage est conservé).
+    if pw["p_ge_kw"] is None and pw["code"] == MC_PUISSANCE_INDISPONIBLE and ctx.puissance_saisie_kw is not None:
+        detail = f"{PW_SAISIE} : {ctx.puissance_saisie_detail or 'puissance saisie'} (aucune mesure §8.3 ce jour)"
+        row.update(p_ge_kw=ctx.puissance_saisie_kw, power_source=PW_SAISIE, power_detail=detail, power_method=PW_SAISIE)
+        pw.update(p_ge_kw=ctx.puissance_saisie_kw, source=PW_SAISIE, code=None, reason=None)
 
     missing = []
     if ctx.curve is None:

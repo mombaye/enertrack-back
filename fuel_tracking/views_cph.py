@@ -613,6 +613,26 @@ def _periode_info(start: date, end: date) -> dict:
             "jours_sans_donnees": min(missing, (end - start).days + 1)}
 
 
+CIBLE_VERDICT_PCT = 90   # lot R3 § 3.2 : cible [À VALIDER] par le PO (décision n° 5 de l'addendum)
+
+
+def _cible_verdict(rows: list[dict], perimetre_ge: dict) -> dict:
+    """Part des sites avec GE qui ont un verdict (certifié / non certifié) sur la période, face à la cible de 90 %.
+    Dénominateur : sites avec GE du référentiel (lot R2) ; à défaut, sites avec GE du Contrôle CPH."""
+    from fuel_tracking.services.perimetre_ge import ensemble
+
+    ref = ensemble()
+    verdicts = {r["site_id"].upper() for r in rows if _ge(r) and r.get("rapprochement_statut") in (E.R_CERTIFIE, E.R_NON_CERTIFIE)}
+    if ref is not None:
+        n, den = len(verdicts & ref), len(ref)
+    else:
+        n, den = len(verdicts), sum(1 for r in rows if _ge(r))
+    pct = round(100 * n / den, 1) if den else None
+    return {"sites_avec_verdict": n, "sites_avec_ge": den, "pct": pct, "cible_pct": CIBLE_VERDICT_PCT,
+            "cible_statut": "À valider par le PO", "atteinte": None if pct is None else pct >= CIBLE_VERDICT_PCT,
+            "denominateur": "Référentiel GE (sites GE fixe)" if ref is not None else "Sites avec GE du Contrôle CPH"}
+
+
 class CphPeriodView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -628,6 +648,7 @@ class CphPeriodView(APIView):
 
         perimetre_ge = _bloc_ge([r["site_id"] for r in rows if _ge(r) and r["cph_days"] > 0],
                                 regle_ecran="Inventaire Snowflake (dg_count > 0)")
+        cible = _cible_verdict(rows, perimetre_ge)
         filtered = _apply_table_filters(rows, request.query_params)
         try:
             page = max(1, int(request.query_params.get("page", 1)))
@@ -639,7 +660,7 @@ class CphPeriodView(APIView):
         page_rows = filtered[(page - 1) * limit: page * limit]
         return Response({
             "start": start, "end": end, "days": (end - start).days + 1,
-            "synthesis": synthesis, "perimetre_ge": perimetre_ge,
+            "synthesis": synthesis, "perimetre_ge": perimetre_ge, "cible_verdict": cible,
             "data": [_site_summary(r) for r in page_rows],
             "pagination": {"page": page, "limit": limit, "total": total, "totalPages": total_pages,
                            "hasNext": page < total_pages, "hasPrev": page > 1},
@@ -1056,3 +1077,123 @@ class CphCurveApproveView(APIView):
 
 class CphCurveRevokeView(CphCurveApproveView):
     approve = False
+
+
+# ─── Lot R3 (addendum PO-1, 17/12/2026) ──────────────────────────────────────────────────────────────────────────────
+FILE_STATUTS = ("A_VALIDER", "MODELE_AMBIGU", "COURBE_CPH_MANQUANTE", "AUTO_VALIDE_COMPATIBLE")
+
+
+class CphFilePlaquesView(APIView):
+    """GET /api/fuel-tracking/cph/file-plaques/?start=&end=&tous=1 — file de validation des modèles par plaque (§ 3.1) :
+    une ligne par plaque lue (libellé + kVA) → courbes candidates, avec le nombre de sites (GE actifs du référentiel qui
+    portent cette plaque) et les heures de marche de ces sites sur la période ; tri : sites puis heures, décroissants.
+    `tous=1` ajoute les plaques déjà validées ou rejetées (pour annuler une validation)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from collections import defaultdict
+
+        from fuel_tracking.models import CphCurve, CphInventoryMapping, FuelGenset
+
+        try:
+            start, end = _parse_period(request.query_params)
+        except ValueError as e:
+            return Response({"detail": str(e)}, status=400)
+        sites_par_plaque: dict[str, set] = defaultdict(set)
+        for lab, sid in FuelGenset.objects.filter(actif=True).exclude(plaque_normalisee="").values_list("plaque_normalisee", "site_id"):
+            sites_par_plaque[lab].add(sid.upper())
+        heures = {r["site_id"].upper(): float(r["runtime_total_h"]) for r in compute_period_summary(start, end)
+                  if r.get("runtime_total_h") is not None}
+        curves = {c.curve_id: c for c in CphCurve.objects.all()}
+        qs = CphInventoryMapping.objects.select_related("validated_curve", "validated_by")
+        if request.query_params.get("tous") not in ("1", "true"):
+            qs = qs.filter(match_status__in=FILE_STATUTS)
+        lignes = []
+        for m in qs:
+            sites = sites_par_plaque.get(m.inventory_label_normalized, set())
+            h = [heures[s] for s in sites if s in heures]
+            lignes.append({
+                "id": m.id, "plaque": m.inventory_label, "kva": _f(m.inventory_kva), "statut": m.match_status,
+                "statut_libelle": m.get_match_status_display(), "score": m.match_score,
+                "candidates": [{"curve_id": cid, "modele": f"{curves[cid].manufacturer} {curves[cid].model}".strip(),
+                                "prp_kva": _f(curves[cid].prp_kva)} for cid in m.candidate_curve_ids if cid in curves],
+                "courbe_validee": m.validated_curve.curve_id if m.validated_curve else None,
+                "valide_par": getattr(m.validated_by, "username", None), "valide_le": m.validated_at,
+                "nb_sites": len(sites), "nb_sites_abaque": m.site_count,
+                "heures": round(sum(h), 1) if h else None, "sites": sorted(sites)[:200],
+            })
+        lignes.sort(key=lambda x: (-x["nb_sites"], -(x["heures"] or 0), x["plaque"]))
+        return Response({"start": start, "end": end, "lignes": lignes, "total": len(lignes),
+                         "a_valider": sum(1 for x in lignes if x["statut"] in FILE_STATUTS),
+                         "sites_concernes": len({s for x in lignes if x["statut"] in FILE_STATUTS for s in x["sites"]}),
+                         "can_validate": D.peut(request.user, D.VALIDER_CPH)})
+
+
+class CphMappingAnnulerView(APIView):
+    """POST /api/fuel-tracking/cph/mappings/<pk>/annuler/ — annule une validation ou un rejet (§ 3.1, réversible) : la
+    plaque repasse « à valider », la courbe est retirée de tous les GE qui la portent ; journalisé avec les sites touchés."""
+    permission_classes = [PeutValiderCph]
+
+    def post(self, request, pk):
+        from fuel_tracking.models import CphInventoryMapping, CphMappingHistory
+        from fuel_tracking.services.referentiel_ge import appliquer_plaque
+
+        m = CphInventoryMapping.objects.select_related("validated_curve").filter(pk=pk).first()
+        if m is None:
+            return Response({"detail": "Mappage introuvable."}, status=404)
+        comment = (request.data.get("comment") or "").strip()
+        if not comment:
+            return Response({"detail": "Motif de l'annulation requis."}, status=400)
+        old_status, old_curve = m.match_status, m.validated_curve.curve_id if m.validated_curve else None
+        now = timezone.now()
+        m.validated_curve, m.validated_by, m.validated_at, m.validation_comment = None, None, None, ""
+        m.match_status = CphInventoryMapping.MatchStatus.A_VALIDER
+        m.match_method = "ANNULATION_MANUELLE"   # ni validation ni rejet manuels : l'appariement automatique peut reprendre
+        m.matched_at = now
+        m.match_reasons = [f"validation annulée par {request.user.username} : {comment}"]
+        m.save(update_fields=["validated_curve", "validated_by", "validated_at", "validation_comment",
+                              "match_status", "match_method", "matched_at", "match_reasons"])
+        touches = appliquer_plaque(m)
+        M.record_history(CphMappingHistory, m, old_status, old_curve, None, "annulation manuelle", now, user=request.user,
+                         comment=comment + (f" — GE mis à jour sur {len(touches)} site(s) : {', '.join(touches[:50])}" if touches else ""))
+        return Response({"id": pk, "match_status": m.match_status, "sites_touches": touches})
+
+
+class GensetPuissanceView(APIView):
+    """POST /api/fuel-tracking/referentiel-ge/ge/<ge_id>/puissance/ {puissance_kw, motif} | {annuler: true, motif} —
+    saisie de la puissance d'un GE quand elle manque (§ 3.4). Dernier recours du Contrôle CPH : utilisée seulement les
+    jours sans puissance mesurée ; s'applique au GE, pas au site ; tracée (qui, quand, pourquoi, valeur précédente)."""
+    permission_classes = [PeutValiderCph]
+
+    def post(self, request, ge_id):
+        import logging
+        from decimal import Decimal, InvalidOperation
+
+        from fuel_tracking.models import FuelGenset
+
+        g = FuelGenset.objects.filter(ge_id=ge_id, actif=True).first()
+        if g is None:
+            return Response({"detail": "GE introuvable ou inactif."}, status=404)
+        motif = (request.data.get("motif") or "").strip()
+        if not motif:
+            return Response({"detail": "Motif requis (ex. relevé terrain, plaque, mesure pince)."}, status=400)
+        avant = g.puissance_saisie_kw
+        if request.data.get("annuler"):
+            g.puissance_saisie_kw = None
+        else:
+            try:
+                kw = Decimal(str(request.data.get("puissance_kw")).replace(",", "."))
+            except (InvalidOperation, TypeError):
+                return Response({"detail": "Puissance (kW) attendue."}, status=400)
+            plafond = (g.kva * Decimal("0.8") * Decimal("1.05")) if g.kva else Decimal("2000")
+            if not (Decimal("0") < kw <= plafond):
+                return Response({"detail": f"Puissance hors limites : attendue entre 0 et {plafond:.1f} kW"
+                                           f"{' (1,05 × kVA × 0,8)' if g.kva else ''}."}, status=400)
+            g.puissance_saisie_kw = kw
+        g.puissance_saisie_motif = (f"{motif} (avant : {avant} kW)" if avant is not None else motif)[:255]
+        g.puissance_saisie_par, g.puissance_saisie_le = request.user.username, timezone.now()
+        g.save(update_fields=["puissance_saisie_kw", "puissance_saisie_motif", "puissance_saisie_par", "puissance_saisie_le"])
+        logging.getLogger(__name__).info("[R3] puissance %s : %s → %s kW par %s (%s)", ge_id, avant, g.puissance_saisie_kw,
+                                         request.user.username, motif)
+        return Response({"ge_id": ge_id, "puissance_saisie_kw": _f(g.puissance_saisie_kw), "avant_kw": _f(avant),
+                         "par": g.puissance_saisie_par, "le": g.puissance_saisie_le, "motif": g.puissance_saisie_motif})

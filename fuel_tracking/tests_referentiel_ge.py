@@ -211,3 +211,78 @@ class PerimetreGeTests(TestCase):
         self.assertEqual(d["perimetre_ge"]["libelle"], "1 calculés sur 2 sites avec GE")
         ge_only = c.get("/api/fuel-tracking/stock/?has_genset=true").json()
         self.assertEqual([r["site_id"] for r in ge_only["data"]], ["DKR_0001"])
+
+
+class LotR3Tests(TestCase):
+    """Lot R3 : file de validation par plaque (tri, annulation réversible), saisie de la puissance d'un GE, cible."""
+
+    def setUp(self):
+        cache.clear()
+        self.edl = get_user_model().objects.create_user("edl", "e@x.sn", "p", role="analyst", role_fuel="ENERGY_DESK_LOCAL")
+        self.sup = get_user_model().objects.create_user("sup", "s@x.sn", "p", role="analyst", role_fuel="SUPPORT_REGIONAL")
+        self.c = APIClient()
+        self.c.force_authenticate(self.edl)
+        for sid in ("DKR_0001", "DKR_0002", "THS_0003"):
+            Site.objects.create(site_id=sid, name=sid)
+        self.curve = CphCurve.objects.create(curve_id="OLY-GEP30", manufacturer="OLYMPIAN", model="GEP30-1", model_key="gep301",
+                                             prp_kva=Decimal("30"), prp_kw=Decimal("24"), conso_25_l_h=Decimal("3"),
+                                             conso_50_l_h=Decimal("4"), conso_75_l_h=Decimal("5.5"), conso_100_l_h=Decimal("7"),
+                                             coef_a=Decimal("0"), coef_b=Decimal("4"), coef_c=Decimal("3"))
+        mk = lambda lab, kva: CphInventoryMapping.objects.create(   # noqa: E731
+            inventory_label=lab, inventory_label_normalized=lab.lower(), inventory_kva=Decimal(kva),
+            candidate_curve_ids=["OLY-GEP30"], abaque_status="CANDIDAT_UNIQUE_A_VALIDER", match_status="A_VALIDER")
+        self.m1, self.m2 = mk("OLYMPIAN GEP30-1", "30"), mk("SDMO K22", "22")
+        for sid, n, lab in (("DKR_0001", 1, "olympian gep30-1"), ("DKR_0002", 1, "olympian gep30-1"), ("THS_0003", 1, "sdmo k22")):
+            FuelGenset.objects.create(ge_id=f"{sid}-GE{n}", site_id=sid, numero=n, plaque_lue=lab, plaque_normalisee=lab, kva=Decimal("30"))
+
+    def test_file_triee_par_sites_puis_validation_reversible(self):
+        with mock.patch("fuel_tracking.views_cph.compute_period_summary", return_value=[]):
+            d = self.c.get("/api/fuel-tracking/cph/file-plaques/?start=2026-11-01&end=2026-11-30").json()
+        self.assertEqual([(x["plaque"], x["nb_sites"]) for x in d["lignes"]], [("OLYMPIAN GEP30-1", 2), ("SDMO K22", 1)])
+        r = self.c.post(f"/api/fuel-tracking/cph/mappings/{self.m1.pk}/validate/", {"curve_id": "OLY-GEP30", "comment": "plaque vue"},
+                        format="json")
+        self.assertEqual(r.json()["sites_touches"], ["DKR_0001", "DKR_0002"])   # A4 : tous les sites de la plaque
+        self.assertEqual(FuelGenset.objects.get(ge_id="DKR_0002-GE1").statut_validation, "VALIDE")
+        self.assertEqual(self.c.post(f"/api/fuel-tracking/cph/mappings/{self.m1.pk}/annuler/", {}, format="json").status_code, 400)
+        r = self.c.post(f"/api/fuel-tracking/cph/mappings/{self.m1.pk}/annuler/", {"comment": "erreur de saisie"}, format="json")
+        self.assertEqual((r.status_code, r.json()["match_status"]), (200, "A_VALIDER"))
+        self.assertEqual(FuelGenset.objects.get(ge_id="DKR_0001-GE1").statut_validation, "A_VALIDER")
+        from fuel_tracking.models import CphMappingHistory
+
+        self.assertIn("DKR_0002", CphMappingHistory.objects.filter(mapping=self.m1, rule="annulation manuelle").get().comment)
+        c = APIClient()
+        c.force_authenticate(self.sup)   # A11 : support régional → 403
+        self.assertEqual(c.post(f"/api/fuel-tracking/cph/mappings/{self.m1.pk}/annuler/", {"comment": "x"}, format="json").status_code, 403)
+
+    def test_saisie_de_puissance_tracee_et_utilisee_en_dernier_recours(self):
+        url = "/api/fuel-tracking/referentiel-ge/ge/DKR_0001-GE1/puissance/"
+        self.assertEqual(self.c.post(url, {"puissance_kw": "12"}, format="json").status_code, 400)          # motif requis
+        self.assertEqual(self.c.post(url, {"puissance_kw": "40", "motif": "x"}, format="json").status_code, 400)  # > 1,05 × 30 × 0,8
+        r = self.c.post(url, {"puissance_kw": "12,5", "motif": "mesure pince"}, format="json")
+        self.assertEqual((r.status_code, r.json()["puissance_saisie_kw"]), (200, 12.5))
+        r = self.c.post(url, {"puissance_kw": "11", "motif": "nouvelle mesure"}, format="json")
+        self.assertIn("avant : 12.50 kW", FuelGenset.objects.get(ge_id="DKR_0001-GE1").puissance_saisie_motif)
+        c = APIClient()
+        c.force_authenticate(self.sup)
+        self.assertEqual(c.post(url, {"puissance_kw": "10", "motif": "x"}, format="json").status_code, 403)   # A11
+
+        from fuel_tracking.services import cph_engine as E
+        from fuel_tracking.services.cph_service import _puissance_saisie, _saisies_puissance
+
+        ctx = E.SiteContext(site_id="DKR_0001", kind="OUTDOOR")
+        _puissance_saisie(ctx, _saisies_puissance().get("DKR_0001"))
+        self.assertEqual(ctx.puissance_saisie_kw, Decimal("11"))
+
+        # Moteur : aucune puissance mesurée ce jour → la puissance saisie est utilisée, source tracée
+        from datetime import date
+
+        ctx.off_grid, ctx.dg_count = True, 1
+        ctx.curve = E.Curve(curve_id="CPH-0014", label="DE22E3", status="VALIDÉ_CONSTRUCTEUR", prp_kva=Decimal("20"),
+                            prp_kw=Decimal("16"), power_factor=Decimal("0.8"), a=Decimal("3.2"), b=Decimal("0"), c=Decimal("2.1"))
+        d = date(2026, 10, 1)
+        day = E.compute_site_period(ctx, {d: {"dse_runtime_h": 4}}, d, d, [], E.EngineSettings())["daily"][0]
+        self.assertEqual((day["p_ge_kw"], day["power_source"]), (Decimal("11"), E.PW_SAISIE))
+        self.assertIsNotNone(day["conso_l"])
+        ctx.puissance_saisie_kw = None   # sans saisie : blocage inchangé (« une donnée absente reste — »)
+        day = E.compute_site_period(ctx, {d: {"dse_runtime_h": 4}}, d, d, [], E.EngineSettings())["daily"][0]
+        self.assertEqual((day["p_ge_kw"], day["motif_code"]), (None, E.MC_PUISSANCE_INDISPONIBLE))

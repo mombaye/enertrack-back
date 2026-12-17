@@ -650,6 +650,12 @@ class FuelGenset(models.Model):
     valide_par = models.CharField(max_length=150, blank=True, default="")
     valide_le = models.DateTimeField(null=True, blank=True)
     actif = models.BooleanField(default=True, help_text="Faux si le GE n'apparaît plus dans les sources au dernier calcul.")
+    # Lot R3 § 4 : puissance débitée par le GE saisie quand la cascade §8.3 n'en trouve aucune (Energy Desk Manager local).
+    # Dernier recours du Contrôle CPH, jamais prioritaire sur une mesure ; tracée (qui, quand, pourquoi, valeur précédente).
+    puissance_saisie_kw = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    puissance_saisie_motif = models.CharField(max_length=255, blank=True, default="")
+    puissance_saisie_par = models.CharField(max_length=150, blank=True, default="")
+    puissance_saisie_le = models.DateTimeField(null=True, blank=True)
     maj_le = models.DateTimeField(auto_now=True)
 
     class Meta:

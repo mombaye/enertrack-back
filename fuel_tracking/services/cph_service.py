@@ -148,6 +148,7 @@ def load_contexts(country: str | None = None, site_ids: list[str] | None = None,
     if zone:
         by_site = {sid: rows for sid, rows in by_site.items() if (core_sites.get(sid) or {}).get("zone") == zone}
 
+    saisies = _saisies_puissance()   # lot R3 § 4
     # Dernière valeur renseignée par site (lignes mensuelles les plus récentes d'abord).
     ge_labels: dict[str, tuple] = {}
     extras: dict[str, dict] = defaultdict(dict)
@@ -197,6 +198,7 @@ def load_contexts(country: str | None = None, site_ids: list[str] | None = None,
             ge_kva=ge_kva, facture_avec_ge=ex.get("facture_avec_ge"), site_type=ex.get("site_type"),
             configuration_fichier=ex.get("configuration"),
         )
+        _puissance_saisie(ctx, saisies.get(sid.upper()))
         if len(rows) > 1:
             ctx.data_id = None
             ctx.data_issue = (
@@ -205,6 +207,34 @@ def load_contexts(country: str | None = None, site_ids: list[str] | None = None,
             )
         contexts.append(ctx)
     return contexts
+
+
+def _saisies_puissance() -> dict:
+    """Lot R3 § 4 : site → GE actifs qui portent une puissance saisie (ordre des numéros)."""
+    from fuel_tracking.models import FuelGenset
+
+    out: dict[str, list] = {}
+    for g in FuelGenset.objects.filter(actif=True, puissance_saisie_kw__isnull=False).order_by("site_id", "numero"):
+        out.setdefault(g.site_id.upper(), []).append(g)
+    return out
+
+
+def _puissance_saisie(ctx, ges: list | None) -> None:
+    """Le moteur calcule un site avec une seule courbe : la saisie s'applique si le site n'a qu'un GE saisi, sinon elle est
+    ignorée et le motif le dit (jamais de somme ni de choix implicite entre GE)."""
+    if not ges:
+        return
+    if len(ges) > 1:
+        ctx.puissance_saisie_detail = f"{len(ges)} GE avec une puissance saisie : non appliquée (un seul GE attendu)"
+        return
+    g = ges[0]
+    ctx.puissance_saisie_kw = g.puissance_saisie_kw
+    ctx.puissance_saisie_detail = (f"GE{g.numero} {_fmt_kw(g.puissance_saisie_kw)} kW saisie par {g.puissance_saisie_par or 'n.d.'} "
+                                   f"le {g.puissance_saisie_le:%d/%m/%Y}" if g.puissance_saisie_le else f"GE{g.numero}")
+
+
+def _fmt_kw(v) -> str:
+    return f"{float(v):.2f}".rstrip("0").rstrip(".").replace(".", ",")
 
 
 CORE_COUNTRIES = {"sen": "Senegal"}
@@ -395,7 +425,7 @@ def data_version() -> str:
     from core.models import Site
     from django.db.models import Count, Max
     from fuel_tracking.models import (
-        CphCurve, CphInventoryMapping, CphMappingHistory, FuelConsommationMonthly, FuelDailyFactsSyncRun,
+        CphCurve, CphInventoryMapping, CphMappingHistory, FuelConsommationMonthly, FuelDailyFactsSyncRun, FuelGenset,
         FuelObservationImport, FuelSiteInventory,
     )
 
@@ -409,6 +439,7 @@ def data_version() -> str:
         FuelObservationImport.objects.aggregate(i=Max("id")),
         FuelConsommationMonthly.objects.aggregate(u=Max("updated_at")),
         Site.objects.aggregate(u=Max("updated_at"), n=Count("id")),
+        FuelGenset.objects.aggregate(p=Max("puissance_saisie_le"), n=Count("puissance_saisie_kw")),   # lot R3 § 4
         [str(getattr(dj_settings, k, "")) for k in (
             "FUEL_ENOC_DELIVERIES_CONNECTED", "FUEL_CPH_NOMINAL_POWER_FACTOR", "FUEL_CPH_SFC_MIN_L_KWH",
             "FUEL_CPH_SFC_MAX_L_KWH", "FUEL_CPH_MATCH_POWER_TOLERANCE", "FUEL_CPH_AC_POWER_TO_KW_DIVISOR")],

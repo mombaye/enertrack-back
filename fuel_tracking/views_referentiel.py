@@ -21,7 +21,11 @@ def _ge(g) -> dict:
             "plaque_source": g.plaque_source or None, "modele_valide": g.modele_valide or None,
             "courbe_cph_id": g.courbe_cph.curve_id if g.courbe_cph else None, "kva": None if g.kva is None else float(g.kva),
             "prp_kw": None if g.prp_kw is None else float(g.prp_kw), "statut_validation": g.statut_validation,
-            "statut_motif": g.statut_motif or None, "valide_par": g.valide_par or None, "valide_le": g.valide_le, "actif": g.actif}
+            "statut_motif": g.statut_motif or None, "valide_par": g.valide_par or None, "valide_le": g.valide_le, "actif": g.actif,
+            # lot R3 § 4 : puissance saisie (dernier recours du Contrôle CPH)
+            "puissance_saisie_kw": None if g.puissance_saisie_kw is None else float(g.puissance_saisie_kw),
+            "puissance_saisie_motif": g.puissance_saisie_motif or None, "puissance_saisie_par": g.puissance_saisie_par or None,
+            "puissance_saisie_le": g.puissance_saisie_le}
 
 
 def _site(s) -> dict:
@@ -48,10 +52,11 @@ class ReferentielGeView(APIView):
         from fuel_tracking import droits_fuel as D
 
         peut = D.peut(request.user, D.CORRIGER_REFERENTIEL)
+        peut_puissance = D.peut(request.user, D.VALIDER_CPH)
         d = R.dernier_calcul()
         if d is None:
             return Response({"calcule": False, "detail": "Référentiel jamais calculé : lancez un recalcul.", "issues": [],
-                             "controles": R.CONTROLES, "peut_corriger": peut})
+                             "controles": R.CONTROLES, "peut_corriger": peut, "peut_saisir_puissance": peut_puissance})
         issues = d.get("issues") or []
         code, site = request.query_params.get("code"), (request.query_params.get("site") or "").strip().upper()
         if code:
@@ -61,7 +66,7 @@ class ReferentielGeView(APIView):
         par_code = {}
         for i in d.get("issues") or []:
             par_code[i["code"]] = par_code.get(i["code"], 0) + 1
-        return Response({"calcule": True, "peut_corriger": peut, **{k: v for k, v in d.items() if k != "issues"}, "par_code": par_code,
+        return Response({"calcule": True, "peut_corriger": peut, "peut_saisir_puissance": peut_puissance, **{k: v for k, v in d.items() if k != "issues"}, "par_code": par_code,
                          "controles": R.CONTROLES, "issues": issues[:2000], "issues_total": len(issues)})
 
 

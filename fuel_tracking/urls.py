@@ -48,6 +48,9 @@ from fuel_tracking.views_validation import (
 )
 from fuel_tracking.views_cph import (
     CphAbaqueImportView,
+    CphFilePlaquesView,
+    CphMappingAnnulerView,
+    GensetPuissanceView,
     CphCurveApproveView,
     CphCurveRevokeView,
     CphExportAnomaliesView,
@@ -138,7 +141,10 @@ urlpatterns = [
     path("referentiel-ge/recalculer/", ReferentielGeRecalculView.as_view(), name="fuel-referentiel-ge-recalcul"),
     path("referentiel-ge/sites/<str:site_id>/", ReferentielGeSiteView.as_view(), name="fuel-referentiel-ge-site"),
     path("referentiel-ge/sites/<str:site_id>/statut/", ReferentielGeSiteStatutView.as_view(), name="fuel-referentiel-ge-site-statut"),
-    path("cph/mappings/<int:pk>/validate/", CphMappingValidateView.as_view(), name="fuel-cph-mapping-validate"),
+path("cph/file-plaques/", CphFilePlaquesView.as_view(), name="fuel-cph-file-plaques"),
+    path("cph/mappings/<int:pk>/annuler/", CphMappingAnnulerView.as_view(), name="fuel-cph-mapping-annuler"),
+    path("referentiel-ge/ge/<str:ge_id>/puissance/", GensetPuissanceView.as_view(), name="fuel-genset-puissance"),
+        path("cph/mappings/<int:pk>/validate/", CphMappingValidateView.as_view(), name="fuel-cph-mapping-validate"),
     path("cph/mappings/<int:pk>/unvalidate/", CphMappingUnvalidateView.as_view(), name="fuel-cph-mapping-unvalidate"),
     path("cph/curves/<str:curve_id>/approve/", CphCurveApproveView.as_view(), name="fuel-cph-curve-approve"),
     path("cph/curves/<str:curve_id>/revoke/", CphCurveRevokeView.as_view(), name="fuel-cph-curve-revoke"),
