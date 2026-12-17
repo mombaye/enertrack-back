@@ -39,7 +39,7 @@ from fuel_tracking.views_stock import (
     TankDetailView,
     TankListView,
 )
-from fuel_tracking.views_comparison import ConsommationsExportView, ConsommationsPeriodesView, ConsommationsSanteView, ConsommationsEvolutionView, ConsommationsValeursView, ConsommationsView
+from fuel_tracking.views_comparison import ConsommationsExportView, ConsommationsPeriodesView, ConsommationsSanteView, ConsommationsSitesBoostesView, ConsommationsEvolutionView, ConsommationsValeursView, ConsommationsView
 from fuel_tracking.views_validation import (
     ValidationAuditView, ValidationExportView, ValidationForceView, ValidationLockView, ValidationParamsView, ValidationReplayView,
     ValidationRunDetailView, ValidationRunsView, ValidationSiteView,
@@ -116,6 +116,7 @@ urlpatterns = [
 
     path("consommations/", ConsommationsView.as_view(), name="fuel-consommations"),
     path("consommations/evolution/", ConsommationsEvolutionView.as_view(), name="fuel-consommations-evolution"),
+    path("consommations/sites-boostes/", ConsommationsSitesBoostesView.as_view(), name="fuel-consommations-sites-boostes"),
     path("consommations/sante/", ConsommationsSanteView.as_view(), name="fuel-consommations-sante"),
     path("consommations/periodes/", ConsommationsPeriodesView.as_view(), name="fuel-consommations-periodes"),
     path("consommations/valeurs/", ConsommationsValeursView.as_view(), name="fuel-consommations-valeurs"),

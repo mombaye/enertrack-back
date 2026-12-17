@@ -207,7 +207,7 @@ def _cached_totals(d_from, d_to, p, rows):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-totaux-v32:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v33:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -252,7 +252,7 @@ def _cached_index(d_from, d_to, p, rows):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-colonnes-v29:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-colonnes-v30:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -299,7 +299,7 @@ def _cached_build(d_from, d_to, p):
 
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne", "seuil", "seuil_target", "seuil_mensuel")}
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version()], default=str)
-    key = "fuel-conso-build-v9:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-build-v10:" + hashlib.sha1(raw.encode()).hexdigest()
     try:   # 14/12/2026 : Redis indisponible → calcul direct, l'écran ne tombe pas en 500
         data = cache.get(key)
     except Exception:
@@ -320,6 +320,26 @@ def _cached_build(d_from, d_to, p):
         S.mark_custom_period(data.get("rows") or [], d_from, d_to)
         data["periode"]["personnalisee"] = {"releve_initial": (d_from - timedelta(days=1)).isoformat(), "releve_final": d_to.isoformat()}
     return data
+
+
+class ConsommationsSitesBoostesView(APIView):
+    """GET /api/fuel-tracking/consommations/sites-boostes/?date_debut&date_fin — onglet « Sites boostés (GE mobiles) » (addendum v1.1 lot M)."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        p = request.query_params
+        try:
+            d_from, d_to, _dflt = _period(p)
+        except ValueError as e:
+            return Response({"detail": str(e)}, status=400)
+        if d_from is None:
+            return Response({"detail": "Aucune période disponible.", "rows": []})
+        from fuel_tracking.services import stock_initial_sources as S
+        from fuel_tracking.services.sites_boostes import vue
+
+        base = {"date_debut": d_from.isoformat(), "date_fin": d_to.isoformat()}
+        rows = [r for r in _cached_build(d_from, d_to, base)["rows"] if r.get("boost")]
+        return Response(vue(S.enriched_copy(rows) if rows else [], d_from, d_to))
 
 
 class ConsommationsSanteView(APIView):

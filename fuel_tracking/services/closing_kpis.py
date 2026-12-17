@@ -376,7 +376,10 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int,
       perdu = Σ volé + Σ vidangé / fuite (fichier de clôture, RAV_PERTES_CALCUL) ; consommé = Σ, sur les sites complets (stocks
       début et fin + mouvements ENOC lus + volé / vidangé du fichier renseignés),
       de stock début + livré + ajout − retrait − volé − vidangé − stock fin ; CHECK = stock début + livré + autre − stock fin
-      − consommé − perdu (≠ 0 : litres des sites incomplets) ; conso moyenne / jour = moyenne des L/jour des sites complets."""
+      − consommé − perdu (≠ 0 : litres des sites incomplets) ; conso moyenne / jour = moyenne des L/jour des sites complets.
+    Addendum v1.1 § 2.2 : les sites sans GE fixe boostés par GE mobile sont hors de ce bilan ; leur conso boost a sa ligne Finance."""
+    boostes = [r for r in rows if r.get("boost")]
+    rows = [r for r in rows if not r.get("boost")]
     f = lambda v: None if v is None else float(v)  # noqa: E731
     ini = lambda r: f((r.get("stock_initial_sources") or {}).get("retenue_l"))  # noqa: E731
     fin = lambda r: f((r.get("stock_final_sources") or {}).get("retenue_l"))  # noqa: E731
@@ -432,6 +435,7 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int,
         "nb_sites": v("Nbre de site", ref_sites[0] if ref_sites else len(rows)),
     }
     out.update(_finance(rows, d_from, d_to, livree, autre, vole, fuite))
+    out.update(_ge_mobiles(boostes, d_from, d_to))
     tab = "Tableau Suivi Conso (valeurs calculées par EnerTrack, telles qu'affichées)"
     nd = "Donnée non disponible : aucune source du programme ne la donne. Jamais remplacée par 0."
     n_c = len(conso)
@@ -475,7 +479,7 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int,
 
 
 FINANCE_KEYS = ("nb_jours", "ecart_theorique_l", "vol_probable_l", "estimation_conso_mois_l", "estimation_conso_prec_l", "savings_l",
-                "estimation_stock_fin_l", "estimation_stock_fin_prec_l", "estimation_livraison_l")
+                "estimation_stock_fin_l", "estimation_stock_fin_prec_l", "estimation_livraison_l", "ge_mobiles_l")
 
 
 def _finance(rows: list[dict], d_from: date, d_to: date, livree, autre, vole, fuite=None) -> dict:
@@ -548,6 +552,29 @@ def _finance(rows: list[dict], d_from: date, d_to: date, livree, autre, vole, fu
     return out
 
 
+def _ge_mobiles(boostes: list[dict], d_from: date, d_to: date) -> dict:
+    """Ligne Finance « Consommation GE mobiles — pertes d'exploitation sites solaires défaillants » (addendum v1.1 § 2.5) :
+    Σ conso boost des sites sans GE fixe boostés, avec le nombre de sites. Ne s'ajoute PAS à l'estimation conso des sites ESCO.
+    Valeur en FCFA : aucun prix du litre dans le programme → n.d. (jamais inventée)."""
+    vals = [float(c["conso_boost_l"]) for c in (((r.get("boost") or {}).get("conso")) or {} for r in boostes)
+            if c.get("conso_boost_l") is not None]
+    total = round(sum(vals), 1) if vals else None
+    entre = [float(((r.get("boost") or {}).get("conso") or {}).get("fuel_entre_l") or 0) for r in boostes]
+    line = {"libelle": f"Consommation GE mobiles — pertes d'exploitation sites solaires défaillants (L) · {len(boostes)} site{'s' if len(boostes) > 1 else ''}",
+            "valeur": total, "sites": len(vals), "valeur_fcfa": None,
+            "detail": {"source": "Tableau Suivi Conso — sites sans GE fixe boostés par GE mobile (ENOC : EYDON, CARTE TOTAL, Ajout, Retrait).",
+                       "operation": "Σ conso boost = Σ (carburant entré − carburant laissé dans le GE mobile). Carburant laissé non renseigné "
+                                    "(pas de suivi des boosts) : compté 0. Présentée à part : ne s'ajoute pas à « Estimation Conso Fuel Sites ESCO ». "
+                                    "Valeur FCFA non disponible (aucun prix du litre dans le programme).",
+                       "perimetre": "Sites sans GE fixe (Base GE ou clôture) qui ont reçu du carburant sur la période.",
+                       "periode": [d_from.isoformat(), d_to.isoformat()],
+                       "composantes": [{"libelle": "Sites boostés", "valeur": len(boostes)},
+                                       {"libelle": "Σ carburant entré (L)", "valeur": round(sum(entre), 1) if boostes else None},
+                                       {"libelle": "Σ carburant laissé (L)", "valeur": None},
+                                       {"libelle": "= Conso GE mobiles (L)", "valeur": total}]}}
+    return {"ge_mobiles_l": line}
+
+
 # Synthèse « ANALYSE VARIATION DE STOCK Vs ESTIMATION THÉORIQUE » (décision du 26/11/2026) : groupes de sites exclusifs, dans
 # cet ordre (un site n'est compté qu'une fois) : certifiés (Alerte App Fuel = Conforme), en alerte (En écart ou Variation
 # négative), sans conso théorique estimée, puis non calculables (conso théorique présente, variation de stock n.d.).
@@ -581,7 +608,9 @@ def analyse_synthese(rows: list[dict]) -> dict:
                 "delta_l": d, "sites_delta": nd}
 
     parts = {k: [] for k, _ in ANALYSE_GROUPES}
-    for r in rows:
+    boostes = [r for r in rows if r.get("boost")]
+    rows_ge = [r for r in rows if not r.get("boost")]   # addendum v1.1 § 2.2 : sites boostés hors des groupes et du total
+    for r in rows_ge:
         a = r.get("analyse_variation") or {}
         parts[groupe(a)].append(a)
     out = []
@@ -606,11 +635,19 @@ def analyse_synthese(rows: list[dict]) -> dict:
         if not items and k != "habituel":
             continue
         g = {"cle": k, "libelle": lib, "booste": k != "habituel", **bloc(items)}
+        if k != "habituel":
+            cb = [float(a["conso_boost_l"]) for a in items if a.get("conso_boost_l") is not None]
+            g["conso_boost_l"], g["sites_conso_boost"] = (round(sum(cb), 1) if cb else None), len(cb)
         g["dont"] = {lib_g: n for (kg, lib_g) in (("certifies", "certifiés"), ("alerte", "en alerte"), ("sans_theorique", "sans conso théorique"),
                                                    ("non_calculables", "sans variation"))
                      if (n := sum(1 for a in items if groupe(a) == kg))}
         par_type.append(g)
-    tous = [r.get("analyse_variation") or {} for r in rows]
+    tous = [r.get("analyse_variation") or {} for r in rows_ge]
+    cb = [float((r.get("analyse_variation") or {})["conso_boost_l"]) for r in boostes
+          if (r.get("analyse_variation") or {}).get("conso_boost_l") is not None]
+    sites_boostes = {"libelle": "Consommation GE mobiles — pertes d'exploitation sites solaires défaillants", "sites": len(boostes),
+                     "conso_boost_l": round(sum(cb), 1) if cb else None,
+                     "note": "Hors total de variation et hors des 3 analyses (addendum v1.1 § 2.2)."}
     # 16/12/2026 : la ligne Total additionne la conso théorique de 805 sites et la variation de 315 sites (11/2026) : les deux
     # sommes ne se comparent pas. « Même périmètre » = sites qui ont les deux valeurs (variations négatives comprises).
     deux = [a for a in tous if a.get("conso_theorique_retenue_l") is not None and a.get("variation_l") is not None]
@@ -619,7 +656,8 @@ def analyse_synthese(rows: list[dict]) -> dict:
                                        if deux and meme["conso_theorique_l"] else None)
     from fuel_tracking.services.conso_estimee import synthese as _estimee
 
-    return {"groupes": out, "par_type": par_type, "conso_estimee": _estimee(rows), "total": {"libelle": "Tous les sites du tableau", **bloc(tous)}, "meme_perimetre": meme,
+    return {"groupes": out, "par_type": par_type, "conso_estimee": _estimee(rows), "total": {"libelle": "Tous les sites du tableau (hors sites boostés)" if boostes else "Tous les sites du tableau", **bloc(tous)},
+            "sites_boostes": sites_boostes, "meme_perimetre": meme,
             "comparaison": comparaison_significative(tous)}
 
 

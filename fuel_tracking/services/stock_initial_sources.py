@@ -3668,7 +3668,7 @@ TOTAL_FIELDS = {
                              "tm_retenu_h",
                              "p_rect_kw", "p_ge_kw", "p_grid_kw", "p_load_dc_kw", "p_batt_kw", "p_retenue_kw", "p5_ge_kw", "tm_ge_status1_h",
                              "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l"),
-    "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l"),
+    "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l", "conso_boost_l"),
     "analyse_mensuelle": ("conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l"),
     "analyse_target": ("target_l_j", "target_mois_l", "estimation_mois_l", "delta_l"),
     "estimation_stock": ("stock_debut_mois_l", "stock_fin_mois_l"),

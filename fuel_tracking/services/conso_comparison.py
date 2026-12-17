@@ -642,7 +642,14 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
                  site_id=sid, site_name=bge.get(sid.upper()) or (boost.get(sid.upper()) or {}).get("nom")) for sid in ids]
     for r in rows:
         if r["site_id"].upper() in boost:
-            r["boost"] = boost[r["site_id"].upper()]
+            bo = r["boost"] = dict(boost[r["site_id"].upper()])
+            if not bo.get("region") and r.get("zone"):   # région de la Base GE absente : zone du calcul (CPH / bilan)
+                bo["region"] = r["zone"]
+                bo["anomalies"] = [a for a in bo.get("anomalies") or [] if a != "région manquante"]
+            # addendum v1.1 § 2.2 : AUCUNE variation de stock pour un site sans GE fixe boosté, même si un bilan existe
+            from fuel_tracking.services.sites_boostes import VAR_MOTIF
+
+            r["stock"] = {**r["stock"], "variation_l": None, "conso_moyenne_jour_l": None, "raison_non_calcul": VAR_MOTIF}
     # Correspondance avec la base du fichier Closing : un site sans correspondance est AFFICHÉ mais jamais utilisé dans les totaux et indicateurs.
     # Périmètre = sites avec GE selon l'inventaire Snowflake. Sites SANS GE selon Snowflake (ou déclarés « sans GE et sans cuve ») :
     # hors périmètre carburant, non affichés. Sites absents de l'inventaire : affichés pour information, exclus des totaux.
@@ -656,8 +663,8 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
     for r in rows:
         if r.get("boost"):   # site sans GE qui a reçu du carburant : dans le périmètre (sa conso est réelle)
             r["correspondance"] = {"base_closing": False, "utilise": True,
-                                   "motif": f"Site facturé sans GE ({r['boost']['sous_palier']}) qui a reçu du carburant sur la période : "
-                                            "ajouté au suivi (décision du 17/12/2026)."}
+                                   "motif": f"Site sans GE fixe ({r['boost']['sous_palier']}) boosté par GE mobile : affiché, conso boost présentée à part, "
+                                            "hors total de variation, hors « Nbre de sites avec GE » et hors des 3 analyses (addendum v1.1)."}
             continue
         ok = (not base) or r["site_id"].upper() in base
         motif = None if ok else ("Site hors périmètre (ni GE dans l'inventaire Snowflake, ni stock dans les fichiers de clôture) : affiché pour information, "
@@ -700,8 +707,8 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
                     "libelle": f"{d_from:%d/%m/%Y} 00:00:00 → {d_to:%d/%m/%Y} 23:59:59",
                     "bilan_disponible": bool(balances), "sites_avec_bilan": len(balances),
                     "sites_calculables": sum(1 for b in balances.values() if bilan_status(b) != NON_CALCULABLE), "regle": current_rule_version()},
-        "kpis": {**_kpis([r for r in rows if r["correspondance"]["utilise"]]),
-                 "suivi": _suivi_kpis([r for r in rows if r["correspondance"]["utilise"]], d_from, d_to),
+        "kpis": {**_kpis([r for r in rows if r["correspondance"]["utilise"] and not r.get("boost")]),
+                 "suivi": _suivi_kpis([r for r in rows if r["correspondance"]["utilise"] and not r.get("boost")], d_from, d_to),
                  "sans_ge_exclus": n_sans_ge,
                  "sans_correspondance": {"sites": sum(1 for r in rows if not r["correspondance"]["utilise"]), "base_closing_sites": len(base),
                                          "note": "Sites hors du fichier Closing : affichés, non utilisés dans les totaux."}},
