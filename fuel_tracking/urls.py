@@ -15,7 +15,7 @@ from fuel_tracking.views_balance import (StockBalanceCertifyView, StockBalanceCo
                                          StockBalanceListView, StockBalancePeriodsView, StockBalanceReconciliationView)
 from fuel_tracking.views_mvp import (StockReportListView, StockReportView, ImportAnalyzeView, ImportBatchReportView, PrioritiesView, CuvesCritiquesView, StockReadingsView,
                                      TanksToProcessView)
-from fuel_tracking.views_referentiel import (DroitsFuelView, ReferentielGeRecalculView, ReferentielGeSiteStatutView, ReferentielGeSiteView,
+from fuel_tracking.views_referentiel import (DroitsFuelView, SourcesFuelView, ReferentielGeRecalculView, ReferentielGeSiteStatutView, ReferentielGeSiteView,
                                              ReferentielGeView)
 from fuel_tracking.views_enoc import EnocMovementDetailView, EnocMovementListView, EnocMovementReconcileView, StockSiteBalanceView
 from fuel_tracking.views_stock import (
@@ -148,6 +148,7 @@ urlpatterns = [
     path("cph/abaque/import/", CphAbaqueImportView.as_view(), name="fuel-cph-abaque-import"),
     path("cph/mappings/auto-match/", CphMappingAutoMatchView.as_view(), name="fuel-cph-mapping-auto-match"),
     path("droits/", DroitsFuelView.as_view(), name="fuel-droits"),
+    path("sources/", SourcesFuelView.as_view(), name="fuel-sources"),
     path("referentiel-ge/", ReferentielGeView.as_view(), name="fuel-referentiel-ge"),
     path("referentiel-ge/recalculer/", ReferentielGeRecalculView.as_view(), name="fuel-referentiel-ge-recalcul"),
     path("referentiel-ge/sites/<str:site_id>/", ReferentielGeSiteView.as_view(), name="fuel-referentiel-ge-site"),

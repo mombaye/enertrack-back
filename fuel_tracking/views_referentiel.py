@@ -124,3 +124,15 @@ class ReferentielGeSiteStatutView(APIView):
         s.save(update_fields=["statut_ge", "statut_ge_manuel", "statut_ge_motif", "statut_ge_source", "statut_ge_maj_le",
                               "statut_ge_maj_par"])
         return Response(_site(s))
+
+
+class SourcesFuelView(APIView):
+    """GET /api/fuel-tracking/sources/ — lot R6 (addendum PO-1 § 6) : sources et synchronisation du module Fuel, journal des
+    imports (lignes rejetées, sites inconnus), mois de closing manquants et couverture ENOC (le closing reste la référence
+    tant qu'elle est < 95 %). Lecture seule."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services.sources_fuel import sources
+
+        return Response(sources())

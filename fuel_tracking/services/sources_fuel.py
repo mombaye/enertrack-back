@@ -1,0 +1,121 @@
+"""Lot R6 (addendum PO-1 § 6, 17/12/2026) — Sources & synchronisation du module Fuel (écran repris de la maquette du PO).
+
+Pour chaque source : mode (automatique / fichier), fréquence, dernière mise à jour, statut, et alerte au-delà de 7 jours
+sans mise à jour. Journal des imports avec les lignes rejetées et les sites inconnus (en attente).
+Closing carburant : reste la source de référence des stocks de clôture tant que la couverture des relevés ENOC de moins de
+30 jours est inférieure à 95 % des sites avec GE (cible de la maquette du PO). Lecture seule : rien n'est relancé ici.
+"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+from django.utils import timezone
+
+ALERTE_JOURS = 7
+SEUIL_ENOC_PCT = 95.0
+RELEVE_ENOC_MAX_J = 30
+FREQUENCES = {"CLOSING": "mensuel", "BASE_GE": "à chaque mise à jour du parc", "BASE_CUVES": "à chaque mise à jour du parc",
+              "FIABILITE_CAPTEURS": "mensuel", "TARGET_FUEL": "mensuel", "TERRAIN_MENSUEL": "mensuel", "LOLIFORCE": "mensuel",
+              "SCSS": "mensuel", "TANK_MODELS": "ponctuel", "HISTORICAL_REFUELING": "ponctuel (historique)", "ENOC": "à la demande"}
+PONCTUELS = ("TANK_MODELS", "HISTORICAL_REFUELING")   # pas d'alerte d'ancienneté : fichiers de référence
+
+
+def _statut(age_j: float | None, ponctuel: bool = False) -> str:
+    if age_j is None:
+        return "JAMAIS"
+    if ponctuel:
+        return "A_JOUR"
+    return "A_JOUR" if age_j <= ALERTE_JOURS else "EN_RETARD"
+
+
+def _sites_inconnus(batch) -> int:
+    from fuel_tracking.models import FuelImportRow
+    from fuel_tracking.services.sites_en_attente import CODE
+
+    n = 0
+    for msgs in FuelImportRow.objects.filter(batch=batch, site_id_resolved__isnull=True).exclude(validation_status="REJECTED") \
+            .values_list("messages", flat=True):
+        if any((m or {}).get("code") == CODE for m in (msgs or [])):
+            n += 1
+    return n
+
+
+def couverture_enoc(aujourd_hui: date | None = None) -> dict:
+    """Part des sites avec GE (référentiel) qui ont un relevé ENOC de moins de 30 jours."""
+    from fuel_tracking.models import FuelStockSnapshot
+    from fuel_tracking.services.perimetre_ge import ensemble
+
+    aujourd_hui = aujourd_hui or timezone.localdate()
+    ref = ensemble()
+    qs = FuelStockSnapshot.objects.filter(snapshot_year__isnull=True)
+    if ref is None:
+        qs = qs.filter(has_genset=True)
+    snaps = {s.upper(): d for s, d in qs.values_list("site_id", "stock_enoc_date")}
+    sites = ref if ref is not None else set(snaps)
+    recents = sum(1 for s in sites if snaps.get(s) and (aujourd_hui - snaps[s]).days <= RELEVE_ENOC_MAX_J)
+    pct = round(100 * recents / len(sites), 1) if sites else None
+    return {"sites_avec_ge": len(sites), "sites_releve_enoc_recent": recents, "pct": pct, "seuil_pct": SEUIL_ENOC_PCT,
+            "releve_max_j": RELEVE_ENOC_MAX_J, "closing_reference": pct is None or pct < SEUIL_ENOC_PCT,
+            "regle": "le closing reste la référence des stocks de clôture tant que la couverture ENOC < 95 %"}
+
+
+def closings_par_mois() -> dict[str, dict]:
+    """Mois couverts par un closing accepté (période déclarée du fichier), avec le dernier fichier."""
+    from fuel_tracking.models import FuelImportBatch as B
+
+    out: dict[str, dict] = {}
+    for b in B.objects.filter(source_type="CLOSING", status="ACCEPTED").order_by("received_at"):
+        d = b.declared_period_end or b.declared_period_start
+        mois = (b.summary or {}).get("mois_declare") or (d.strftime("%Y-%m") if d else None)   # mois déclaré à l'import
+        if mois:
+            out[str(mois)[:7]] = {"fichier": b.file_name, "recu_le": b.received_at, "id": b.id}
+    return out
+
+
+def mois_attendus(aujourd_hui: date, n: int = 3) -> list[str]:
+    a = aujourd_hui.replace(day=1)
+    out = []
+    for _ in range(n):
+        a = (a - timedelta(days=1)).replace(day=1)
+        out.append(a.strftime("%Y-%m"))
+    return sorted(out)
+
+
+def sources(journal: int = 30) -> dict:
+    from core.sync_freshness import sync_freshness
+    from fuel_tracking.models import FuelImportBatch as B
+
+    now = timezone.now()
+    lignes = []
+    for s in sync_freshness(now)["sources"]:
+        if not s["cle"].startswith("fuel_"):
+            continue
+        age_j = None if s["age_minutes"] is None else round(s["age_minutes"] / 1440, 1)
+        lignes.append({"cle": s["cle"], "libelle": s["libelle"], "mode": "Automatique", "frequence": s["planification"],
+                       "derniere_mise_a_jour": s["dernier_succes"], "age_jours": age_j,
+                       # le retard au sens de la synchro (minutes) reste visible ; l'alerte de la maquette est à 7 jours
+                       "statut": s["etat"], "alerte": age_j is None or age_j > ALERTE_JOURS,
+                       "detail": (s.get("derniere_execution") or {}).get("erreur")})
+    for code, libelle in B.SourceType.choices:
+        if code == "ENOC":
+            continue
+        b = B.objects.filter(source_type=code, status="ACCEPTED").order_by("-received_at").first()
+        age_j = None if b is None else round((now - b.received_at).total_seconds() / 86400, 1)
+        st = _statut(age_j, code in PONCTUELS)
+        lignes.append({"cle": code, "libelle": libelle, "mode": "Fichier", "frequence": FREQUENCES.get(code, "—"),
+                       "derniere_mise_a_jour": b.received_at if b else None, "age_jours": age_j, "statut": st,
+                       "alerte": st != "A_JOUR", "detail": b.file_name if b else "aucun fichier accepté"})
+    j = []
+    for b in B.objects.select_related("received_by").order_by("-received_at")[:journal]:
+        j.append({"id": b.id, "type": b.source_type, "type_libelle": b.get_source_type_display(), "fichier": b.file_name,
+                  "recu_le": b.received_at, "par": getattr(b.received_by, "username", None), "statut": b.status,
+                  "statut_libelle": b.get_status_display(), "lignes": b.rows_total, "acceptees": b.rows_accepted,
+                  "rejetees": b.rows_rejected, "en_attente": b.rows_pending, "sites_inconnus": _sites_inconnus(b),
+                  "message": (b.status_message or "")[:300] or None})
+    today = timezone.localdate()
+    cl = closings_par_mois()
+    attendus = mois_attendus(today)
+    return {"genere_le": now, "alerte_jours": ALERTE_JOURS, "sources": lignes,
+            "nb_alertes": sum(1 for x in lignes if x["alerte"]), "journal": j,
+            "closing": {"mois": {m: cl.get(m) for m in attendus}, "manquants": [m for m in attendus if m not in cl],
+                        "couverture_enoc": couverture_enoc(today)}}
