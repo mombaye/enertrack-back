@@ -622,6 +622,39 @@ class FuelRapprochementThreshold(models.Model):
         return f"Seuils rapprochement [{self.label}] OK≤max({self.seuil_ok_l}L,{self.seuil_ok_pct}%) AJ≤max({self.seuil_aj_l}L,{self.seuil_a_justifier_pct}%)"
 
 
+class RegleCertification(models.Model):
+    """Règle UNIQUE de certification du module Fuel (addendum PO-1, lot R1, décision de Steve du 17/12/2026 ; spec v1.0 § 5.6) :
+        écart = conso théorique − conso retenue ; seuil = max(seuil_fixe_l ; seuil_pct % × conso théorique)
+        certifié si |écart| ≤ seuil ET, garde-fou actif et théorique < garde_fou_theo_max_l : ratio_min ≤ retenue / théorique ≤ ratio_max
+                 ET, théorique = 0 : retenue = 0 ; variation négative : non certifié ; une valeur absente : non calculable.
+    Paramètres stockés UNE seule fois, lus par tous les écrans (Suivis Consommations, Contrôle CPH, Validation conso).
+    La règle en vigueur pour un jour = la plus récente dont en_vigueur_du ≤ ce jour (jamais rétroactive sur une version plus récente)."""
+    version = models.CharField(max_length=32, unique=True)
+    seuil_fixe_l = models.DecimalField(max_digits=8, decimal_places=2, default=50)
+    seuil_pct = models.DecimalField(max_digits=5, decimal_places=2, default=5)
+    garde_fou_actif = models.BooleanField(default=True)
+    garde_fou_theo_max_l = models.DecimalField(max_digits=8, decimal_places=2, default=100)
+    ratio_min = models.DecimalField(max_digits=5, decimal_places=3, default=0.5)
+    ratio_max = models.DecimalField(max_digits=5, decimal_places=3, default=1.5)
+    seuil_m1_l = models.DecimalField(max_digits=8, decimal_places=2, default=200)
+    seuil_target_l = models.DecimalField(max_digits=8, decimal_places=2, default=200)
+    en_vigueur_du = models.DateField()
+    auteur = models.CharField(max_length=128, help_text="Qui a décidé la règle (ex. « Steve, Energy Desk »).")
+    valide_par = models.CharField(max_length=128, blank=True, default="")
+    commentaire = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.CharField(max_length=150, blank=True, default="", help_text="Compte qui a saisi la version (traçabilité).")
+
+    class Meta:
+        ordering = ["-en_vigueur_du", "-created_at"]
+        verbose_name = "Règle de certification Fuel"
+        verbose_name_plural = "Règles de certification Fuel"
+
+    def __str__(self):
+        return (f"{self.version} (du {self.en_vigueur_du:%d/%m/%Y}) : max({self.seuil_fixe_l:g} L ; {self.seuil_pct:g} %)"
+                + (f", garde-fou < {self.garde_fou_theo_max_l:g} L ratio {self.ratio_min:g}–{self.ratio_max:g}" if self.garde_fou_actif else ""))
+
+
 class FuelConsommationSyncRun(models.Model):
     """
     Traçabilité des exécutions de sync_fuel_consommation (jointure Snowflake

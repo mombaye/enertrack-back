@@ -4,11 +4,13 @@ from datetime import date
 from django.core.cache import cache
 from django.test import TestCase
 
+from fuel_tracking.services.regle_certification import certifier
 from fuel_tracking.services.vue_ensemble import HIST_KEY, vue_ensemble
 
 
 def row(alerte=None, theo=None, var=None, vole=None, eydon=None, fin=None, tm=None, p=None, boost=False):
-    r = {"analyse_variation": {"alerte": alerte, "conso_theorique_retenue_l": theo, "variation_l": var},
+    r = {"analyse_variation": {"alerte": alerte, "conso_theorique_retenue_l": theo, "variation_l": var,
+                               "certification": certifier(theo, var)},
          "ravitaillement": {"vole_l": vole, "eydon_l": eydon}, "stock_final_sources": {"retenue_l": fin},
          "estimation_theorique": {"tm_retenu_h": tm, "p_retenue_kw": p}}
     if boost:
@@ -36,7 +38,9 @@ class VueEnsembleTests(TestCase):
         v = vue_ensemble(self.rows, self.synth, self.analyse, date(2026, 11, 1), date(2026, 11, 30))
         c = v["certification"]
         self.assertEqual((c["sites"], c["certifies"], c["pct_certifies"]), (5, 1, 20))
-        self.assertEqual(c["non_certifies"], {"total": 2, "ecart": 1, "variation_negative": 1})
+        self.assertEqual(c["non_certifies"], {"total": 2, "ecart": 1, "variation_negative": 1, "garde_fou": 0})
+        self.assertEqual(c["regle_version"], "R1-2026-12-17")
+        self.assertEqual(c["ancien_statut"]["changent_de_statut"], 0)
         self.assertEqual(c["non_calculables"], {"total": 2, "sans_theorique": 1, "sans_variation": 1})
         self.assertIsNone(c["certifies_manuellement"])
         self.assertEqual(v["sites_boostes"]["sites"], 1)

@@ -826,6 +826,16 @@ def evaluate_site(inp: dict, p: dict | None = None) -> dict:
 
 def _finish(res: dict, inp: dict, p: dict, flags: Flags, ges, first: date, D: date, jours_mois: int) -> dict:
     """S9 / S10 : forçage, prorata, projection, bouclage, sorties Finance, confiance."""
+    if res.get("statut") != HORS_PERIMETRE:
+        # Lot R1 (addendum PO-1, 17/12/2026) : statut de la règle UNIQUE du module Fuel, publié à côté du statut v1.2 pendant la
+        # période de migration (§ 1.4) ; théorique = THEO centrale, retenue = variation de stock nette des vols et pertes (vs_l).
+        # Les drapeaux deviennent des motifs : ils ne changent pas le statut de la règle unique.
+        from fuel_tracking.services.regle_certification import certifier
+
+        cert = certifier(res.get("theo_centrale_l"), res.get("vs_l"), jour=D)
+        cert["drapeaux"] = [f"{f['code']} : {f['message']}" for f in flags
+                            if f.get("gravite") in (BLOQUANT, MAJEUR) and not f.get("exclu")]
+        res["certification"] = cert
     force = inp.get("force") or {}
     if force.get("statut") and res.get("statut") in (A_SURVEILLER, A_INSTRUIRE):
         res.update(force=True, force_par=force.get("par"), force_motif=force.get("motif"), force_piece=force.get("piece"),

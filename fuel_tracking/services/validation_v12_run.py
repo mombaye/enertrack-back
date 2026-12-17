@@ -122,7 +122,18 @@ def summary(results: list[dict], meta: dict, network: dict) -> dict:
             "statuts": statuts, "confiances": conf, "volume_par_confiance_l": vol_conf,
             "sites_valides_stock_calcule": sum(1 for r in results if r.get("valide") and "CALCULE" in ((r.get("source_stock") or {}).get("methodes") or [])),
             "bouclage_finance_ok": sum(1 for r in results if r.get("conso_mois_l") is not None and r.get("stock_fin_mois_l") is not None),
-            "reseau_ponctions": network, **meta}
+            "reseau_ponctions": network,
+            # Lot R1 : règle unique du module Fuel, à côté du statut v1.2 (migration § 1.4)
+            "certification": _cert_summary(results), **meta}
+
+
+def _cert_summary(results: list[dict]) -> dict:
+    cs = [r["certification"] for r in results if r.get("certification")]
+    out = {k: sum(1 for c in cs if c["statut"] == k) for k in ("CERTIFIE", "NON_CERTIFIE", "NON_CALCULABLE")}
+    out["regle_version"] = cs[0]["regle_version"] if cs else None
+    out["changent_de_statut"] = sum(1 for r in results if r.get("certification")
+                                    and (r["statut"] == V.CONFORME) != (r["certification"]["statut"] == "CERTIFIE"))
+    return out
 
 
 def network(inputs: dict) -> dict:

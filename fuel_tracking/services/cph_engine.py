@@ -28,6 +28,7 @@ from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 from fuel_tracking.services import cph_power_v2 as _PW2
+from fuel_tracking.services.regle_certification import CERTIFIE, certifier
 
 RULE_VERSION = "CPH-PRP-50HZ-2026-10-02"  # chaîne de repli puissance tracée
 
@@ -152,13 +153,16 @@ CPH_COMPLET = "COMPLET"
 CPH_PARTIEL = "PARTIEL"
 CPH_NON_CALCULE_PERIODE = "NON_CALCULE"
 
-# Statuts rapprochement (instruction §7)
-R_OK = "OK"
-R_A_JUSTIFIER = "A_JUSTIFIER"
-R_A_INVESTIGUER = "A_INVESTIGUER"
+# Statuts rapprochement : règle UNIQUE du module Fuel (lot R1, addendum PO-1 du 17/12/2026) → Certifié / Non certifié ; les
+# deux statuts « non calculable » (données incomplètes, CPH non calculé) gardent leur raison. Le niveau intermédiaire
+# « à justifier » de l'ancienne règle CPH-PRP-50HZ-2026-10-02 (max(100 L ; 10 %) / max(200 L ; 20 %)) est supprimé ; l'ancien
+# statut reste publié à côté pendant un mois (champ statut_ancien, § 1.4).
+R_CERTIFIE = "CERTIFIE"
+R_NON_CERTIFIE = "NON_CERTIFIE"
 R_DONNEES_INCOMPLETES = "DONNEES_INCOMPLETES"
 R_CPH_NON_CALCULE = "CPH_NON_CALCULE"
-R_SEVERITY = {R_OK: 1, R_DONNEES_INCOMPLETES: 2, R_CPH_NON_CALCULE: 3, R_A_JUSTIFIER: 4, R_A_INVESTIGUER: 5}
+R_SEVERITY = {R_CERTIFIE: 1, R_DONNEES_INCOMPLETES: 2, R_CPH_NON_CALCULE: 3, R_NON_CERTIFIE: 5}
+R_ANCIEN_OK, R_ANCIEN_A_JUSTIFIER, R_ANCIEN_A_INVESTIGUER = "OK", "A_JUSTIFIER", "A_INVESTIGUER"   # ancienne règle (affichage § 1.4)
 LIVRAISONS_ENOC_A_CONTROLER = "LIVRAISONS_ENOC_A_CONTROLER"
 LIVRAISONS_ENOC_RACCORDEES = "LIVRAISONS_ENOC_RACCORDEES"
 
@@ -793,10 +797,8 @@ def site_cph_motif(ctx: SiteContext, day_rows: list[dict], cph_status: str) -> d
 
 C_NON_CALCULEE = "CONSO_ESTIMEE_NON_CALCULEE"
 C_MESURE_ABSENTE = "MESURE_ABSENTE"
-C_COHERENT = "COHERENT"
-C_ECART_A_JUSTIFIER = "ECART_A_JUSTIFIER"
-C_ECART_A_INVESTIGUER = "ECART_A_INVESTIGUER"
-_R_TO_C = {R_OK: C_COHERENT, R_A_JUSTIFIER: C_ECART_A_JUSTIFIER, R_A_INVESTIGUER: C_ECART_A_INVESTIGUER}
+C_CERTIFIE = "CERTIFIE"           # règle unique (lot R1) : conso mesurée par le capteur vs conso estimée
+C_NON_CERTIFIE = "NON_CERTIFIE"
 
 
 def compare_measured(day_rows: list[dict], settings: EngineSettings) -> dict:
@@ -832,9 +834,10 @@ def compare_measured(day_rows: list[dict], settings: EngineSettings) -> dict:
     est = sum((r["conso_l"] for r in common), D0)
     mes = sum((r["measured_l"] for r in common), D0)
     ecart = mes - est
+    cert = certifier(est, mes)
     out.update(conso_estimee_communs_l=est, conso_mesuree_communs_l=mes, ecart_l=ecart,
                ecart_pct=(ecart / est * 100) if est > D0 else None,
-               statut=_R_TO_C[_thresholds_status(ecart, est, settings.thresholds)])
+               statut=C_CERTIFIE if cert["statut"] == CERTIFIE else C_NON_CERTIFIE, certification=cert)
     out["motif"] = (f"comparaison sur {len(common)}/{n} jour(s) communs" if len(common) < n
                     else "comparaison sur tous les jours de la période")
     return out
@@ -870,14 +873,16 @@ def specific_consumption(cph_days: list[dict], settings: EngineSettings) -> dict
 # ─── Rapprochement (instruction §7) ──────────────────────────────────────────
 
 def _thresholds_status(ecart_l: Decimal, conso_th: Decimal, t: dict) -> str:
+    """ANCIENNE règle CPH (max(100 L ; 10 %) / max(200 L ; 20 %)) : publiée à côté du nouveau statut pendant un mois (lot R1
+    § 1.4), plus utilisée pour le verdict."""
     ok = max(t["seuil_ok_l"], conso_th * t["seuil_ok_pct"] / Decimal("100"))
     aj = max(t["seuil_aj_l"], conso_th * t["seuil_aj_pct"] / Decimal("100"))
     a = abs(ecart_l)
     if a <= ok:
-        return R_OK
+        return R_ANCIEN_OK
     if a <= aj:
-        return R_A_JUSTIFIER
-    return R_A_INVESTIGUER
+        return R_ANCIEN_A_JUSTIFIER
+    return R_ANCIEN_A_INVESTIGUER
 
 
 def reconcile(obs: Observation, day_rows: dict, settings: EngineSettings) -> dict:
@@ -917,8 +922,11 @@ def reconcile(obs: Observation, day_rows: dict, settings: EngineSettings) -> dic
                    - obs.fuel_transfer_out_l - obs.fuel_theft_l - obs.fuel_drain_l - obs.closing_fuel_l)
     ecart = conso_stock - conso_th
     ecart_pct = (Decimal("100") * ecart / conso_th) if conso_th != D0 else None
-    statut = _thresholds_status(ecart, conso_th, settings.thresholds)
-    return {**base, "conso_stock_l": conso_stock, "ecart_l": ecart, "ecart_pct": ecart_pct, "statut": statut,
+    # Règle unique (lot R1) : conso théorique vs conso du stock (retenue) ; ancienne règle publiée à côté (§ 1.4)
+    cert = certifier(conso_th, conso_stock, jour=obs.end)
+    statut = R_CERTIFIE if cert["statut"] == CERTIFIE else R_NON_CERTIFIE
+    return {**base, "conso_stock_l": conso_stock, "ecart_l": ecart, "ecart_pct": ecart_pct, "statut": statut, "certification": cert,
+            "statut_ancien": _thresholds_status(ecart, conso_th, settings.thresholds),
             "motifs": [] if ecart_pct is not None else ["conso théorique = 0 L : écart % non calculable"]}
 
 
@@ -926,7 +934,7 @@ def rapprochement_calc_status(rec: dict | None) -> str:
     """Statut du calcul de rapprochement, séparé du statut CPH."""
     if rec is None or rec.get("stock_initial_l") is None or rec.get("stock_final_l") is None:
         return SR_STOCK_ABSENT
-    if rec["statut"] in (R_OK, R_A_JUSTIFIER, R_A_INVESTIGUER):
+    if rec["statut"] in (R_CERTIFIE, R_NON_CERTIFIE):
         return SR_CALCULE
     if rec["statut"] == R_CPH_NON_CALCULE:
         return SR_CPH_INCOMPLET

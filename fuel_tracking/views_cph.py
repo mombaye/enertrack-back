@@ -82,6 +82,7 @@ def _reconciliation_dict(r: dict | None):
         "jours_observation": r["jours_observation"],
         "conso_stock_l": _f(r["conso_stock_l"]), "ecart_l": _f(r["ecart_l"]), "ecart_pct": _f(r["ecart_pct"], 2),
         "statut": r["statut"], "motifs": r["motifs"],
+        "certification": r.get("certification"), "statut_ancien": r.get("statut_ancien"),
     }
 
 
@@ -486,10 +487,15 @@ def _synthesis(all_rows: list[dict]) -> dict:
         "cph_calcules": count(lambda r: r["cph_days"] > 0),
         "conso_theorique_complete": count(lambda r: r["cph_status"] == E.CPH_COMPLET),
         "cph_non_calcule": count(lambda r: r["cph_status"] == E.CPH_NON_CALCULE_PERIODE),
-        "rapprochements_calcules": count(lambda r: r["rapprochement_statut"] in (E.R_OK, E.R_A_JUSTIFIER, E.R_A_INVESTIGUER)),
-        "ok": count(lambda r: r["rapprochement_statut"] == E.R_OK),
-        "a_justifier": count(lambda r: r["rapprochement_statut"] == E.R_A_JUSTIFIER),
-        "a_investiguer": count(lambda r: r["rapprochement_statut"] == E.R_A_INVESTIGUER),
+        "rapprochements_calcules": count(lambda r: r["rapprochement_statut"] in (E.R_CERTIFIE, E.R_NON_CERTIFIE)),
+        # règle unique du module Fuel (lot R1) : Certifié / Non certifié ; ancien verdict CPH publié à côté pendant un mois
+        "certifies": count(lambda r: r["rapprochement_statut"] == E.R_CERTIFIE),
+        "non_certifies": count(lambda r: r["rapprochement_statut"] == E.R_NON_CERTIFIE),
+        "ancien_statut": {k: count(lambda r, k=k: (r["rapprochement"] or {}).get("statut_ancien") == k)
+                          for k in (E.R_ANCIEN_OK, E.R_ANCIEN_A_JUSTIFIER, E.R_ANCIEN_A_INVESTIGUER)},
+        "changent_de_statut": count(lambda r: (r["rapprochement"] or {}).get("statut_ancien") is not None and
+                                    (((r["rapprochement"] or {}).get("statut_ancien") == E.R_ANCIEN_OK)
+                                     != (r["rapprochement_statut"] == E.R_CERTIFIE))),
         "donnees_incompletes": count(lambda r: r["rapprochement_statut"] == E.R_DONNEES_INCOMPLETES),
         "rapprochement_cph_non_calcule": count(lambda r: r["rapprochement_statut"] == E.R_CPH_NON_CALCULE),
         "blocages": _blocages_summary(rows),
@@ -709,7 +715,7 @@ def _csv_rows(rows: list[dict], only_anomalies: bool):
         rejections = " | ".join(f"{s}: {ev['rejection']}" for s, ev in r["sources"].items() if ev["rejection"])
         ref_dates = ", ".join(d.isoformat() for d in ac.get("reference_dates", []))
         match, cmp_, sfc = r["correspondance"] or {}, r["comparaison"], r["conso_specifique"]
-        site_ok = r["rapprochement_statut"] == E.R_OK
+        site_ok = r["rapprochement_statut"] == E.R_CERTIFIE
         avail_main = r["runtime_source_availability"]
         motif_site = r["motif_cph"] or {}
         for d in r["daily"]:

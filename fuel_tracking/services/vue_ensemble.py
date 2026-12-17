@@ -61,20 +61,34 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     av = lambda r: r.get("analyse_variation") or {}  # noqa: E731
     val = lambda k: (synth.get(k) or {}).get("valeur")  # noqa: E731
 
-    # ── Certification (règle 1 de la spec v1.0 = Alerte App Fuel du tableau) ──
-    cert = [r for r in ge if av(r).get("alerte") == "Conforme"]
-    ecart = [r for r in ge if av(r).get("alerte") == "En écart"]
-    neg = [r for r in ge if av(r).get("alerte") == "Variation négative"]
-    rest = [r for r in ge if av(r).get("alerte") not in ("Conforme", "En écart", "Variation négative")]
+    # ── Certification : règle UNIQUE du module Fuel (lot R1, addendum PO-1 du 17/12/2026) ──
+    from fuel_tracking.services.regle_certification import formule, regle
+
+    st = lambda r: (av(r).get("certification") or {}).get("statut")  # noqa: E731
+    cert = [r for r in ge if st(r) == "CERTIFIE"]
+    nonc = [r for r in ge if st(r) == "NON_CERTIFIE"]
+    neg = [r for r in nonc if (av(r).get("variation_l") or 0) < 0]
+    gf = [r for r in nonc if (av(r).get("certification") or {}).get("garde_fou") and (av(r).get("variation_l") or 0) >= 0]
+    rest = [r for r in ge if st(r) not in ("CERTIFIE", "NON_CERTIFIE")]
     sans_theo = [r for r in rest if av(r).get("conso_theorique_retenue_l") is None]
     sans_var = [r for r in rest if av(r).get("conso_theorique_retenue_l") is not None]
+    # Migration (§ 1.4) : ancien statut (« Alerte App Fuel » : max(50 L ; 5 %) sans garde-fou) publié à côté pendant un mois
+    ancien = lambda r: {"Conforme": "CERTIFIE", "En écart": "NON_CERTIFIE", "Variation négative": "NON_CERTIFIE"}.get(  # noqa: E731
+        av(r).get("alerte"), "NON_CALCULABLE")
+    change = [r for r in ge if ancien(r) != (st(r) or "NON_CALCULABLE")]
     n = len(ge)
+    rg = regle(d_to)
     certification = {
         "sites": n, "certifies": len(cert), "pct_certifies": round(100 * len(cert) / n) if n else None,
-        "non_certifies": {"total": len(ecart) + len(neg), "ecart": len(ecart), "variation_negative": len(neg)},
+        "non_certifies": {"total": len(nonc), "ecart": len(nonc) - len(neg) - len(gf), "variation_negative": len(neg),
+                          "garde_fou": len(gf)},
         "non_calculables": {"total": len(rest), "sans_theorique": len(sans_theo), "sans_variation": len(sans_var)},
         "certifies_manuellement": None,   # workflow de certification manuelle : lot à venir
-        "regle": "|théorique − variation| ≤ max(50 L ; 5 % de la théorique) — règle 1, avant garde-fou petits sites",
+        "regle": formule(rg), "regle_version": rg["version"], "regle_auteur": rg.get("auteur"), "regle_du": rg.get("en_vigueur_du"),
+        "ancien_statut": {"regle": "Alerte App Fuel : |théorique − variation| ≤ max(50 L ; 5 %), sans garde-fou",
+                          "certifies": sum(1 for r in ge if ancien(r) == "CERTIFIE"),
+                          "non_certifies": sum(1 for r in ge if ancien(r) == "NON_CERTIFIE"),
+                          "changent_de_statut": len(change), "sites_qui_changent": sorted(str(r.get("site_id") or "") for r in change)[:200]},
     }
 
     # ── 6 indicateurs ──
@@ -149,7 +163,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     cloture = [
         {"cle": "releves", "libelle": "J+1 · Relevés de stock", "detail": f"{releves} / {n} sites relevés", "etat": "fait" if n and releves == n else "en_cours"},
         {"cle": "validation", "libelle": "Validation Energy Desk",
-         "detail": f"{len(cert)} certifiés auto · {len(ecart) + len(neg)} non certifiés", "etat": "en_cours"},
+         "detail": f"{len(cert)} certifiés auto · {len(nonc)} non certifiés", "etat": "en_cours"},
         {"cle": "envoi", "libelle": "J+3 · Envoi Finance", "detail": "gel du mois non disponible (lot à venir)", "etat": "a_venir"},
         {"cle": "erp", "libelle": "Export ERP", "detail": "stock valorisé : prix du litre non disponible", "etat": "a_venir"},
     ]

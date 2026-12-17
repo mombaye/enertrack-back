@@ -2879,8 +2879,15 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
         alerte_detail = (f"Le stock a augmenté de {_l0(abs(var))} de plus que les livraisons enregistrées : c'est impossible. "
                          "Une livraison ou un ajout manque dans ENOC, ou un relevé de stock (début ou fin) est faux. "
                          "À corriger avant de comparer avec la conso théorique.")
+    from fuel_tracking.services.regle_certification import certifier
+
+    # Lot R1 (addendum PO-1, 17/12/2026) : statut de la règle UNIQUE du module Fuel, sur la conso retenue (variation nette des
+    # pertes qualifiées) ; règle en vigueur à la fin de la période. L'ancienne « Alerte App Fuel » reste à côté (§ 1.4).
+    cert = certifier(theo, var, jour=(r.get("periode") or {}).get("fin"))
+    if cert["statut"] == "NON_CALCULABLE" and (theo is None or var is None):
+        cert["motif"] = motif or cert["motif"]
     return {"conso_theorique_retenue_l": theo, "conso_theorique_motif": theo_motif, "variation_l": var, "variation_motif": var_motif,
-            "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": SEUIL_GRANDE_DIFFERENCE_L,
+            "certification": cert, "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": SEUIL_GRANDE_DIFFERENCE_L,
             "tolerance_l": tol, "tolerance_formule": tol_formule, "seuil_code": seuil, "alerte": alerte, "alerte_motif": alerte_motif or (motif if alerte is None else None),
             "alerte_detail": alerte_detail or (f"Calcul impossible : {motif}." if motif else None)}
 

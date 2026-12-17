@@ -253,13 +253,19 @@ class ReconciliationTests(SimpleTestCase):
         self.assertIsNone(r["rapprochement"]["conso_stock_l"])
 
     def test_thresholds(self):
+        """Lot R1 (17/12/2026) : règle unique max(50 L ; 5 %) + garde-fou sous 100 L de théorique (ratio 0,5–1,5) ; l'ancien
+        verdict CPH (max(100 L ; 10 %) / max(200 L ; 20 %)) reste publié dans statut_ancien. Théorique = 67 L."""
         s = E.EngineSettings(enoc_deliveries_connected=True)
         conso_th = D("2") * D("10") * (D("3.2") * (D("10") / D("16")) ** 2 + D("2.1"))
-        cases = [(conso_th + D("90"), E.R_OK), (conso_th + D("150"), E.R_A_JUSTIFIER), (conso_th + D("250"), E.R_A_INVESTIGUER)]
-        for conso_stock, expected in cases:
+        cases = [(conso_th + D("20"), E.R_CERTIFIE, "OK"),          # écart 20 L ≤ 50 L, ratio 1,30
+                 (conso_th + D("40"), E.R_NON_CERTIFIE, "OK"),      # écart 40 L ≤ 50 L mais ratio 1,60 > 1,5 (garde-fou)
+                 (conso_th + D("90"), E.R_NON_CERTIFIE, "OK"),      # écart 90 L > 50 L (ancienne règle : OK)
+                 (conso_th + D("150"), E.R_NON_CERTIFIE, "A_JUSTIFIER"),
+                 (conso_th + D("250"), E.R_NON_CERTIFIE, "A_INVESTIGUER")]
+        for conso_stock, expected, ancien in cases:
             o = self.obs(opening_fuel_l=conso_stock + D("300"), closing_fuel_l=D("300"))
             rec = period(outdoor(), self.facts(), OCT1, OCT1 + timedelta(days=1), [o], s)["rapprochement"]
-            self.assertEqual(rec["statut"], expected, conso_stock)
+            self.assertEqual((rec["statut"], rec["statut_ancien"]), (expected, ancien), conso_stock)
             self.assertEqual(rec["ecart_l"], conso_stock - conso_th)
 
     def test_cph_non_calcule_when_theoretical_incomplete(self):
@@ -432,7 +438,7 @@ class BlocageTests(SimpleTestCase):
         obs = self.obs()  # relevé du 1er au 2, période du 1er au 3 dont le 3 sans données
         r = period(outdoor(), self.facts(), OCT1, OCT1 + timedelta(days=2), [obs], E.EngineSettings(enoc_deliveries_connected=True))
         self.assertEqual(r["cph_status"], E.CPH_PARTIEL)
-        self.assertIn(r["rapprochement_statut"], (E.R_OK, E.R_A_JUSTIFIER, E.R_A_INVESTIGUER))
+        self.assertIn(r["rapprochement_statut"], (E.R_CERTIFIE, E.R_NON_CERTIFIE))
         self.assertIsNone(_blocage_code(r))
 
     def test_data_issue_comes_first(self):
@@ -553,7 +559,7 @@ class MeasuredComparisonTests(SimpleTestCase):
         self.assertEqual(c["jours_communs"], 2)
         self.assertEqual(c["conso_estimee_communs_l"], D("67.0"))
         self.assertEqual(c["ecart_l"], D("40") - D("67.0"))
-        self.assertEqual(c["statut"], E.C_COHERENT)  # |−27 L| ≤ max(100 L, 10 %)
+        self.assertEqual(c["statut"], E.C_CERTIFIE)  # règle unique : |−27 L| ≤ 50 L, ratio 40 / 67 = 0,60 dans [0,5 ; 1,5]
         self.assertIn("2/3", c["motif"])
 
     def test_no_cph_keeps_the_measure_and_says_why(self):

@@ -42,3 +42,28 @@ class FuelObservationImportAdmin(admin.ModelAdmin):
 
 
 admin.site.register(FuelRapprochementThreshold)
+
+
+from .models import RegleCertification  # noqa: E402
+
+
+@admin.register(RegleCertification)
+class RegleCertificationAdmin(admin.ModelAdmin):
+    """Règle unique de certification Fuel (lot R1). Une modification = une NOUVELLE version (date d'effet, auteur) : les
+    versions passées ne se modifient pas, pour garder la trace de la règle appliquée à chaque mois."""
+    list_display = ("version", "en_vigueur_du", "seuil_fixe_l", "seuil_pct", "garde_fou_actif", "garde_fou_theo_max_l", "ratio_min",
+                    "ratio_max", "auteur", "valide_par", "created_by", "created_at")
+    readonly_fields = ("created_at", "created_by")
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj is not None:   # version enregistrée : figée
+            return [f.name for f in self.model._meta.fields]
+        return self.readonly_fields
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.created_by = getattr(request.user, "username", "") or ""
+        super().save_model(request, obj, form, change)
+
+    def has_delete_permission(self, request, obj=None):
+        return False
