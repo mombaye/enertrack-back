@@ -109,3 +109,21 @@ class SitesBoostesTests(TestCase):
         self.assertEqual(av["variation_source"], SB.VAR_SOURCE)
         self.assertEqual(en["GG_0001"]["analyse_variation"]["variation_l"], 70.0)
         self.assertFalse(en["GE_0001"]["analyse_variation"].get("site_booste"))
+
+
+class SyntheseParTypeTests(TestCase):
+    def test_lignes_par_type(self):
+        from fuel_tracking.services.closing_kpis import analyse_synthese
+
+        rows = [{"analyse_variation": {"alerte": "Conforme", "conso_theorique_retenue_l": 100.0, "variation_l": 95.0, "delta_l": 5.0}},
+                {"analyse_variation": {"alerte": None, "conso_theorique_retenue_l": None, "variation_l": None, "delta_l": None}},
+                {"boost": {"sous_palier": SB.SP_PS}, "analyse_variation": {"variation_l": 220.0, "conso_theorique_retenue_l": None}},
+                {"boost": {"sous_palier": SB.SP_PS}, "analyse_variation": {"variation_l": 30.0, "conso_theorique_retenue_l": None}}]
+        out = analyse_synthese(rows)
+        pt = {g["cle"]: g for g in out["par_type"]}
+        self.assertEqual(list(pt), ["habituel", SB.SP_PS])   # types sans site non affichés
+        self.assertEqual((pt["habituel"]["sites"], pt["habituel"]["conso_theorique_l"], pt["habituel"]["dont"]),
+                         (2, 100.0, {"certifiés": 1, "sans conso théorique": 1}))
+        self.assertEqual((pt[SB.SP_PS]["sites"], pt[SB.SP_PS]["variation_l"], pt[SB.SP_PS]["conso_theorique_l"], pt[SB.SP_PS]["booste"]),
+                         (2, 250.0, None, True))
+        self.assertEqual(sum(g["sites"] for g in out["par_type"]), out["total"]["sites"])

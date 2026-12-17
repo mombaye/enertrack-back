@@ -592,6 +592,24 @@ def analyse_synthese(rows: list[dict]) -> dict:
                          "Variation négative": sum(1 for a in parts[k] if a.get("alerte") == "Variation négative"),
                          "sans conso théorique": sum(1 for a in parts[k] if a.get("conso_theorique_retenue_l") is None)}
         out.append(g)
+    # 17/12/2026 : mêmes colonnes par TYPE DE SITE (sites suivis habituellement, sites sans GE boostés par sous-palier)
+    from fuel_tracking.services.sites_boostes import SP_AUTRE, SP_GG, SP_PS
+
+    types = [("habituel", "Sites avec GE (suivi habituel)"), (SP_PS, SP_PS), (SP_GG, SP_GG), (SP_AUTRE, SP_AUTRE)]
+    par = {k: [] for k, _ in types}
+    for r in rows:
+        k = (r.get("boost") or {}).get("sous_palier") or "habituel"
+        par.setdefault(k, []).append(r.get("analyse_variation") or {})
+    par_type = []
+    for k, lib in [*types, *((k, k) for k in par if k not in dict(types))]:
+        items = par[k]
+        if not items and k != "habituel":
+            continue
+        g = {"cle": k, "libelle": lib, "booste": k != "habituel", **bloc(items)}
+        g["dont"] = {lib_g: n for (kg, lib_g) in (("certifies", "certifiés"), ("alerte", "en alerte"), ("sans_theorique", "sans conso théorique"),
+                                                   ("non_calculables", "sans variation"))
+                     if (n := sum(1 for a in items if groupe(a) == kg))}
+        par_type.append(g)
     tous = [r.get("analyse_variation") or {} for r in rows]
     # 16/12/2026 : la ligne Total additionne la conso théorique de 805 sites et la variation de 315 sites (11/2026) : les deux
     # sommes ne se comparent pas. « Même périmètre » = sites qui ont les deux valeurs (variations négatives comprises).
@@ -599,7 +617,7 @@ def analyse_synthese(rows: list[dict]) -> dict:
     meme = {"libelle": "Même périmètre : sites avec conso théorique ET variation de stock", **bloc(deux)}
     meme["variation_pct_theorique"] = (round(100 * meme["variation_l"] / meme["conso_theorique_l"], 1)
                                        if deux and meme["conso_theorique_l"] else None)
-    return {"groupes": out, "total": {"libelle": "Tous les sites du tableau", **bloc(tous)}, "meme_perimetre": meme,
+    return {"groupes": out, "par_type": par_type, "total": {"libelle": "Tous les sites du tableau", **bloc(tous)}, "meme_perimetre": meme,
             "comparaison": comparaison_significative(tous)}
 
 
