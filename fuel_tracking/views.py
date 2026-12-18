@@ -717,7 +717,7 @@ class FuelCommandeView(APIView):
             if not available_months:
                 return Response({
                     "month_year": None, "available_months": [], "synthese": {"categorie": [], "typologie": []},
-                    "sites": {"data": [], "pagination": None, "kpis": None},
+                    "sites": {"data": [], "pagination": None, "kpis": None}, "totaux": None,
                 })
             month = available_months[0]
 
@@ -831,7 +831,15 @@ class FuelCommandeView(APIView):
                 "sites_hors_referentiel": sites_hors_referentiel,
             },
             "perimetre_ge": perimetre_ge,
+            # Lot R4 § 4.3 : plafond cartes sans site à part + CHECK de bouclage, même bloc pour le Dashboard et Commandes
+            "totaux": _totaux_commande(synthese["categorie"], kpis["total_commande_avec_marge_l"], kpis["total_sites"]),
         })
+
+
+def _totaux_commande(categorie, sites_l, nb_sites):
+    from fuel_tracking.services.commande_totaux import totaux
+
+    return totaux(categorie, sites_l, nb_sites)
 
 
 class FuelCommandeEstimationView(APIView):
