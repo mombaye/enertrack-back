@@ -1,5 +1,6 @@
 # fuel_tracking/urls.py
 
+from fuel_tracking.views_stock_projection import StockProjectionDetailView, StockProjectionView
 from django.urls import path
 
 from fuel_tracking.views_bi import BiConsoSourcesView, BiSiteSearchView, BiSiteView, BiConsoView, BiCphView, BiExportView, BiStockView
@@ -108,6 +109,8 @@ urlpatterns = [
     path("stock/cuves-a-traiter/", TanksToProcessView.as_view(), name="fuel-stock-tanks-to-process"),
     path("stock/priorites/", PrioritiesView.as_view(), name="fuel-stock-priorities"),
     path("stock/cuves-critiques/", CuvesCritiquesView.as_view(), name="fuel-stock-cuves-critiques"),
+    path("stock/projection/", StockProjectionView.as_view(), name="fuel-stock-projection"),
+    path("stock/projection/detail/", StockProjectionDetailView.as_view(), name="fuel-stock-projection-detail"),
     path("stock/rapports/", StockReportListView.as_view(), name="fuel-stock-reports"),
     path("stock/rapports/<str:kind>/", StockReportView.as_view(), name="fuel-stock-report"),
     path("stock/imports/traiter-dossier/", ImportProcessIncomingView.as_view(), name="fuel-stock-imports-process"),

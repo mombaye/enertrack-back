@@ -547,6 +547,9 @@ FUEL_FMS_FINAL_REGLE = os.getenv("FUEL_FMS_FINAL_REGLE", "CALCUL")
 FUEL_PONCTION_FAITES_SEULEMENT = os.getenv("FUEL_PONCTION_FAITES_SEULEMENT", "0").lower() in ("1", "true", "yes", "on")
 FUEL_ESTIME_INCOHERENT_ECARTE = os.getenv("FUEL_ESTIME_INCOHERENT_ECARTE", "1").lower() in ("1", "true", "yes", "on")
 FUEL_ESTIME_TOLERANCE_L = float(os.getenv("FUEL_ESTIME_TOLERANCE_L", "50"))
+# Prix du litre [FCFA] de Suivis Stock (projection) : valeur du classeur « Projection Stock & Sites a risque v5 » (636), à confirmer
+# par le Fuel Manager ; vide = valeur du stock et coût des commandes affichés « n.d. ».
+FUEL_PRIX_LITRE_FCFA = os.getenv("FUEL_PRIX_LITRE_FCFA", "636")
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")
 # Propositions du Fuel Manager du 15/12/2026 (DÉSACTIVÉES, mesurées par simuler_variation_stock E8 à E10 avant décision) :
 #   C : hauteur en cm des tickets de refueling convertie avec la cuve quand les litres sont inutilisables ou = quantité livrée ;
