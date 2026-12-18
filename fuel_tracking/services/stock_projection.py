@@ -476,3 +476,147 @@ def tableau_de_bord(res: dict) -> dict:
     return {"date_donnees": D, "parametres": res["parametres"], "prix_litre": px, "kpis": kpis,
             "jours_projection": [D + timedelta(days=k + 1) for k in range(HORIZON_J)], "heatmap": heat, "regions": par_region,
             "top": top_rows, "projection_parc_l": projection_parc, "historique": hist, "retenir": [r for r in retenir if r]}
+
+
+# ─── Détail au clic sur les graphes du tableau de bord ──────────────────────
+CHAMPS_SITE = ("site_id", "site_name", "region", "stock_l", "seuil_l", "conso_retenue_l_j", "capacite_l", "date_passage_seuil",
+               "date_limite_commande", "date_rupture", "quantite_a_commander_l", "priorite", "mesure", "rang")
+
+
+def _reg(l: dict) -> str:
+    return l["region"] or "Sans région"
+
+
+def zoom(res: dict, type_: str, jour: date | None = None, region: str | None = None, tous: bool = False) -> dict:
+    """Ce qu'il y a derrière un point des graphes, toujours tiré du même calcul que le tableau de bord.
+
+    - « seuil » (carte de chaleur, projection du parc) : sites sous leur seuil le jour projeté `jour` (région ou tout le parc) ;
+    - « region » (barres par région) : sites à ravitailler sous 7 jours de la région ;
+    - « jour » (historique) : mouvements du jour passé `jour` par site (livraisons EYDON / TOTAL, ponctions, conso, stock, écart) ;
+      par défaut seuls les sites avec un mouvement ou un écart < −50 L, `tous` = tous les sites suivis.
+    Retourne {type, titre, resume, lignes} ; lève ValueError si le jour est hors fenêtre.
+    """
+    L = res["lignes"]
+    D = res["date_donnees"]
+    if region and region != "Parc":
+        L = [l for l in L if _reg(l) == region]
+    portee = region if region and region != "Parc" else "tout le parc"
+    z = _zoom(res, L, D, portee, type_, jour, region, tous)
+    z["evolution"] = series({**res, "lignes": L})
+    return z
+
+
+def _zoom(res, L, D, portee, type_, jour, region, tous) -> dict:
+    if type_ == "seuil":
+        k = (jour - D).days - 1 if jour else -1
+        if not 0 <= k < HORIZON_J:
+            raise ValueError("jour hors de la projection")
+        lignes = []
+        for l in L:
+            v = l["projection"][k] if l["stock_l"] is not None else None
+            if v is None or l["seuil_l"] is None or v >= l["seuil_l"]:
+                continue
+            lignes.append({**{c: l[c] for c in CHAMPS_SITE}, "stock_jour_l": v, "a_sec": v <= 0})
+        lignes.sort(key=lambda r: (r["stock_jour_l"], r["site_id"]))
+        connus = [l for l in L if l["stock_l"] is not None]
+        resume = {"sites": len(lignes), "a_sec": sum(1 for r in lignes if r["a_sec"]),
+                  "stock_jour_l": round(sum(l["projection"][k] or 0 for l in connus), 0),
+                  "stock_jour_sites_sous_seuil_l": round(sum(r["stock_jour_l"] for r in lignes), 0),
+                  "quantite_a_commander_l": round(sum(r["quantite_a_commander_l"] or 0 for r in lignes), 0),
+                  "sites_projetes": len(connus)}
+        return {"type": type_, "jour": jour, "region": region or "Parc",
+                "titre": f"Sites sous leur seuil le {jour:%d/%m/%Y} — {portee}", "resume": resume, "lignes": lignes}
+    if type_ == "region":
+        lignes = [{**{c: l[c] for c in CHAMPS_SITE}} for l in L if (l["priorite"] or "")[:1] in ("1", "2", "3")]
+        lignes.sort(key=lambda r: (r["rang"] or 0, r["site_id"]))
+        c = lambda p: sum(1 for r in lignes if r["priorite"].startswith(p))
+        resume = {"sites": len(lignes), "immediat": c("1"), "sous_3j": c("2"), "sous_7j": c("3"),
+                  "quantite_a_commander_l": round(sum(r["quantite_a_commander_l"] or 0 for r in lignes), 0),
+                  "a_confirmer": sum(1 for r in lignes if r["mesure"] == "À confirmer"), "sites_region": len(L)}
+        return {"type": type_, "region": region or "Parc", "titre": f"Sites à ravitailler sous 7 jours — {portee}",
+                "resume": resume, "lignes": lignes}
+    if type_ == "jour":
+        try:
+            i = res["jours"].index(jour)
+        except ValueError:
+            raise ValueError("jour hors de la fenêtre du tracker") from None
+        tout = []
+        for l in L:
+            r = {"site_id": l["site_id"], "site_name": l["site_name"], "region": l["region"], "sans_ge": l["sans_ge"],
+                 "rh": l["rh"][i], "rh_source": l["rh_sources"][i], "conso_l": l["conso"][i], "eydon_l": l["grille_eydon"][i],
+                 "total_l": l["grille_total"][i], "ponction_l": l["grille_ponction"][i], "stock_fin_l": l["grille_stock"][i],
+                 "ecart_l": l["grille_ecart"][i]}
+            r["livre_l"] = r["eydon_l"] + r["total_l"]
+            r["mouvement"] = bool(r["eydon_l"] or r["total_l"] or r["ponction_l"])
+            tout.append(r)
+        lignes = tout if tous else [r for r in tout if r["mouvement"] or (r["ecart_l"] is not None and r["ecart_l"] < -50)]
+        lignes.sort(key=lambda r: (-r["livre_l"], r["ponction_l"], r["ecart_l"] if r["ecart_l"] is not None else 0, r["site_id"]))
+        rh = [r["rh"] for r in tout if r["rh"] is not None and not r["sans_ge"]]
+        resume = {"eydon_l": round(sum(r["eydon_l"] for r in tout), 0), "total_l": round(sum(r["total_l"] for r in tout), 0),
+                  "ponctions_l": round(sum(r["ponction_l"] for r in tout), 0), "conso_l": round(sum(r["conso_l"] or 0 for r in tout), 0),
+                  "rh_moyen": round(sum(rh) / len(rh), 2) if rh else None, "sites_rh": len(rh),
+                  "sites_livres": sum(1 for r in tout if r["livre_l"] > 0), "sites_ponctionnes": sum(1 for r in tout if r["ponction_l"]),
+                  "ecarts_50": sum(1 for r in tout if r["ecart_l"] is not None and r["ecart_l"] < -50), "sites": len(tout)}
+        return {"type": type_, "jour": jour, "region": region or "Parc", "titre": f"Mouvements du {jour:%d/%m/%Y} — {portee}",
+                "resume": resume, "lignes": lignes}
+    raise ValueError("type inconnu (seuil, region ou jour)")
+
+
+# ─── Filtres du tableau de bord et courbes d'évolution ──────────────────────
+PERIMETRES = {"ge": "Sites avec GE", "sans_ge": "Cuves sans GE"}
+MESURES = ("Fiable", "À confirmer", "Stock inconnu")
+
+
+def filtrer(res: dict, region: str | None = None, perimetre: str | None = None, mesure: str | None = None) -> dict:
+    """Même calcul, restreint aux sites choisis : les indicateurs et graphes du tableau de bord sont recomptés sur ces sites.
+    Aucune règle n'est changée (le rang reste celui du parc entier)."""
+    L = res["lignes"]
+    if region:
+        L = [l for l in L if _reg(l) == region]
+    if perimetre == "ge":
+        L = [l for l in L if not l["sans_ge"]]
+    elif perimetre == "sans_ge":
+        L = [l for l in L if l["sans_ge"]]
+    if mesure:
+        L = [l for l in L if l["mesure"] == mesure]
+    return {**res, "lignes": L}
+
+
+def series(res: dict) -> dict:
+    """Évolution jour par jour des sites de `res` : 41 jours passés (stock, conso, livraisons, Rh) puis 30 jours projetés."""
+    L = res["lignes"]
+    D = res["date_donnees"]
+    hist = []
+    for i, d in enumerate(res["jours"]):
+        st = [l["grille_stock"][i] for l in L if l["grille_stock"][i] is not None]
+        rh = [l["rh"][i] for l in L if l["rh"][i] is not None and not l["sans_ge"]]
+        hist.append({"date": d, "stock_l": round(sum(st), 0) if st else None, "sites_stock": len(st),
+                     "conso_l": round(sum(l["conso"][i] or 0 for l in L), 0),
+                     "eydon_l": round(sum(l["grille_eydon"][i] for l in L), 0), "total_l": round(sum(l["grille_total"][i] for l in L), 0),
+                     "ponctions_l": round(sum(l["grille_ponction"][i] for l in L), 0),
+                     "rh_moyen": round(sum(rh) / len(rh), 2) if rh else None})
+    connus = [l for l in L if l["stock_l"] is not None]
+    proj = []
+    for k in range(HORIZON_J):
+        vals = [(l["projection"][k], l["seuil_l"]) for l in connus if l["projection"][k] is not None]
+        proj.append({"date": D + timedelta(days=k + 1), "stock_l": round(sum(v for v, _ in vals), 0),
+                     "sous_seuil": sum(1 for v, s in vals if s is not None and v < s), "a_sec": sum(1 for v, _ in vals if v <= 0)})
+    return {"historique": hist, "projection": proj, "sites": len(L), "sites_projetes": len(connus)}
+
+
+def fiche_site(res: dict, site_id: str) -> dict | None:
+    """Tout ce que le calcul sait d'un site : décision du jour et courbes (41 jours passés + 30 jours projetés)."""
+    l = next((x for x in res["lignes"] if x["site_id"].upper() == site_id.upper()), None)
+    if l is None:
+        return None
+    D = res["date_donnees"]
+    hist = [{"date": d, "rh": l["rh"][i], "rh_source": l["rh_sources"][i], "conso_l": l["conso"][i], "eydon_l": l["grille_eydon"][i],
+             "total_l": l["grille_total"][i], "ponction_l": l["grille_ponction"][i], "stock_l": l["grille_stock"][i],
+             "ecart_l": l["grille_ecart"][i]} for i, d in enumerate(res["jours"])]
+    proj = [{"date": D + timedelta(days=k + 1), "stock_l": l["projection"][k]} for k in range(HORIZON_J)]
+    champs = ("site_id", "site_name", "region", "type_ge", "kva", "sans_ge", "capacite_l", "stock_l", "ancre_date", "ancre_stock_l",
+              "ancre_source", "recale_le", "actualisation", "alerte", "seuil_l", "cph_l_h", "cph_source", "rh_7j", "rh_moy", "statut_ge",
+              "target_rh", "conso_retenue_l_j", "conso_source", "statut_conso", "autonomie_j", "jours_avant_seuil", "date_passage_seuil",
+              "date_limite_commande", "marge_j", "date_rupture", "quantite_a_commander_l", "priorite", "mesure", "rang",
+              "livre_eydon_l", "livre_total_l", "ponctions_l", "nb_ecarts_50", "ecart_total_l", "dernier_passage")
+    return {**{c: l.get(c) for c in champs}, "date_donnees": D, "parametres": res["parametres"], "historique": hist, "projection": proj}

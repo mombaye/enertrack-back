@@ -156,3 +156,76 @@ class ApiTests(SimpleTestCase):
             r = f.get("/x", {"vue": "autre"}); force_authenticate(r, user=u)
             self.assertEqual(StockProjectionDetailView.as_view()(r).status_code, 400)
         self.assertIsNotNone(AnonymousUser)
+
+
+class ZoomTests(ApiTests):
+    """Détail au clic sur les graphes : mêmes chiffres que le tableau de bord."""
+
+    def test_seuil(self):
+        res = self._res()
+        tb = P.tableau_de_bord(res)
+        j = tb["jours_projection"][0]
+        z = P.zoom(res, "seuil", j)
+        self.assertEqual(z["resume"]["sites"], tb["heatmap"][-1]["jours"][0])        # = ligne « Parc » de la carte
+        self.assertEqual(z["lignes"][0]["site_id"], "KLK_0668")
+        self.assertEqual(z["lignes"][0]["stock_jour_l"], 120)                        # 130 − 10
+        self.assertEqual(z["resume"]["stock_jour_l"], tb["projection_parc_l"][0])
+        self.assertEqual(P.zoom(res, "seuil", j, "DAKAR")["resume"]["sites"], 0)     # stock inconnu : jamais compté
+        with self.assertRaises(ValueError):
+            P.zoom(res, "seuil", D)
+
+    def test_region_et_jour(self):
+        res = self._res()
+        z = P.zoom(res, "region", region="KOLDA")
+        self.assertEqual((z["resume"]["immediat"], z["lignes"][0]["quantite_a_commander_l"]), (1, 300))
+        h = P.zoom(res, "jour", res["jours"][-1])
+        self.assertEqual(h["resume"]["conso_l"], P.tableau_de_bord(res)["historique"][-1]["conso_parc_l"])
+        self.assertEqual(h["lignes"], [])                                            # aucun mouvement ce jour-là
+        self.assertEqual(len(P.zoom(res, "jour", res["jours"][-1], tous=True)["lignes"]), 2)
+        with self.assertRaises(ValueError):
+            P.zoom(res, "jour", D + timedelta(days=3))
+
+    def test_endpoint(self):
+        from unittest import mock
+
+        from rest_framework.test import APIRequestFactory, force_authenticate
+
+        from fuel_tracking.views_stock_projection import StockProjectionZoomView
+
+        res = self._res()
+        f = APIRequestFactory()
+        u = mock.Mock(is_authenticated=True)
+        with mock.patch.object(P, "calculer_cache", return_value=res):
+            r = f.get("/x", {"type": "seuil", "jour": str(D + timedelta(days=1))}); force_authenticate(r, user=u)
+            out = StockProjectionZoomView.as_view()(r)
+            self.assertEqual((out.status_code, out.data["count"]), (200, 1))
+            r = f.get("/x", {"type": "seuil", "jour": "2000-01-01"}); force_authenticate(r, user=u)
+            self.assertEqual(StockProjectionZoomView.as_view()(r).status_code, 400)
+
+
+class FiltresEvolutionTests(ApiTests):
+    """Filtres du tableau de bord, courbes d'évolution et fiche site : mêmes chiffres que le calcul."""
+
+    def test_filtres(self):
+        res = self._res()
+        self.assertEqual(P.tableau_de_bord(P.filtrer(res, region="KOLDA"))["kpis"]["sites_suivis"], 1)
+        self.assertEqual(P.tableau_de_bord(P.filtrer(res, mesure="Stock inconnu"))["kpis"]["stocks_inconnus"], 1)
+        self.assertEqual(P.tableau_de_bord(P.filtrer(res, perimetre="sans_ge"))["kpis"]["sites_suivis"], 0)
+        self.assertEqual(len(res["lignes"]), 2)                                          # le calcul d'origine n'est pas touché
+
+    def test_series(self):
+        res = self._res()
+        s = P.series(res)
+        tb = P.tableau_de_bord(res)
+        self.assertEqual([x["stock_l"] for x in s["projection"]], tb["projection_parc_l"])
+        self.assertEqual([x["sous_seuil"] for x in s["projection"]], tb["heatmap"][-1]["jours"])
+        self.assertEqual(s["historique"][-1]["conso_l"], tb["historique"][-1]["conso_parc_l"])
+        self.assertEqual(s["historique"][-1]["stock_l"], 130)                            # le site au stock inconnu n'est pas compté
+        self.assertIn("evolution", P.zoom(res, "region", region="KOLDA"))
+
+    def test_fiche_site(self):
+        res = self._res()
+        f = P.fiche_site(res, "klk_0668")
+        self.assertEqual((f["stock_l"], f["seuil_l"], len(f["historique"]), len(f["projection"])), (130, 200, P.FENETRE_J, P.HORIZON_J))
+        self.assertEqual(f["projection"][0]["stock_l"], 120)
+        self.assertIsNone(P.fiche_site(res, "XXX"))

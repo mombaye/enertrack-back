@@ -4,9 +4,14 @@ Suivis Stock — projection et sites à risque (process du classeur « Projectio
   GET /api/fuel-tracking/stock/projection/                       feuille Dashboard (indicateurs, carte de chaleur, top 15…)
   GET /api/fuel-tracking/stock/projection/detail/?vue=runtime|stock|livraisons&page=&limit=&search=&region=&statut=&priorite=
       tableau de l'onglet correspondant (1. DG RunTime Tracker, 4. Fuel Stock Tracker, 3. Fuel Deliveries Tracker), pagination serveur.
+  GET /api/fuel-tracking/stock/projection/zoom/?type=seuil|region|jour&jour=AAAA-MM-JJ&region=&tous=1&page=&limit=
+      détail derrière un point des graphes du tableau de bord (clic), pagination serveur, + courbes d'évolution de la portée.
+  GET /api/fuel-tracking/stock/projection/site/<site_id>/       fiche d'un site : décision du jour + courbes 41 j passés / 30 j projetés.
+  Filtres du tableau de bord (et du détail au clic) : region, perimetre=ge|sans_ge, mesure.
 """
 from __future__ import annotations
 
+from django.utils.dateparse import parse_date
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -38,11 +43,21 @@ def _page(q, default=50, maximum=200):
     return page, limit
 
 
+def _filtres(q) -> dict:
+    """Filtres du tableau de bord : région, périmètre (ge | sans_ge), mesure du stock."""
+    return {"region": q.get("region") or None, "perimetre": q.get("perimetre") or None, "mesure": q.get("mesure") or None}
+
+
 class StockProjectionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response(P.tableau_de_bord(P.calculer_cache()))
+        res = P.calculer_cache()
+        f = _filtres(request.query_params)
+        tb = P.tableau_de_bord(P.filtrer(res, **f))
+        tb["filtres"] = {**f, "regions": sorted({P._reg(l) for l in res["lignes"]}), "perimetres": P.PERIMETRES, "mesures": P.MESURES,
+                         "sites_parc": len(res["lignes"])}
+        return Response(tb)
 
 
 class StockProjectionDetailView(APIView):
@@ -82,3 +97,30 @@ class StockProjectionDetailView(APIView):
                          "jours_projection": [res["date_donnees"] + P.timedelta(days=k + 1) for k in range(P.HORIZON_J)],
                          "parametres": res["parametres"], "regions": regions, "count": total, "page": page, "limit": limit,
                          "results": out})
+
+
+class StockProjectionZoomView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        q = request.query_params
+        jour = parse_date(q["jour"]) if q.get("jour") else None
+        try:
+            f = _filtres(q)
+            res = P.filtrer(P.calculer_cache(), perimetre=f["perimetre"], mesure=f["mesure"])  # la région est la portée du clic
+            z = P.zoom(res, q.get("type") or "", jour, q.get("region") or None, q.get("tous") in ("1", "true"))
+        except ValueError as e:
+            return Response({"detail": str(e)}, status=400)
+        page, limit = _page(q, default=25)
+        lignes = z.pop("lignes")
+        return Response({**z, "count": len(lignes), "page": page, "limit": limit, "results": lignes[(page - 1) * limit: page * limit]})
+
+
+class StockProjectionSiteView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, site_id: str):
+        f = P.fiche_site(P.calculer_cache(), site_id)
+        if f is None:
+            return Response({"detail": "site absent de la projection"}, status=404)
+        return Response(f)
