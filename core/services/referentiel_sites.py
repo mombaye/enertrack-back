@@ -84,7 +84,9 @@ def lire() -> dict:
         # catalogue_typology (« PS », « HS- SX ») n'a pas le format des typologies de Gestion des sites : pas reprise.
         S[_sid(p.site_id)]["perimetre"] = {"name": _v(p.site_name), "billing_typology": _v(p.billing_typology)}
     for p in FuelSiteInventory.objects.order_by("synced_at").iterator():   # la plus récente écrase
-        S[_sid(p.site_id)]["inventaire"] = {"name": _v(p.site_name), "raccordement_grid": _v(p.grid_supply)}
+        racc = _v(p.grid_supply)
+        S[_sid(p.site_id)]["inventaire"] = {"name": _v(p.site_name),
+                                            "raccordement_grid": None if str(racc or "").upper() == "BLANK" else racc}
     for sid, typo in FuelStockBalance.objects.order_by("observation_end").values_list("site_id", "typologie").iterator():
         if _v(typo):
             S[_sid(sid)]["cloture"] = {"billing_typology": _v(typo)}
@@ -98,7 +100,9 @@ def lire() -> dict:
         capteurs = {t["fuel_sensor"] for t in ts if t["fuel_sensor"]}
         S[sid]["cuves"] = {
             "nb_cuves": len(ts),
-            "capacite_cuves_l": sum((Decimal(c) for c in caps), Decimal(0)) if caps and all(c is not None for c in caps) else None,
+            # arrondie au dixième comme en base (sinon un total en …,x5 paraît changer à chaque passage)
+            "capacite_cuves_l": sum((Decimal(c) for c in caps), Decimal(0)).quantize(Decimal("0.1"))
+            if caps and all(c is not None for c in caps) else None,
             "fuel_sensor": "OUI" if "OUI" in capteurs else (next(iter(capteurs)) if len(capteurs) == 1 else None),
         }
     auj = date.today()
@@ -164,6 +168,8 @@ def cible(sid: str, srcs: dict, actuel: dict | None) -> dict:
         v = (srcs.get(s) or {}).get(champ)
         if _v(v) is not None:
             out[champ] = (v, s)
+    if str(a.get("raccordement_grid") or "").upper() == "BLANK" and "raccordement_grid" not in out:
+        out["raccordement_grid"] = ("", "inventaire")   # « Blank » écrit le 21/12 avant correction : remis à « non connu »
     return out
 
 
@@ -215,7 +221,7 @@ def synchroniser(appliquer: bool = False, sites: set[str] | None = None, forcer:
             exemples.append((sid, "_création", "", f"{org} — {vals.get('name', ('', ''))[0] or ''}", ""))
             continue
         manuels = set(site.referentiel_champs_manuels or [])
-        vals = cible(sid, srcs, {c: getattr(site, c) for c in COMMUNS})
+        vals = cible(sid, srcs, {c: getattr(site, c) for c in COMMUNS + ("raccordement_grid",)})
         modif = False
         for c, (v, s) in vals.items():
             if c in manuels or _egal(getattr(site, c), v):

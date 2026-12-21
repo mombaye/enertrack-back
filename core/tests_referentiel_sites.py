@@ -45,8 +45,9 @@ class SynchroTests(TestCase):
         FuelSiteScope.objects.create(site_id="DKR_0001", site_name="DAKAR1", has_genset=True, source="CURATED_OPS_LIST",
                                      billing_typology="A_Ax_PS", catalogue_typology="A_Ax_PS")
         FuelSiteInventory.objects.create(country="Senegal", data_id=1, site_id="KLD_0003", site_name="KAOLACK3", grid_supply="Grid")
+        FuelSiteInventory.objects.create(country="Senegal", data_id=2, site_id="DKR_0001", site_name="DAKAR1", grid_supply="Blank")
         FuelTankMaster.objects.create(site_id="DKR_0001", tank_id="1", capacity_l=Decimal("1000"), fuel_sensor="OUI")
-        FuelTankMaster.objects.create(site_id="DKR_0001", tank_id="2", capacity_l=Decimal("500"))
+        FuelTankMaster.objects.create(site_id="DKR_0001", tank_id="2", capacity_l=Decimal("500.05"))
         FuelGuardScope.objects.create(site_id="DKR_0001", provider="SCSS", active_from=date(2026, 1, 1))
         PgSite.objects.create(site_key="DKR_0001", name="DAKAR UN", region="DKR", tarif="PMP", tension="BT", puissance_kw=17.2,
                               porteur="AKTIVCO", contrat=2200123)
@@ -76,7 +77,8 @@ class SynchroTests(TestCase):
         self.assertEqual(s.billing_typology, "A_Ax_S6")          # valeur GRID gardée
         self.assertIsNone(s.installed_typology)
         self.assertEqual(s.contract_number, "2200123")           # vide complété par le lien contrat
-        self.assertEqual((s.nb_cuves, s.capacite_cuves_l, s.fuel_sensor, s.gardiennage), (2, Decimal("1500.0"), "OUI", "SCSS"))
+        self.assertEqual((s.nb_cuves, s.capacite_cuves_l, s.fuel_sensor, s.gardiennage), (2, Decimal("1500.0"), "OUI", "SCSS"))   # 1 500,05 arrondi au dixième
+        self.assertEqual(s.raccordement_grid, "")   # « Blank » de Snowflake = non connu
         self.assertEqual((s.tarif_senelec, s.tension, s.puissance_souscrite_kw, s.porteur_facture), ("PMP", "BT", 17.2, "AKTIVCO"))
         self.assertEqual(s.referentiel_sources["name"]["source"], "Périmètre GE (Fuel)")
         t = Site.objects.get(site_id="THS_0002")
@@ -105,6 +107,14 @@ class SynchroTests(TestCase):
             self.assertEqual(Site.objects.count(), 2)
             self.assertFalse(R.synchroniser(appliquer=True, forcer=True)["bloque"])
         self.assertEqual(Site.objects.count(), 4)
+
+    def test_blank_deja_ecrit_remis_a_non_connu(self):
+        from core.models import Site
+
+        Site.objects.filter(site_id="DKR_0001").update(raccordement_grid="Blank")
+        R.synchroniser(appliquer=True)
+        self.assertEqual(Site.objects.get(site_id="DKR_0001").raccordement_grid, "")
+        self.assertEqual(R.synchroniser(appliquer=False)["sites_mis_a_jour"], 0)
 
     def test_commande(self):
         out = io.StringIO()
