@@ -593,7 +593,7 @@ def _fetch_fms_reliability(pairs) -> tuple[dict, str | None]:
                        IFF(MIN(FIRST_VALID_LEVEL) = MAX(FIRST_VALID_LEVEL), MAX(FIRST_VALID_LEVEL), NULL),
                        IFF(MIN(LAST_VALID_LEVEL) = MAX(LAST_VALID_LEVEL), MAX(LAST_VALID_LEVEL), NULL),
                        BOOLOR_AGG(COALESCE(REFILL_DETECTED, FALSE)),
-                       MAX(COALESCE(REFILL_VOLUME_L, 0))
+                       MAX(COALESCE(ESTIMATED_REFILL_VOLUME_L, 0))   -- nom réel de la colonne (REFILL_VOLUME_L n'existe pas : erreur depuis le 16/12)
                 FROM {M.FUEL_REPORT}.VW_FUEL_REPORT
                 WHERE DATE BETWEEN %(lo)s AND %(hi)s AND UPPER(SITE_ID) IN ({", ".join(f"%({k})s" for k in params if k.startswith("s"))})
                 GROUP BY 1, 2
@@ -602,7 +602,7 @@ def _fetch_fms_reliability(pairs) -> tuple[dict, str | None]:
         finally:
             conn.close()
     except Exception as e:  # noqa: BLE001 — Snowflake indisponible : n.d. avec message, jamais 0
-        logger.warning("Fiabilité Fuel Sensor non lue : %s", type(e).__name__)
+        logger.warning("Fiabilité Fuel Sensor non lue : %s — %s", type(e).__name__, str(e).splitlines()[0][:200] if str(e) else "")
         return {}, "Snowflake indisponible : fiabilité Fuel Sensor n.d. pour le moment."
     by_site: dict = {}
     for sid, d, statut, val, aberr, first, last, refill, refill_l in raw:
