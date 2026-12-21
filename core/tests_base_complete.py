@@ -81,7 +81,7 @@ class BaseCompleteExcelTests(TestCase):
     def test_export_par_partie(self):
         ws = self._export()["Base complète"]
         parties = [c.value for c in ws[1] if c.value]
-        self.assertEqual(parties[:2], ["Identification", "Inventaire"])
+        self.assertEqual(parties[:3], ["Identification", "Inventaire (Base GE)", "Gestion des sites"])
         self.assertIn("Pilotage GRID", parties)
         libs = [c.value for c in ws[2]]
         self.assertEqual(libs[0], "Code site")
@@ -126,3 +126,37 @@ class BaseCompleteExcelTests(TestCase):
         from django.core.files.uploadedfile import SimpleUploadedFile
         r = self.api.post("/api/core/base-complete/import/", {"fichier": SimpleUploadedFile("x.xlsx", b"pas un excel")}, format="multipart")
         self.assertEqual(r.status_code, 400)
+
+
+class BaseCompleteFuelTests(TestCase):
+    """Bloc INVENTAIRE et GE lus dans le dernier fichier Base GE (comme le Suivi Conso), sans les copier dans core.Site."""
+    setUp = BaseCompleteTests.setUp
+
+    def _base_ge(self, nom, statut, typ):
+        from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as R
+        b = B.objects.create(source_type="BASE_GE", file_name=nom, file_hash=nom.ljust(64, "x"), file_size=1, status="ACCEPTED")
+        R.objects.create(batch=b, row_number=2, site_id_raw="DKR_0001", site_id_resolved="DKR_0001", validation_status="ACCEPTED",
+                         raw_payload={"type_ge": typ, "fabricant_ge": "SDMO", "puissance_ge_kva": 22, "batterie_ah": 300,
+                                      "inventaire": {"ville": "Dakar", "statut_facture_ge": statut, "site_class": "A"}})
+
+    def test_inventaire_et_ge_du_dernier_fichier(self):
+        self._base_ge("Base_GE_VF7.xlsx", "Site facturé avec GE", "SDMO - K22")
+        g = lambda: {x["site_id"]: x for x in self.api.get("/api/core/base-complete/sites/").json()["results"]}   # noqa: E731
+        d = g()
+        self.assertEqual((d["DKR_0001"]["inv_ville"], d["DKR_0001"]["inv_statut_facture_ge"], d["DKR_0001"]["inv_site_class"]),
+                         ("Dakar", "Site facturé avec GE", "A"))
+        self.assertEqual((d["DKR_0001"]["ge_type"], d["DKR_0001"]["ge_fabricant"], d["DKR_0001"]["ge_puissance_kva"], d["DKR_0001"]["batterie_ah"]),
+                         ("SDMO - K22", "SDMO", 22, 300.0))
+        self.assertIsNone(d["DKR_0001"]["inv_priorite"])          # colonne absente du fichier → None, jamais 0
+        self.assertIsNone(d["KLD_0003"]["inv_ville"])             # site absent du fichier
+        self._base_ge("Base_GE_VF8.xlsx", "Site facturé sans GE", "SDMO - K33")   # nouveau fichier : il fait foi
+        self.assertEqual(g()["DKR_0001"]["ge_type"], "SDMO - K33")
+        import io
+
+        from openpyxl import load_workbook
+        ws = load_workbook(io.BytesIO(self.api.get("/api/core/base-complete/export/").content))["Base complète"]
+        self.assertIn("Inventaire (Base GE)", [c.value for c in ws[1] if c.value])
+        libs = [c.value for c in ws[2]]
+        ligne = {libs[i]: c.value for i, c in enumerate(ws[3])}
+        self.assertEqual((ligne["Ville"], ligne["Statut Site facturé avec ou sans GE"], ligne["Type de GE"]),
+                         ("Dakar", "Site facturé sans GE", "SDMO - K33"))

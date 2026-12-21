@@ -21,28 +21,69 @@ from django.db import transaction
 from django.utils import timezone
 
 # (champ, libellé, partie, importable)
-PARTIES = ["Identification", "Inventaire", "Facturation & contrat", "GE & énergie", "Cuves & carburant", "Pilotage GRID"]
-COULEURS = {"Identification": "1E3A8A", "Inventaire": "0F766E", "Facturation & contrat": "1D4ED8", "GE & énergie": "B45309",
-            "Cuves & carburant": "92400E", "Pilotage GRID": "047857"}
+PARTIES = ["Identification", "Inventaire (Base GE)", "Gestion des sites", "Facturation & contrat", "GE & énergie",
+           "Cuves & carburant", "Pilotage GRID"]
+COULEURS = {"Identification": "1E3A8A", "Inventaire (Base GE)": "0F766E", "Gestion des sites": "334155",
+            "Facturation & contrat": "1D4ED8", "GE & énergie": "B45309", "Cuves & carburant": "92400E", "Pilotage GRID": "047857"}
+_I, _G, _F = "Inventaire (Base GE)", "Gestion des sites", "Facturation & contrat"
 COLONNES = [
     ("site_id", "Code site", "Identification", False),
     ("name", "Nom", "Identification", True),
     ("zone", "Zone", "Identification", True),
     ("referentiel_origine", "Origine", "Identification", False),
     ("referentiel_a_valider", "À valider", "Identification", False),
-    ("billing_typology", "Typologie facturée", "Inventaire", True),
-    ("installed_typology", "Typologie installée", "Inventaire", True),
-    ("ordered_typology", "Typologie contractuelle", "Inventaire", True),
-    ("site_type", "Type (Indoor/Outdoor)", "Inventaire", True),
-    ("configuration", "Configuration", "Inventaire", True),
-    ("load_band", "Bande de load", "Inventaire", True),
-    ("contract_number", "Contrat", "Facturation & contrat", True),
-    ("meter_number", "Compteur", "Facturation & contrat", True),
-    ("invoice_payment", "Paiement facture", "Facturation & contrat", True),
-    ("grid_fee", "Redevance Grid", "Facturation & contrat", True),
-    ("scope_status", "Scope", "Facturation & contrat", False),
+    # Bloc INVENTAIRE du Suivi Conso : dernier fichier Base GE de la Configuration Fuel (à corriger dans ce fichier)
+    ("inv_statut_facturation", "Statut Facturation", _I, False),
+    ("inv_batch_operationnel", "Batch opérationnel", _I, False),
+    ("inv_ville", "Ville", _I, False),
+    ("inv_zone_urbain_rural", "Zone (Urbain / Rural)", _I, False),
+    ("inv_type_site", "Type de site (Greenfield / Rooftop)", _I, False),
+    ("inv_region", "Région O&M", _I, False),
+    ("inv_typologie_reelle", "Typologie réelle", _I, False),
+    ("inv_typo_simple", "Typo simple", _I, False),
+    ("inv_typologie_facturee", "Typologie Facturée (Base GE)", _I, False),
+    ("inv_typologie_facturee_standard", "Typologie facturée standard", _I, False),
+    ("inv_details_typologie_facturee_standard", "Détails Typologie facturée standard", _I, False),
+    ("inv_statut_facture_ge", "Statut Site facturé avec ou sans GE", _I, False),
+    ("inv_typologie_cible", "Typologie Cible Contractuelle", _I, False),
+    ("inv_puissance_contractuelle", "Puissance contractuelle", _I, False),
+    ("inv_indoor_outdoor", "Indoor / Outdoor", _I, False),
+    ("inv_on_grid", "On-Grid / Off-Grid", _I, False),
+    ("inv_priorite", "Priorité", _I, False),
+    ("inv_categorie", "Catégorie", _I, False),
+    ("inv_site_class", "Site class", _I, False),
+    ("fuel_sensor_fiable", "Données Fuel Sensor fiables (Fuel Manager)", _I, False),
+    # Gestion des sites
+    ("billing_typology", "Typologie facturée", _G, True),
+    ("installed_typology", "Typologie installée", _G, True),
+    ("ordered_typology", "Typologie contractuelle", _G, True),
+    ("site_type", "Type (Indoor/Outdoor)", _G, True),
+    ("installed_site_type", "Type installé", _G, False),
+    ("ordered_site_type", "Type contractuel", _G, False),
+    ("configuration", "Configuration", _G, True),
+    ("load_band", "Bande de load", _G, True),
+    ("analysis_load", "Load d'analyse (W)", _G, False),
+    ("batch_operational", "Batch opérationnel (Gestion des sites)", _G, True),
+    ("modernized", "Modernisé", _G, False),
+    ("transformer_capacity", "Capacité transformateur", _G, False),
+    ("indoor_billed_outdoor", "Indoor facturé Outdoor", _G, False),
+    ("not_yet_solarized", "Pas encore solarisé", _G, False),
+    ("solarization_date", "Date de solarisation", _G, False),
+    ("target_mapping_key", "Clé de target", _G, False),
+    ("load_comment_category", "Catégorie commentaire load", _G, True),
+    ("energy_desk_comment", "Commentaire Energy Desk", _G, True),
+    ("contract_number", "Contrat", _F, True),
+    ("meter_number", "Compteur", _F, True),
+    ("meter_status", "Statut compteur", _F, False),
+    ("invoice_payment", "Paiement facture", _F, True),
+    ("grid_fee", "Redevance Grid", _F, True),
+    ("scope_status", "Scope", _F, False),
     ("statut_ge", "Statut GE", "GE & énergie", False),
     ("nb_ge", "Nombre de GE", "GE & énergie", False),
+    ("ge_type", "Type de GE", "GE & énergie", False),
+    ("ge_fabricant", "Fabricant GE", "GE & énergie", False),
+    ("ge_puissance_kva", "Puissance GE (kVA)", "GE & énergie", False),
+    ("batterie_ah", "Capacité batterie (Ah)", "GE & énergie", False),
     ("raccordement_grid", "Raccordement réseau", "GE & énergie", True),
     ("nb_cuves", "Cuves", "Cuves & carburant", False),
     ("capacite_cuves_l", "Capacité des cuves (L)", "Cuves & carburant", False),
@@ -52,8 +93,13 @@ COLONNES = [
     ("tension", "Tension", "Pilotage GRID", True),
     ("puissance_souscrite_kw", "Puissance souscrite (kW)", "Pilotage GRID", True),
     ("porteur_facture", "Porteur de la facture", "Pilotage GRID", True),
+    ("pg_region", "Région (Pilotage)", "Pilotage GRID", False),
+    ("pg_contrat", "Contrat (Pilotage)", "Pilotage GRID", False),
+    ("pg_changement_contrat", "Changement de contrat", "Pilotage GRID", False),
     ("pg_derniere_facture", "Dernière facture", "Pilotage GRID", False),
     ("pg_mois_complet", "Dernier mois complet", "Pilotage GRID", False),
+    ("pg_kwh_dernier_mois", "kWh de ce mois", "Pilotage GRID", False),
+    ("pg_ht_dernier_mois", "HT de ce mois (F)", "Pilotage GRID", False),
     ("pg_ttc_dernier_mois", "TTC de ce mois (F)", "Pilotage GRID", False),
     ("pg_ttc_moyen_12m", "TTC moyen 12 mois (F)", "Pilotage GRID", False),
 ]
@@ -61,6 +107,9 @@ POURQUOI_LECTURE = {
     "statut_ge": "Statut GE : corriger dans Gestion des sites › Référentiel GE (correction tracée).",
     "nb_cuves": "Cuves : modifier la Base cuves (Configuration Fuel).",
     "gardiennage": "Gardiennage : modifier dans Configuration Fuel.",
+    **{c: "Bloc INVENTAIRE : modifier le fichier Base GE puis le réimporter dans Configuration Fuel." for c, _, p, _ in COLONNES
+       if p == "Inventaire (Base GE)"},
+    **{c: "GE : modifier le fichier Base GE (Configuration Fuel)." for c in ("ge_type", "ge_fabricant", "ge_puissance_kva", "batterie_ah")},
 }
 STATUT_GE = {"GE_FIXE": "GE fixe", "SANS_GE": "Sans GE", "GE_MOBILE": "GE mobile ponctuel"}
 SCOPE = {"IN_SCOPE": "In scope", "OUT_OF_SCOPE": "Out of scope", "UNKNOWN": "Inconnu"}
@@ -77,7 +126,7 @@ def _affiche(champ, v):
         return STATUT_GE.get(v, v)
     if champ == "scope_status":
         return SCOPE.get(v, v)
-    if champ in ("grid_fee", "referentiel_a_valider"):
+    if champ in ("grid_fee", "referentiel_a_valider", "modernized", "indoor_billed_outdoor", "not_yet_solarized", "pg_changement_contrat"):
         return "Oui" if v else "Non"
     if isinstance(v, Decimal):
         return float(v)
@@ -124,7 +173,7 @@ def exporter(lignes: list[dict]) -> bytes:
         [],
         ["Ce fichier peut être modifié puis réimporté (Base complète › Importer). L'import ne fait que des mises à jour :"],
         ["• une cellule vide ne change rien : aucune donnée n'est jamais effacée ;"],
-        ["• les colonnes grisées sont en lecture seule et ignorées (statut GE, cuves, gardiennage, factures du Pilotage GRID) ;"],
+        ["• les colonnes grisées sont en lecture seule et ignorées (bloc Inventaire du fichier Base GE, GE, cuves, gardiennage, factures du Pilotage GRID) ;"],
         ["• un code site inconnu n'est pas créé : créez-le dans Gestion des sites ;"],
         ["• ne modifiez pas les lignes 1 et 2 (parties et libellés) ; l'ordre des colonnes peut changer ;"],
         ["• avant d'écrire, l'import montre un aperçu des changements à valider ;"],
@@ -215,13 +264,14 @@ def importer(fichier, user, appliquer: bool = False) -> dict:
     if not entete:
         return {"erreur": "Colonne « Code site » introuvable dans les 5 premières lignes : utiliser un fichier exporté depuis Base complète."}
     i_code = next(i for i, e in enumerate(entete) if e and e[0] == "site_id")
-    from core.views_base_complete import _avec_pilotage, _ligne
+    from core.views_base_complete import _avec_pilotage, _enrichir, _ligne
 
     qs, dernier = _avec_pilotage(Site.objects.filter(country=getattr(user, "pays", "sen")))
     sites, lecture = {}, {}
     for s in qs:
         sites[s.site_id.upper()] = s
-        lecture[s.site_id] = _ligne(s, dernier)   # valeurs telles qu'exportées, pour repérer les colonnes grisées modifiées
+        lecture[s.site_id] = _ligne(s, dernier)
+    _enrichir(list(lecture.values()))   # valeurs telles qu'exportées, pour repérer les colonnes grisées modifiées
     lot = "IMPORT-" + timezone.now().strftime("%Y%m%d-%H%M%S")
     source = f"Import Base complète ({getattr(user, 'username', '')})"
     modifs: dict = {}
