@@ -291,6 +291,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'fuel_tracking.sync_enoc_fuel_movements_current_month',
         'schedule': crontab(minute='*/5'),
     },
+    # Relevés de terrain ENOC (collection fuel_declarations, lecture seule) → registre des relevés de stock (21/12/2026)
+    'fuel-enoc-releves-terrain-15min': {
+        'task': 'fuel_tracking.sync_releves_terrain_enoc',
+        'schedule': crontab(minute='*/15'),
+    },
     'fuel-daily-facts-sync-hourly': {
         'task': 'fuel_tracking.sync_fuel_daily_facts_recent',
         'schedule': crontab(minute=17),
@@ -551,6 +556,11 @@ FUEL_ESTIME_TOLERANCE_L = float(os.getenv("FUEL_ESTIME_TOLERANCE_L", "50"))
 # par le Fuel Manager ; vide = valeur du stock et coût des commandes affichés « n.d. ».
 FUEL_PRIX_LITRE_FCFA = os.getenv("FUEL_PRIX_LITRE_FCFA", "636")
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")
+# Relevés de terrain ENOC (Fuel & GE › Relevé de terrain, codes REL-…, collection fuel_declarations), décision de l'utilisateur du
+# 21/12/2026 : première source du stock final des mois sans fichier de clôture, relevé le plus proche à ± FUEL_TERRAIN_ENOC_FENETRE_J
+# jours de la fin du mois ; cm seuls → barème de la cuve avec réserve ; 0 L gardé. 0 = règle précédente (comparer_releves_terrain_enoc).
+FUEL_TERRAIN_ENOC_PRIORITE = os.getenv("FUEL_TERRAIN_ENOC_PRIORITE", "1").lower() in ("1", "true", "yes", "on")
+FUEL_TERRAIN_ENOC_FENETRE_J = int(os.getenv("FUEL_TERRAIN_ENOC_FENETRE_J", "3"))
 # Propositions du Fuel Manager du 15/12/2026 (DÉSACTIVÉES, mesurées par simuler_variation_stock E8 à E10 avant décision) :
 #   C : hauteur en cm des tickets de refueling convertie avec la cuve quand les litres sont inutilisables ou = quantité livrée ;
 #   D : relevé ENOC du jour = le plus récent qui donne une valeur utilisable (gardiennage, gardien, refueling).

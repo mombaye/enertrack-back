@@ -34,7 +34,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 RULE_VERSION = "bilan-v2"
-MVP_RULE_VERSION = "bilan-v6-mvp"  # 18/11/2026 : stocks = ligne du fichier du mois aux dates exactes ; v5 = stock final tardif retenu ; v4 = fichiers = stocks seulement, mouvements ENOC  # règles du cahier des charges 16/11/2026 (FUEL_MVP_IGNORE_VALIDATION / FUEL_APP_STOCK_START / …)
+MVP_RULE_VERSION = "bilan-v7-mvp"  # 21/12/2026 : relevé de terrain ENOC prioritaire pour le stock final (± 3 j) ; v6 = 18/11/2026 : stocks = ligne du fichier du mois aux dates exactes ; v5 = stock final tardif retenu ; v4 = fichiers = stocks seulement, mouvements ENOC  # règles du cahier des charges 16/11/2026 (FUEL_MVP_IGNORE_VALIDATION / FUEL_APP_STOCK_START / …)
 
 
 MIN_RATE_HOURS = 1                       # conso journalière non significative sous 1 h entre les deux relevés
@@ -108,6 +108,9 @@ def cfg() -> dict:
         # À partir de FUEL_APP_STOCK_START : relevé ENOC fait jusqu'à N jours APRÈS la fin de période accepté comme stock final
         # (avec réserve ; le mois suivant repart de ce relevé), décision du 08/12/2026. 0 = jamais.
         "final_post_days": int(getattr(settings, "FUEL_FINAL_STOCK_POST_DAYS", 5) or 0),
+        # Relevé de terrain ENOC (21/12/2026) : premier choix du stock final s'il est à ± N jours de la fin de période
+        "terrain_enoc": bool(getattr(settings, "FUEL_TERRAIN_ENOC_PRIORITE", True)),
+        "terrain_enoc_j": int(getattr(settings, "FUEL_TERRAIN_ENOC_FENETRE_J", 3)),
         # écart d'arrondi : |variation négative| ≤ tolérance = 0 L (ex. −0,0006 L issu des stocks à 12 décimales du fichier), pas une anomalie
         "neg_tolerance": Decimal(str(getattr(settings, "FUEL_BALANCE_NEGATIVE_TOLERANCE_L", 0) or 0)),
         # Mois de RÉFÉRENCE (ex. septembre 2026) : le bilan reprend TELLE QUELLE la ligne du fichier Closing (aucun recalcul)
@@ -234,7 +237,10 @@ def _select(obs: list[dict], boundary, final: bool, tanks: list, c: dict) -> tup
         # 08/12/2026 : relevé le plus PROCHE de la borne (jours d'écart ; avant la borne de préférence à écart égal) ;
         # Fuel Sensor fiable d'abord ; sinon le relevé le plus récent du jour, puis ordre de FUEL_FINAL_STOCK_SOURCES.
         order = {s: i for i, s in enumerate(c["final_sources"])}
-        key = lambda x: (x["age_jours"], 1 if x["tier"] == "ENOC_APRES_BORNE" else 0, 0 if x["source"] == FMS_SOURCE else 1,  # noqa: E731
+        # 21/12/2026 : relevé de terrain ENOC à ± terrain_enoc_j jours de la borne passe devant toutes les autres sources
+        terrain = lambda x: 0 if (c.get("terrain_enoc") and x["source"] == "ENOC_TERRAIN"  # noqa: E731
+                                  and x["age_jours"] <= c.get("terrain_enoc_j", 3)) else 1
+        key = lambda x: (terrain(x), x["age_jours"], 1 if x["tier"] == "ENOC_APRES_BORNE" else 0, 0 if x["source"] == FMS_SOURCE else 1,  # noqa: E731
                          -datetime.fromisoformat(x["date"]).timestamp(), order.get(str(x["source"]).upper(), 99),
                          VALUE_RANK.get(x["mode_valeur"], 9))
     usable.sort(key=key)
@@ -603,6 +609,7 @@ def effective_parameters() -> dict:
         # Règles MVP (cahier des charges Consommation & Stock)
         "FUEL_MVP_IGNORE_VALIDATION": bool(g("FUEL_MVP_IGNORE_VALIDATION", False)), "FUEL_APP_STOCK_START": g("FUEL_APP_STOCK_START", None),
         "FUEL_FINAL_STOCK_SOURCES": list(g("FUEL_FINAL_STOCK_SOURCES", []) or []), "FUEL_FINAL_STOCK_POST_DAYS": g("FUEL_FINAL_STOCK_POST_DAYS", 5),
+        "FUEL_TERRAIN_ENOC_PRIORITE": bool(g("FUEL_TERRAIN_ENOC_PRIORITE", True)), "FUEL_TERRAIN_ENOC_FENETRE_J": g("FUEL_TERRAIN_ENOC_FENETRE_J", 3),
         "FUEL_BALANCE_FILE_MOVEMENTS": bool(g("FUEL_BALANCE_FILE_MOVEMENTS", True)),
         "FUEL_BALANCE_CLOSING_CROSSCHECK": bool(g("FUEL_BALANCE_CLOSING_CROSSCHECK", True)),
         "FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS": g("FUEL_BALANCE_CLOSING_POST_BOUNDARY_DAYS", 0),
@@ -750,6 +757,18 @@ def _initial_observations(obs: list[dict], start, c: dict, previous: dict | None
     elif closing:
         reserves.append("Stock initial : aucun bilan précédent calculé par EnerTrack — repli sur le dernier stock du fichier de clôture (Closing).")
     return closing + alt
+
+
+def _terrain_enoc_day(obs: list[dict], target, c: dict, start) -> date | None:
+    """Jour du relevé de terrain ENOC (avec des litres, convertis ou estimés) le plus proche de `target` à ± terrain_enoc_j jours
+    (à écart égal : avant la date prévue), après le début de période ; None si la règle est désactivée ou aucun relevé."""
+    if not c.get("terrain_enoc"):
+        return None
+    jours = {_day(o["observation_datetime"]) for o in obs if o["source_type"] == "ENOC_TERRAIN" and o["validation_status"] != "REJECTED"
+             and (o["level_liters"] is not None or o.get("estimated_liters") is not None)}
+    t, s, n = _day(target), _day(start), int(c.get("terrain_enoc_j", 3))
+    return next((t + timedelta(days=k) for k in sorted(range(-n, n + 1), key=lambda k: (abs(k), k > 0))
+                 if t + timedelta(days=k) in jours and t + timedelta(days=k) > s), None)
 
 
 def _final_observations(obs: list[dict], end, c: dict, start=None) -> list[dict]:
@@ -978,11 +997,23 @@ def _site_balance(site_id, start, end, c, obs, enoc, movements, tanks, site, pro
         # Décision du 08/12/2026 : Date de Relevé Finale = date initiale + même nombre de jours qu'au mois précédent (sinon fin de
         # période) ; stock final = relevé (Fuel Sensor fiable, ENOC) de CE jour, sinon n.d. — jamais un autre jour.
         target = _day_end(end, target_final_day(start, end, previous))
-        same_day = [o for o in _final_observations(obs, target, c_fin, start) if _day(o["observation_datetime"]) == _day(target)]
-        fin, fin_cands, a2 = _select(same_day, target, True, tanks, c_fin)
-        infos.append(f"Date de Relevé Finale du mois : {_day(target):%d/%m/%Y} ("
-                     + ("date initiale + même nombre de jours qu'au mois précédent" if _day(target) != _day(end) else "fin de période")
-                     + ") ; stock final = relevé de ce jour" + ("." if fin else " : aucun relevé ce jour-là (n.d.)."))
+        fin, tj = None, _terrain_enoc_day(obs, target, c_fin, start)
+        if tj is not None:
+            # 21/12/2026 : relevé de terrain ENOC à ± terrain_enoc_j jours de la date prévue : il fixe la Date de Relevé Finale
+            t_terrain = _day_end(end, tj)
+            same_day = [o for o in _final_observations(obs, t_terrain, c_fin, start)
+                        if _day(o["observation_datetime"]) == tj and o["source_type"] == "ENOC_TERRAIN"]
+            fin, fin_cands, a2 = _select(same_day, t_terrain, True, tanks, c_fin)
+            if fin:
+                target = t_terrain
+                infos.append(f"Date de Relevé Finale du mois : {tj:%d/%m/%Y} (relevé de terrain ENOC à ± {c.get('terrain_enoc_j', 3)} j "
+                             "de la date prévue, prioritaire).")
+        if not fin:
+            same_day = [o for o in _final_observations(obs, target, c_fin, start) if _day(o["observation_datetime"]) == _day(target)]
+            fin, fin_cands, a2 = _select(same_day, target, True, tanks, c_fin)
+            infos.append(f"Date de Relevé Finale du mois : {_day(target):%d/%m/%Y} ("
+                         + ("date initiale + même nombre de jours qu'au mois précédent" if _day(target) != _day(end) else "fin de période")
+                         + ") ; stock final = relevé de ce jour" + ("." if fin else " : aucun relevé ce jour-là (n.d.)."))
     else:
         fin, fin_cands, a2 = _select(_final_observations(obs, end, c_fin, start), end, True, tanks, c_fin)
     line = _month_file_line(obs, c_fin) if any_age else None

@@ -1225,6 +1225,44 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
             self._enrich(rows, docs, sf={("DKR_0001", d): {"niveau_l": fms, "index_h": None}} if fms is not None else {})
         return rows[0]
 
+    def _terrain(self, jour, litres, n=1):
+        """Relevé de terrain ENOC (fuel_declarations) copié dans le registre."""
+        from fuel_tracking.services import releves_terrain_enoc as TE
+
+        TE.importer([{"code": f"REL-T{n}", "type": "releve_terrain", "site_id": "DKR_0001", "date_releve": jour.isoformat(),
+                      "level_liters": litres, "status": "submitted"}])
+
+    @override_settings(FUEL_PARAM_END_WINDOW=(-15, 5))
+    def test_stock_final_releve_de_terrain_enoc_prioritaire(self):
+        """21/12/2026 : relevé de terrain ENOC à ± 3 j du 30/11 = première source du stock final (devant gardien et Fuel Sensor
+        fiable) ; il fixe la Date de Relevé Finale. Règle désactivée : comportement précédent."""
+        from datetime import date
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        self._terrain(date(2026, 11, 28), 400)
+        r = self._nov_final(guard_days=[(date(2026, 11, 30), 510)], fms=620.0, pct=99.0)
+        f = r["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-11-28", 400.0, S.SRC_TERRAIN_ENOC))
+        self.assertTrue(r["stock"]["date_final_terrain_enoc"])
+        with override_settings(FUEL_TERRAIN_ENOC_PRIORITE=False):
+            f = self._nov_final(guard_days=[(date(2026, 11, 30), 510)])["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-11-30", 510.0, S.SRC_GUARD))
+
+    @override_settings(FUEL_PARAM_END_WINDOW=(-15, 5))
+    def test_stock_final_terrain_enoc_hors_fenetre_et_zero_litre(self):
+        """Relevé de terrain ENOC à J−5 : hors fenêtre (± 3 j), ignoré ; à 0 L : gardé comme stock (cuve vide)."""
+        from datetime import date
+
+        from fuel_tracking.services import stock_initial_sources as S
+
+        self._terrain(date(2026, 11, 25), 400)                                       # J−5 : hors ± 3 j
+        f = self._nov_final(guard_days=[(date(2026, 11, 30), 510)])["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"]), ("2026-11-30", 510.0))
+        self._terrain(date(2026, 12, 1), 0, n=2)                                     # 0 L : cuve vide, retenu
+        f = self._nov_final(guard_days=[(date(2026, 11, 30), 510)])["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"]), ("2026-12-01", 0.0, S.SRC_TERRAIN_ENOC))
+
     @override_settings(FUEL_FMS_FINAL_REGLE="FICHIER")
     def test_stock_final_novembre_fichier_fiabilite_capteurs_d_octobre(self):
         """14/12/2026 (réglage « FICHIER ») : comme octobre, Fuel Sensor retenu pour le stock final de novembre s'il est

@@ -115,6 +115,18 @@ def sync_enoc_fuel_movements_current_month(self):
         logger.exception("[fuel_tracking] Échec projection ENOC → registre stock")
 
 
+@shared_task(bind=True, name="fuel_tracking.sync_releves_terrain_enoc", soft_time_limit=300, time_limit=420)
+@_exclusive("sync_releves_terrain_enoc", 900)
+def sync_releves_terrain_enoc(self):
+    """Relevés de terrain ENOC (fuel_declarations, lecture seule) → registre des relevés de stock (source ENOC_TERRAIN)."""
+    from fuel_tracking.services.releves_terrain_enoc import synchroniser
+
+    try:
+        return synchroniser()
+    except Exception:
+        logger.exception("[fuel_tracking] Échec synchro des relevés de terrain ENOC")
+
+
 DAILY_FACTS_LOCK = "fuel_tracking:daily_facts_sync_lock"
 
 

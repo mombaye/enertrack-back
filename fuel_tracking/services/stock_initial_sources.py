@@ -90,6 +90,10 @@ SRC_GUARD_FILE = "Sociétés de gardiennage"   # fichiers Loliforce / SCSS impor
 SRC_GUARD_FILE_EST = "Sociétés de gardiennage (cm converti, estimé avec réserve)"
 GUARD_ESTIMATE_MODES = ("CM_CONVERTI_CUVE_GEOMETRIQUE_RESERVE", "CM_CONVERTI_CUVE_PROPOSEE_RESERVE")
 SOURCE_BASE_GE = "Fichier Base GE"   # bloc INVENTAIRE : valeur lue dans le dernier fichier Base GE importé
+# Relevés de terrain saisis dans ENOC (Fuel & GE › Relevé de terrain, codes REL-…), première source du stock des mois sans fichier
+# de clôture (décision de l'utilisateur du 21/12/2026, FUEL_TERRAIN_ENOC_PRIORITE) ; cm seuls : barème de la cuve, avec réserve
+SRC_TERRAIN_ENOC = "Relevé de terrain (ENOC)"
+SRC_TERRAIN_ENOC_EST = "Relevé de terrain ENOC (cm converti, estimé avec réserve)"
 SRC_REFUEL = "Refueling ENOC"   # niveau / compteur avant ou après un refueling (Carte Total, Truck)
 
 
@@ -1182,12 +1186,15 @@ def fm_final_readings(rows: list[dict], lines: dict) -> dict:
 
 
 def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, gfiles: dict, sf: dict, fiab: dict,
-                    caps: dict | None = None, statuts: dict | None = None) -> None:
+                    caps: dict | None = None, statuts: dict | None = None, terrain: dict | None = None) -> None:
     """R-08 (spec v1.2) : relevé de fin = relevé admis (Fuel Sensor fiable, relevé ENOC : gardien, refueling, sociétés de
     gardiennage) le plus proche du dernier jour du mois dans PARAM_END_WINDOW ; à distance égale, celui du mois. Sa date devient
     la Date de Relevé Finale (toute la ligne est lue sur cette période). Aucun relevé : dernier jour du mois, stock final n.d.
     La date du bilan est gardée dans stock.date_final_bilan. Méthode du Fuel Manager (enoc_methode_fm, 16/12/2026) : le dernier jour
-    de ticket ENOC de la fenêtre passe devant (fm_final_readings)."""
+    de ticket ENOC de la fenêtre passe devant (fm_final_readings). Relevé de terrain ENOC (21/12/2026, `terrain`, voir
+    releves_terrain_enoc) : le plus proche à ± FUEL_TERRAIN_ENOC_FENETRE_J jours passe devant tout le reste."""
+    from fuel_tracking.services import releves_terrain_enoc as TE
+
     fm_all = fm_final_readings(rows, lines) if enoc_methode_fm() else {}
     for r in rows:
         if not _final_auto(r, lines):
@@ -1210,7 +1217,13 @@ def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, 
         d0 = _day(st.get("date_initial"))
         fm = (fm_all or {}).get(sid)
         st.pop("date_final_fm", None)
-        if fm and (d0 is None or fm["jour"] > d0) and stock_plausible(fm["litres"], cap)[0]:
+        st.pop("date_final_terrain_enoc", None)
+        jt = (TE.jour_final(sid.upper(), D, terrain, d0, lambda v: stock_plausible(v, cap)[0])
+              if terrain and TE.priorite_active() else None)
+        if jt is not None:
+            x = jt   # relevé de terrain ENOC : il fixe la Date de Relevé Finale (21/12/2026)
+            st["date_final_terrain_enoc"] = True
+        elif fm and (d0 is None or fm["jour"] > d0) and stock_plausible(fm["litres"], cap)[0]:
             # méthode du Fuel Manager : dernier jour de ticket ENOC de la fenêtre ; son relevé remplace les relevés ENOC du jour
             x = fm["jour"]
             refuels[(sid, x)] = [fm]
@@ -1224,6 +1237,30 @@ def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, 
         st.pop("date_final_decalee", None)
         if x is not None and x != D:
             st["date_final_decalee"] = {"date_cible": D.isoformat(), "jours": (x - D).days}
+
+
+def _terrain_enoc(rows: list[dict]) -> dict:
+    """Relevés de terrain ENOC des lignes des mois sans fichier de clôture, de (date initiale − fenêtre) à (fin du mois + fenêtre).
+    Règle désactivée (FUEL_TERRAIN_ENOC_PRIORITE = 0) : {} (comportement d'avant le 21/12/2026)."""
+    from fuel_tracking.services import releves_terrain_enoc as TE
+
+    if not TE.priorite_active():
+        return {}
+    app = [r for r in rows if _app_month(r) and not _custom(r)]
+    jours = [j for r in app for j in (_day(r["stock"].get("date_initial")), _end_target(r), _day(r["stock"].get("date_final"))) if j]
+    if not jours:
+        return {}
+    n = TE.fenetre_j()
+    return TE.releves({r["site_id"] for r in app}, min(jours) - timedelta(days=n), max(jours) + timedelta(days=n))
+
+
+def _terrain_enoc_first(te: dict, cands: list) -> list:
+    """Candidats du stock retenu : relevé de terrain ENOC du jour en premier (règle du 21/12/2026), puis l'ordre habituel. Le
+    relevé de terrain générique (dernier candidat) ne le répète pas."""
+    if not te or te.get("litres") is None:
+        return cands
+    src = SRC_TERRAIN_ENOC_EST if te.get("estime") else SRC_TERRAIN_ENOC
+    return [(te["litres"], src)] + [c for c in cands if c[1] != SRC_TERRAIN]
 
 
 def missing_pairs(pairs) -> set:
@@ -1381,7 +1418,7 @@ def ecarter_estime_incoherent(r: dict, seuil: str | None = None) -> None:
     touche = False
     for bloc in ("stock_initial_sources", "stock_final_sources"):
         b = r.get(bloc) or {}
-        if b.get("source") == SRC_GUARD_FILE_EST and b.get("retenue_l") is not None:
+        if b.get("source") in (SRC_GUARD_FILE_EST, SRC_TERRAIN_ENOC_EST) and b.get("retenue_l") is not None:
             b["estime_ecarte_l"] = b["retenue_l"]
             b["retenue_l"], b["source"] = None, None
             b["retenue_motif"] = (f"relevé estimé (cm converti avec réserve) écarté : il rend la variation négative de {abs(v):.0f} L, "
@@ -3072,7 +3109,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     from fuel_tracking.services import fiabilite_capteurs as FC
 
     statuts = FC.statuts()   # statut déclaré par le Fuel Manager : conditionne le Fuel Sensor retenu (règle du 02/12/2026)
-    app_final_dates(rows, lines, guards, refuels, gfiles, sf, fiab, caps, statuts)
+    terrain_enoc = _terrain_enoc(rows)   # relevés de terrain ENOC (registre local, copiés d'ENOC toutes les 15 min)
+    app_final_dates(rows, lines, guards, refuels, gfiles, sf, fiab, caps, statuts, terrain_enoc)
     counted = ravitaillement(rows)
     ravitaillement_closing(rows, lines)   # qtés volée / vidangée du fichier de clôture (affichage, hors calcul de variation)
     runtimes = _fms_runtimes(rows, lines)
@@ -3131,14 +3169,20 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         fms, idx = p.get("niveau_l"), p.get("index_h")
         idx_ok = idx if p.get("index_fige") is not True else None   # index figé (lost-comm) : affiché, jamais retenu
         ok_i, ecart_i = fms_retenable(fiab, r["site_id"], d, fms is not None, statuts)   # niveau seulement (décision du 05/12/2026)
+        # relevé de terrain ENOC du jour (mois sans fichier de clôture, 21/12/2026) : première source, et relevé de terrain affiché
+        te_i = (terrain_enoc.get((r["site_id"].upper(), d)) or {}) if app_m and d and not _custom(r) else {}
+        if terrain is None and te_i.get("litres") is not None:
+            terrain = te_i["litres"]
         # ordre : Fuel Sensor FMS (si fiable) → relevé ENOC (gardien / refueling) → relevé de terrain (absent en période personnalisée)
         enoc_i, enoc_motif_i = enoc_litres_retenables(g, terrain)
-        cand_i, hors_i = _plausibles(caps.get(r["site_id"]), (fms if ok_i else None, SRC_FMS), (enoc_i, g.get("source")),
-                                     (terrain, SRC_TERRAIN))
+        cand_i, hors_i = _plausibles(caps.get(r["site_id"]), *_terrain_enoc_first(
+            te_i, [(fms if ok_i else None, SRC_FMS), (enoc_i, g.get("source")), (terrain, SRC_TERRAIN)]))
         retenue, src = _first_of(*cand_i)
         line = (lines.get(r["site_id"]) or {}).get("ini") or {}
         cpt_terrain = _f(line.get("compteur_terrain_initial_h") if line.get("compteur_terrain_initial_h") is not None
                          else lp.get("compteur_terrain_final_h"))
+        if cpt_terrain is None:
+            cpt_terrain = te_i.get("compteur")   # compteur horaire du relevé de terrain ENOC
         # ordre : Index Compteur FMS (panel GE, sans condition Fuel Sensor : décision du 05/12/2026 ; jamais figé) → Société de
         # gardiennage → relevé de terrain du fichier de clôture
         cpt, csrc = _first_of((idx_ok, SRC_INDEX_FMS), (g.get("compteur"), g.get("source_compteur")),
@@ -3226,14 +3270,19 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         terrain_f = _f(line.get("stock_terrain_final_l") if line.get("stock_terrain_final_l") is not None
                        else (line.get("stock_final_l") if "stock_initial_l" in line else None))   # ancien contexte Closing
         cpt_terrain_f = _f(line.get("compteur_terrain_final_h"))
+        te_f = (terrain_enoc.get((r["site_id"].upper(), df)) or {}) if app_m and df and not _custom(r) else {}
+        if terrain_f is None and te_f.get("litres") is not None:
+            terrain_f = te_f["litres"]   # relevé de terrain ENOC du jour (21/12/2026)
+        if cpt_terrain_f is None:
+            cpt_terrain_f = te_f.get("compteur")
         # ordre (quantité) : Fuel Sensor (si fiable) → relevé ENOC → relevé de terrain du fichier ; compteur : Index FMS du panel GE
         # (sans condition Fuel Sensor, décision du 05/12/2026 ; jamais figé) → relevé ENOC → relevé de terrain
         auto_f = _final_auto(r, lines)
         ok_f, ecart_f = (fms_final_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None, statuts) if auto_f
                          else fms_retenable(fiab, r["site_id"], df, pf.get("niveau_l") is not None, statuts))
         enoc_f, enoc_motif_f = enoc_litres_retenables(gf, terrain_f)
-        cand_f, hors_f = _plausibles(caps.get(r["site_id"]), (pf.get("niveau_l") if ok_f else None, SRC_FMS),
-                                     (enoc_f, gf.get("source")), (terrain_f, SRC_TERRAIN))
+        cand_f, hors_f = _plausibles(caps.get(r["site_id"]), *_terrain_enoc_first(
+            te_f, [(pf.get("niveau_l") if ok_f else None, SRC_FMS), (enoc_f, gf.get("source")), (terrain_f, SRC_TERRAIN)]))
         ret_f, src_f = _first_of(*cand_f)
         idx_f_ok = pf.get("index_h") if pf.get("index_fige") is not True else None   # index figé (lost-comm) : jamais retenu
         cpt_f, csrc_f = _first_of((idx_f_ok, SRC_INDEX_FMS), (gf.get("compteur"), gf.get("source_compteur")),

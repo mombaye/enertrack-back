@@ -122,7 +122,10 @@ def _data_version() -> str:
 
     b = FuelStockBalance.objects.aggregate(n=Count("id"), m=Max("calculated_at"))
     i = FuelImportBatch.objects.aggregate(n=Count("id"), m=Max("received_at"))
-    return f"{b['n']}|{b['m']}|{i['n']}|{i['m']}|{data_version()}"
+    from fuel_tracking.models import FuelStockObservation
+
+    t = FuelStockObservation.objects.filter(source_type="ENOC_TERRAIN").aggregate(n=Count("id"), m=Max("created_at"))   # relevés de terrain ENOC
+    return f"{b['n']}|{b['m']}|{i['n']}|{i['m']}|{t['n']}|{t['m']}|{data_version()}"
 
 
 SYNC_MAX = 0           # aucune lecture Snowflake / ENOC pendant l'affichage : toujours en tâche de fond (la page ne bloque jamais)

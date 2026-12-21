@@ -155,6 +155,12 @@ class Command(BaseCommand):
                 return
             st = sync_enoc_to_registry()
             w(f"  ENOC requalifié : {st.get('qualification', {})}")
+            try:   # relevés de terrain ENOC (fuel_declarations) copiés avant le recalcul : stock final prioritaire (21/12/2026)
+                from fuel_tracking.services.releves_terrain_enoc import synchroniser
+
+                w(f"  Relevés de terrain ENOC : {synchroniser()}")
+            except Exception as e:  # ENOC injoignable : recalcul quand même, la tâche des 15 min rattrapera
+                w(f"  Relevés de terrain ENOC : synchro impossible ({e}).")
             for s, e in sorted(stale, key=lambda p: p[1]):
                 rows = SB.compute_balances(s, e)
                 w(f"  Bilans {s:%d/%m/%Y} → {e:%d/%m/%Y} recalculés : {len(rows)} site(s).")

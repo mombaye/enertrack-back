@@ -1424,6 +1424,7 @@ class FuelStockObservation(models.Model):
         SNOWFLAKE = "SNOWFLAKE", "Snowflake (information technique)"
         CLOSING = "CLOSING", "Closing"
         TERRAIN_MENSUEL = "TERRAIN_MENSUEL", "Remontées terrain mensuelles"
+        ENOC_TERRAIN = "ENOC_TERRAIN", "Relevé de terrain ENOC"
 
     class Unit(models.TextChoices):
         L = "L", "Litres"
