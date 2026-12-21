@@ -1,9 +1,15 @@
 """Lot R4 (addendum PO-1 § 4, 17/12/2026) — Commandes carburant : du fichier importé au cycle de commande.
 
-Besoin par site (§ 4.2) :
-    conso_jour = conso retenue CERTIFIÉE des 3 derniers mois complets / jours couverts      (pas la variation brute)
-    besoin     = conso_jour × jours du mois + marge − stock actuel, arrondi au pas fournisseur (au-dessus)
-    marge      = max(15 % × conso_jour × jours du mois ; marge minimale du site)                [À VALIDER]
+Besoin par site — méthode du fichier « Commande FUEL ESCO SENEGAL » du Fuel Manager (21/12/2026), avec nos données :
+    conso_jour       = conso retenue CERTIFIÉE du dernier mois complet / jours couverts (repli : moyenne des 3 derniers mois)
+    stock début      = dernier relevé − conso_jour × jours jusqu'à la fin du mois précédent (≥ 0)
+                       + quantité commandée le mois précédent et non livrée (commande M-1 − livraisons ENOC du mois M-1)
+    besoin rationnel = conso_jour × jours du mois commandé
+    sans marge       = besoin rationnel − stock début, arrondi au pas le plus proche (≥ 0) ; conso nulle → aucune commande
+    avec marge       = besoin rationnel + marge du site − stock début, arrondi (≥ 0) si le besoin net atteint 25 L (sinon = sans
+                       marge), plafonné à la capacité − stock début
+    marge du site    = marge fixe relevée dans les fichiers Ops importés (avec − sans marge), sinon % paramétré   [À VALIDER]
+    stock final      = stock début + avec marge − besoin rationnel
   - stock inconnu (relevé absent ou de plus de 30 j) : pas de besoin, « relevé requis » ; jamais supposé nul ;
   - garde-fous : conso_jour > 99ᵉ centile du parc ou > capacité de la cuve par jour → « aberrant », exclu ;
   - stock final estimé = stock + besoin − conso du mois ≥ 0 toujours ; sinon défaut de calcul → erreur (jamais affiché).
@@ -25,6 +31,7 @@ PARAMS_DEFAUT = {
     "marge_pct": 0.15,          # [À VALIDER avec le Fuel Manager]
     "marge_min_l": 0.0,         # marge minimale du site : aucune source à ce jour → 0
     "arrondi_l": 100.0,         # pas de livraison fournisseur [À VALIDER : 100 L ?]
+    "seuil_marge_l": 25.0,      # fichier du Fuel Manager : marge ajoutée seulement si besoin net ≥ 25 L (3 371 sites sur 3 405, déc. 2026)
     "ecart_ops_pct": 0.20,      # étape 2 : écart à justifier
     "ecart_rappro_pct": 0.10,   # étape 5 : écart livré / commandé qui ouvre un ticket [À VALIDER]
     "releve_max_j": 30,
@@ -72,17 +79,28 @@ def centile(valeurs: list[float], q: float) -> float | None:
 
 
 def arrondir(v: float, pas: float) -> float:
-    return float(math.ceil(round(v, 6) / pas) * pas) if pas and v > 0 else max(0.0, round(v, 3))
+    """Arrondi au pas le plus proche, comme ARRONDI(x; -2) du fichier du Fuel Manager (40 L → 0, 52 L → 100) ; jamais négatif."""
+    return float(math.floor(round(v, 6) / pas + 0.5) * pas) if pas and v > 0 else max(0.0, round(v, 3))
 
 
-def besoin_site(h: dict, stock: dict, jours_mois: int, p: dict, p99: float | None, aujourd_hui: date) -> dict:
-    """Besoin d'un site. h = {conso_3m_l, jours_couverts, mois_certifies} (conso retenue certifiée) ; stock = {stock_l, date, capacite_l}."""
+def besoin_site(h: dict, stock: dict, jours_mois: int, p: dict, p99: float | None, aujourd_hui: date,
+                ref: dict | None = None, fin_mois_prec: date | None = None, non_livre: float | None = None,
+                marge_site: float | None = None) -> dict:
+    """Besoin d'un site (méthode du Fuel Manager). h = {conso_3m_l, jours_couverts, mois_certifies} (conso retenue certifiée,
+    3 mois) ; ref = {mois, conso_l, jours} (dernier mois complet certifié) ; stock = {stock_l, date, capacite_l}."""
     out = {"conso_3m_l": h.get("conso_3m_l"), "jours_couverts": h.get("jours_couverts"), "mois_certifies": h.get("mois_certifies", 0),
            "conso_jour_l": None, "stock_actuel_l": stock.get("stock_l"), "date_stock": stock.get("date"), "capacite_l": stock.get("capacite_l"),
-           "marge_l": None, "besoin_l": None, "stock_final_estime_l": None, "motif_calcul": ""}
-    if not h.get("jours_couverts") or h.get("conso_3m_l") is None:
+           "marge_l": None, "besoin_l": None, "stock_final_estime_l": None, "motif_calcul": "", "mois_ref": "", "conso_mois_ref_l": None,
+           "conso_fin_mois_l": None, "non_livre_l": non_livre, "stock_debut_l": None, "besoin_rationnel_l": None,
+           "commande_sans_marge_l": None, "marge_prevue_l": None, "capacite_exploitable_l": None, "plafonne_cuve": False}
+    if ref and ref.get("jours") and ref.get("conso_l") is not None:
+        cj = float(ref["conso_l"]) / ref["jours"]
+        out.update(mois_ref=ref["mois"], conso_mois_ref_l=round(float(ref["conso_l"]), 3))
+    elif h.get("jours_couverts") and h.get("conso_3m_l") is not None:
+        cj = float(h["conso_3m_l"]) / h["jours_couverts"]
+        out["mois_ref"] = "moyenne 3 mois"
+    else:
         return {**out, "statut_calcul": "SANS_HISTORIQUE", "motif_calcul": "aucune conso retenue certifiée sur les 3 derniers mois"}
-    cj = float(h["conso_3m_l"]) / h["jours_couverts"]
     out["conso_jour_l"] = round(cj, 3)
     cap = stock.get("capacite_l")
     if (p99 is not None and cj > p99) or (cap and cj > float(cap)):
@@ -94,13 +112,33 @@ def besoin_site(h: dict, stock: dict, jours_mois: int, p: dict, p99: float | Non
     age = (aujourd_hui - stock["date"]).days
     if age > p["releve_max_j"]:
         return {**out, "statut_calcul": "RELEVE_REQUIS", "motif_calcul": f"relevé de {age} j, plus de {p['releve_max_j']} j"}
-    conso_mois = cj * jours_mois
-    marge = max(p["marge_pct"] * conso_mois, p["marge_min_l"])
-    besoin = arrondir(conso_mois + marge - float(stock["stock_l"]), p["arrondi_l"])
-    final = round(float(stock["stock_l"]) + besoin - conso_mois, 3)
-    if final < 0:
+    pas = p["arrondi_l"]
+    # Stock au début de la livraison : relevé projeté jusqu'à la fin du mois précédent, + commandé non livré.
+    # Jour du relevé inclus, comme dans le fichier (relevé du 30/10 → 32 jours jusqu'au 30/11).
+    jours_proj = (fin_mois_prec - stock["date"]).days + 1 if fin_mois_prec and stock["date"] <= fin_mois_prec else 0
+    conso_proj = cj * jours_proj
+    debut = max(0.0, float(stock["stock_l"]) - conso_proj) + float(non_livre or 0)
+    rationnel = cj * jours_mois
+    marge = float(marge_site) if marge_site is not None else max(p["marge_pct"] * rationnel, p["marge_min_l"])
+    # Pas de conso, pas de commande (fichier du Fuel Manager : la marge seule ne déclenche pas de commande).
+    sans = arrondir(rationnel - debut, pas) if rationnel > 0 else 0.0
+    net = rationnel - debut
+    avec = arrondir(net + marge, pas) if rationnel > 0 and net >= p.get("seuil_marge_l", 0) else sans
+    cap = stock.get("capacite_l")
+    exploitable = None if not cap else max(0.0, math.floor(round(float(cap) - debut, 6) / pas) * pas if pas else float(cap) - debut)
+    plafonne = exploitable is not None and avec > exploitable
+    motif = ""
+    if plafonne:
+        motif = f"commande plafonnée à la place libre de la cuve ({exploitable:.0f} L)"
+        avec, sans = exploitable, min(sans, exploitable)
+    final = round(debut + avec - rationnel, 3)
+    # L'arrondi au plus proche (comme le fichier) peut laisser jusqu'à un demi-pas de manque : au-delà, défaut de calcul.
+    if final < -(pas / 2 if pas else 0) - 1e-6 and not plafonne:
         raise CalculIncoherent(f"stock final estimé négatif ({final} L) après commande")
-    return {**out, "statut_calcul": "CALCULE", "marge_l": round(marge, 3), "besoin_l": besoin, "stock_final_estime_l": final}
+    return {**out, "statut_calcul": "CALCULE", "motif_calcul": motif, "marge_l": round(avec - sans, 3), "besoin_l": avec,
+            "stock_final_estime_l": final, "conso_fin_mois_l": round(conso_proj, 3), "stock_debut_l": round(debut, 3),
+            "besoin_rationnel_l": round(rationnel, 3), "commande_sans_marge_l": sans, "marge_prevue_l": round(marge, 3),
+            "capacite_exploitable_l": exploitable, "plafonne_cuve": plafonne}
 
 
 def controles_ligne(q, besoin, m1, conso_connue_3m, statut_ge: str, p: dict) -> list[dict]:
@@ -153,7 +191,7 @@ def rapprochement(commande, livre, p: dict) -> dict:
 
 # ─── Lecture des données (base) ──────────────────────────────────────────────────────────────────────────────────────────
 
-def historique_certifie(mois: list[str]) -> tuple[dict[str, dict], dict[str, float]]:
+def historique_certifie(mois: list[str]) -> tuple[dict[str, dict], dict[str, float], dict[str, dict]]:
     """(site → {conso_3m_l, jours_couverts, mois_certifies}, site → conso retenue connue sur 3 mois, certifiée ou non) à partir
     des lignes de Suivis Consommations (mêmes valeurs, aucun second calcul)."""
     from fuel_tracking.services import stock_initial_sources as S
@@ -161,6 +199,7 @@ def historique_certifie(mois: list[str]) -> tuple[dict[str, dict], dict[str, flo
 
     cert: dict[str, dict] = {}
     connue: dict[str, float] = {}
+    par_mois: dict[str, dict] = {}   # mois → site → {conso_l, jours} (certifié)
     for m in mois:
         a, b = mois_bornes(m)
         try:
@@ -180,7 +219,30 @@ def historique_certifie(mois: list[str]) -> tuple[dict[str, dict], dict[str, flo
                 e["conso_3m_l"] += float(var)
                 e["jours_couverts"] += nj
                 e["mois_certifies"] += 1
-    return cert, connue
+                par_mois.setdefault(m, {})[sid] = {"mois": m, "conso_l": float(var), "jours": nj}
+    return cert, connue, par_mois
+
+
+def marges_sites() -> dict[str, float]:
+    """Marge fixe par site relevée dans les fichiers Ops importés (« Ne pas changer la marge d'un site au cours du temps ») :
+    plus grand écart « avec marge − sans marge » observé."""
+    from django.db.models import F, Max
+
+    from fuel_tracking.models import FuelSuiviCommandeSite
+
+    qs = (FuelSuiviCommandeSite.objects.annotate(m=F("commande_avec_marge_l") - F("commande_sans_marge_l")).filter(m__gt=0)
+          .values("site_id").annotate(marge=Max("m")))
+    return {r["site_id"].upper(): float(r["marge"]) for r in qs}
+
+
+def batches_sites() -> dict[str, str]:
+    """Catégorie / batch par site : dernier fichier Ops importé."""
+    from fuel_tracking.models import FuelSuiviCommandeSite
+
+    out: dict[str, str] = {}
+    for sid, b in FuelSuiviCommandeSite.objects.exclude(batch__isnull=True).order_by("month_year").values_list("site_id", "batch"):
+        out[sid.upper()] = b
+    return out
 
 
 def stocks_actuels() -> dict[str, dict]:
@@ -216,7 +278,7 @@ def livraisons_enoc(mois: str) -> dict[str, float]:
 
 
 def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date | None = None,
-             historique=None, stocks=None):
+             historique=None, stocks=None, livraisons_m1=None, marges=None, batches=None):
     """Étape 1 : (re)calcule les lignes du cycle. Les quantités et justifications saisies sont conservées. Refusé si gelé."""
     from django.db import transaction
     from django.utils import timezone
@@ -230,7 +292,11 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
     cycle, _ = FuelCommandeCycle.objects.get_or_create(mois=mois)
     if cycle.gelee:
         raise ValueError("Commande gelée (bon fournisseur émis) : plus de recalcul.")
-    cert, connue = historique if historique is not None else historique_certifie(mois_precedents(mois, p["mois_historique"]))
+    hist_mois = mois_precedents(mois, p["mois_historique"])
+    cert, connue, *reste = historique if historique is not None else historique_certifie(hist_mois)
+    par_mois = reste[0] if reste else {}
+    # Mois de référence : le plus récent des mois complets (terminés) ; par site, le premier certifié.
+    complets = [m for m in hist_mois if mois_bornes(m)[1] < aujourd_hui]
     stocks = stocks if stocks is not None else stocks_actuels()
     ge = ensemble()
     sites = {s.site_id.upper(): s for s in Site.objects.all()}
@@ -238,6 +304,10 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
     m1 = mois_precedents(mois, 1)[0]
     prev_cycle = {x.site_id: x.quantite_validee_l for x in FuelCommandeLigne.objects.filter(cycle__mois=m1)}
     m1_ops = {r.site_id.upper(): r.commande_avec_marge_l for r in FuelSuiviCommandeSite.objects.filter(month_year=m1)}
+    livre_m1 = livraisons_m1 if livraisons_m1 is not None else livraisons_enoc(m1)
+    marges = marges if marges is not None else marges_sites()
+    batches = batches if batches is not None else batches_sites()
+    fin_prec = mois_bornes(m1)[1]
     perimetre = set(ge) if ge is not None else {k for k, v in sites.items() if (v.statut_ge or "") == "GE_FIXE"}
     perimetre |= set(ops)   # un site commandé par Ops hors GE fixe reste visible (contrôle SANS_GE_FIXE)
     jours = mois_bornes(mois)[1].day
@@ -247,13 +317,17 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
         gardees = set()
         for sid in sorted(perimetre):
             site = sites.get(sid)
-            b = besoin_site(cert.get(sid, {}), stocks.get(sid, {}), jours, p, p99, aujourd_hui)
             old = anciennes.get(sid)
             ref = ops.get(sid)
             m1v = prev_cycle.get(sid) if prev_cycle.get(sid) is not None else m1_ops.get(sid)
+            mref = next((par_mois[m][sid] for m in complets if sid in par_mois.get(m, {})), None)
+            nl = None if m1v is None else max(0.0, float(m1v) - livre_m1.get(sid, 0.0))
+            b = besoin_site(cert.get(sid, {}), stocks.get(sid, {}), jours, p, p99, aujourd_hui, ref=mref, fin_mois_prec=fin_prec,
+                            non_livre=nl, marge_site=marges.get(sid))
             q = old.quantite_validee_l if old and old.justifie_par else (ref if ref is not None else b["besoin_l"])
             statut_ge = (getattr(site, "statut_ge", None) or "") if site else ""
             champs = {**b, "site_name": getattr(site, "name", "") or "", "statut_ge": statut_ge,
+                      "batch": batches.get(sid) or ((getattr(site, "batch_operational", None) or "") if site else ""),
                       "typologie": (getattr(site, "billing_typology", None) or "") if site else "",
                       "ref_ops_l": ref, "commande_m1_l": m1v, "quantite_validee_l": q, "conso_connue_3m_l": connue.get(sid),
                       "controles": controles_ligne(q, b["besoin_l"], m1v, connue.get(sid), statut_ge, p)}

@@ -56,7 +56,12 @@ def _ligne(x, livre: dict, p: dict) -> dict:
          "besoin_l": _f(x.besoin_l), "stock_final_estime_l": _f(x.stock_final_estime_l), "ref_ops_l": _f(x.ref_ops_l),
          "commande_m1_l": _f(x.commande_m1_l), "quantite_validee_l": _f(x.quantite_validee_l), "controles": x.controles,
          "justification": x.justification or None, "justifie_par": x.justifie_par or None, "justifie_le": x.justifie_le,
-         "bloquant": bool(x.controles) and not justifie, "livre_l": lv}
+         "bloquant": bool(x.controles) and not justifie, "livre_l": lv,
+         # colonnes du fichier du Fuel Manager (Suivis commande)
+         "batch": x.batch or None, "mois_ref": x.mois_ref or None, "conso_mois_ref_l": _f(x.conso_mois_ref_l),
+         "conso_fin_mois_l": _f(x.conso_fin_mois_l), "non_livre_l": _f(x.non_livre_l), "stock_debut_l": _f(x.stock_debut_l),
+         "besoin_rationnel_l": _f(x.besoin_rationnel_l), "commande_sans_marge_l": _f(x.commande_sans_marge_l),
+         "marge_prevue_l": _f(x.marge_prevue_l), "capacite_exploitable_l": _f(x.capacite_exploitable_l), "plafonne_cuve": x.plafonne_cuve}
     d.update(C.rapprochement(x.quantite_validee_l, lv if lv is not None else (0.0 if x.cycle.gelee else None), p))
     return d
 
@@ -77,6 +82,44 @@ def _typologies(cycle, lignes: list[dict], p: dict) -> list[dict]:
     for t in typos:
         t["justification"] = (cycle.justifications_typologie or {}).get(t["typologie"])
     return typos
+
+
+def _synthese(cycle, lignes: list[dict]) -> dict:
+    """Synthèse Commande du fichier du Fuel Manager : par catégorie / batch et par typologie facturée, commande calculée (avec
+    marge) du mois vs commande M-1 (cycle M-1 validé, sinon fichier Ops M-1), écart sites et quantité. Même forme que la
+    synthèse du fichier importé (FuelCommandeSyntheseRow)."""
+    from fuel_tracking.models import FuelCommandeLigne, FuelSuiviCommandeSite
+
+    m1 = C.mois_precedents(cycle.mois, 1)[0]
+    prev = list(FuelCommandeLigne.objects.filter(cycle__mois=m1).values_list("batch", "typologie", "quantite_validee_l"))
+    if not prev:
+        prev = list(FuelSuiviCommandeSite.objects.filter(month_year=m1).values_list("batch", "typologie_facturee", "commande_avec_marge_l"))
+
+    def bloc(cle_cour, i_prev):
+        cour: dict[str, list] = {}
+        for x in lignes:
+            e = cour.setdefault(cle_cour(x) or "—", [0, 0.0])
+            e[0] += 1
+            e[1] += x["besoin_l"] or 0
+        avant: dict[str, list] = {}
+        for r in prev:
+            e = avant.setdefault(r[i_prev] or "—", [0, 0.0])
+            e[0] += 1
+            e[1] += float(r[2] or 0)
+        rows = []
+        for k in sorted(set(cour) | set(avant), key=lambda k: (-(cour.get(k, [0, 0])[0]), k)):
+            n, q = cour.get(k, [0, 0.0])
+            np_, qp = avant.get(k, [0, 0.0])
+            rows.append({"label": k, "is_total_row": False, "nb_sites": n, "total_l": round(q, 1), "nb_sites_prev": np_,
+                         "total_prev_l": round(qp, 1), "ecart_sites": n - np_, "ecart_qte_l": round(q - qp, 1)})
+        n, q = sum(r["nb_sites"] for r in rows), sum(r["total_l"] for r in rows)
+        np_, qp = sum(r["nb_sites_prev"] for r in rows), sum(r["total_prev_l"] for r in rows)
+        rows.append({"label": "TOTAL SITES", "is_total_row": True, "nb_sites": n, "total_l": round(q, 1), "nb_sites_prev": np_,
+                     "total_prev_l": round(qp, 1), "ecart_sites": n - np_, "ecart_qte_l": round(q - qp, 1)})
+        return rows
+
+    return {"mois_prev": m1, "source_prev": "cycle" if FuelCommandeLigne.objects.filter(cycle__mois=m1).exists() else "fichier Ops",
+            "categorie": bloc(lambda x: x["batch"], 0), "typologie": bloc(lambda x: x["typologie"], 1)}
 
 
 class CommandeCycleView(APIView):
@@ -130,7 +173,10 @@ class CommandeCycleView(APIView):
         both = [x for x in toutes if x["besoin_l"] is not None and x["ref_ops_l"] is not None]
         ref_tot = tot("ref_ops_l", both)
         ecart_bascule = None if not ref_tot else round(abs(tot("besoin_l", both) - ref_tot) / ref_tot, 4)
-        kpis = {"sites": len(toutes), "par_statut": par_statut, "par_controle": par_controle,
+        kpis = {"sites": len(toutes), "par_statut": par_statut,
+                "sans_marge_total_l": tot("commande_sans_marge_l"), "non_livre_total_l": tot("non_livre_l"),
+                "stock_debut_total_l": tot("stock_debut_l"), "stock_final_total_l": tot("stock_final_estime_l"),
+                "plafonnes_cuve": sum(1 for x in toutes if x["plafonne_cuve"]), "par_controle": par_controle,
                 "bloquants": sum(1 for x in toutes if x["bloquant"]), "besoin_total_l": tot("besoin_l"), "ref_ops_total_l": tot("ref_ops_l"),
                 "quantite_validee_total_l": total_valide,
                 # contrôle de bouclage (§ 4.3) : somme des lignes = total affiché
@@ -142,7 +188,7 @@ class CommandeCycleView(APIView):
                             "conforme": None if ecart_bascule is None else ecart_bascule < p["bascule_ecart_pct"]}}
         return Response({**base, "existe": True, "gelee": cycle.gelee, "etapes": _etapes(cycle), "parametres": p,
                          "calcule_le": cycle.calcule_le, "calcule_par": cycle.calcule_par or None, "kpis": kpis,
-                         "controles_typologie": typos, "total": len(lignes),
+                         "controles_typologie": typos, "synthese": _synthese(cycle, toutes), "total": len(lignes),
                          "lignes": lignes[(page - 1) * limit: page * limit], "page": page, "limit": limit})
 
 

@@ -22,6 +22,44 @@ class BesoinTests(SimpleTestCase):
         # 10 L/j × 31 = 310 + marge 46,5 − 100 = 256,5 → 300 L ; stock final = 100 + 300 − 310 = 90
         self.assertEqual((b["statut_calcul"], b["besoin_l"], b["stock_final_estime_l"]), ("CALCULE", 300.0, 90.0))
 
+    def test_methode_fuel_manager_site_bkl_1012(self):
+        """Fichier « Commande FUEL ESCO SENEGAL Décembre 2026 », site BKL_1012 : conso d'octobre 82,98 L, relevé 532,38 L le
+        30/10, marge 75 L → stock début 446,72 L, besoin 82,98 L, aucune commande, stock final fin décembre 363,74 L."""
+        ref = {"mois": "2026-10", "conso_l": 82.97592576494021, "jours": 31}
+        b = C.besoin_site({}, {"stock_l": 532.3773597682817, "date": date(2026, 10, 30), "capacite_l": 6000}, 31, P, None,
+                          date(2026, 11, 25), ref=ref, fin_mois_prec=date(2026, 11, 30), non_livre=0, marge_site=75)
+        self.assertEqual((b["statut_calcul"], b["mois_ref"]), ("CALCULE", "2026-10"))
+        self.assertAlmostEqual(b["conso_fin_mois_l"], 85.653, places=2)
+        self.assertAlmostEqual(b["stock_debut_l"], 446.725, places=2)
+        self.assertAlmostEqual(b["besoin_rationnel_l"], 82.976, places=2)
+        self.assertEqual((b["commande_sans_marge_l"], b["besoin_l"]), (0.0, 0.0))
+        self.assertAlmostEqual(b["stock_final_estime_l"], 363.749, places=2)
+
+    def test_methode_fuel_manager_commande_non_livre_et_plafond(self):
+        ref = {"mois": "2026-10", "conso_l": 310, "jours": 31}   # 10 L/j
+        st = {"stock_l": 200, "date": date(2026, 11, 20), "capacite_l": 1000}
+        b = C.besoin_site({}, st, 31, P, None, date(2026, 11, 25), ref=ref, fin_mois_prec=date(2026, 11, 30), non_livre=0, marge_site=100)
+        # 200 − 11 j × 10 = 90 L au début ; 310 − 90 = 220 → 200 sans marge ; 310 + 100 − 90 = 320 → 300 avec marge (arrondi au plus proche)
+        self.assertEqual((b["stock_debut_l"], b["commande_sans_marge_l"], b["besoin_l"], b["marge_l"]), (90.0, 200.0, 300.0, 100.0))
+        self.assertEqual(b["stock_final_estime_l"], 80.0)
+        b = C.besoin_site({}, st, 31, P, None, date(2026, 11, 25), ref=ref, fin_mois_prec=date(2026, 11, 30), non_livre=150, marge_site=100)
+        self.assertEqual((b["stock_debut_l"], b["besoin_l"]), (240.0, 200.0))   # commandé non livré déduit (170 → 200)
+        # 20 L de besoin net (< 25 L) : pas de marge, aucune commande
+        b = C.besoin_site({}, {"stock_l": 0, "date": date(2026, 11, 20)}, 31, P, None, date(2026, 11, 25),
+                          ref={"mois": "2026-10", "conso_l": 20, "jours": 31}, fin_mois_prec=date(2026, 11, 30), marge_site=75)
+        self.assertEqual(b["besoin_l"], 0.0)
+        # site du fichier : 40 L de besoin, marge 75 → 0 sans marge, 100 avec marge ; conso nulle → aucune commande
+        b = C.besoin_site({}, {"stock_l": 0, "date": date(2026, 11, 20)}, 31, P, None, date(2026, 11, 25),
+                          ref={"mois": "2026-10", "conso_l": 40, "jours": 31}, fin_mois_prec=date(2026, 11, 30), marge_site=75)
+        self.assertEqual((b["commande_sans_marge_l"], b["besoin_l"]), (0.0, 100.0))
+        b = C.besoin_site({}, {"stock_l": 23, "date": date(2026, 11, 20)}, 31, P, None, date(2026, 11, 25),
+                          ref={"mois": "2026-10", "conso_l": 0, "jours": 31}, fin_mois_prec=date(2026, 11, 30), marge_site=75)
+        self.assertEqual(b["besoin_l"], 0.0)
+        b = C.besoin_site({}, {**st, "capacite_l": 350}, 31, P, None, date(2026, 11, 25), ref=ref, fin_mois_prec=date(2026, 11, 30),
+                          non_livre=0, marge_site=100)
+        self.assertTrue(b["plafonne_cuve"])
+        self.assertEqual(b["besoin_l"], 200.0)   # 350 − 90 = 260 → 200 L (pas de 100 L)
+
     def test_a5_releve_de_45_jours(self):
         b = C.besoin_site({"conso_3m_l": 900, "jours_couverts": 90}, {"stock_l": 100, "date": J - timedelta(days=45)}, 31, P, None, J)
         self.assertEqual((b["statut_calcul"], b["besoin_l"]), ("RELEVE_REQUIS", None))   # jamais supposé nul
@@ -96,6 +134,11 @@ class CycleApiTests(TestCase):
         self.assertEqual((L["KLK_0670"]["statut_calcul"], L["KLK_0670"]["stock_final_estime_l"]), ("ABERRANT", None))   # A6
         self.assertEqual((L["ADABERE"]["quantite_validee_l"], L["ADABERE"]["bloquant"]), (700.0, True))
         self.assertEqual(d["kpis"]["bouclage_l"], 0)
+        # Synthèse Commande (même forme que le fichier du Fuel Manager) : dernière ligne = TOTAL SITES, somme des lignes
+        for bloc in ("categorie", "typologie"):
+            tot = d["synthese"][bloc][-1]
+            self.assertEqual((tot["label"], tot["nb_sites"]), ("TOTAL SITES", d["kpis"]["sites"]))
+            self.assertEqual(tot["total_l"], d["kpis"]["besoin_total_l"])
         # A7 : validation Ops bloquée tant qu'ADABERE n'est pas justifié
         r = self.c.post("/api/fuel-tracking/commandes/cycle/valider-ops/", {"mois": "2026-12"}, format="json")
         self.assertEqual(r.status_code, 400)
