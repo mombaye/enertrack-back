@@ -16,7 +16,7 @@ class CibleTests(SimpleTestCase):
                                        "contract_number": None})
         self.assertNotIn("name", c)                      # nom renseigné : gardé
         self.assertNotIn("billing_typology", c)          # typologie renseignée : gardée
-        self.assertEqual(c["installed_typology"], ("A_Ax_PS", "perimetre"))
+        self.assertNotIn("installed_typology", c)        # catalogue « PS » : format différent, pas repris
         self.assertEqual(c["zone"], ("DKR", "prefixe"))
         self.assertEqual(c["tarif_senelec"], ("PMP", "pilotage"))   # champ propre au Pilotage GRID
 
@@ -26,7 +26,9 @@ class CibleTests(SimpleTestCase):
 
     def test_origine_des_sites_a_creer(self):
         self.assertEqual(R.origine({"inventaire": {}}), "FUEL")
-        self.assertEqual(R.origine({"pilotage": {}}), "PILOTAGE_GRID")
+        self.assertEqual(R.origine({"pilotage": {"derniere_facture": date.today().isoformat()}}), "PILOTAGE_GRID")
+        self.assertIsNone(R.origine({"pilotage": {"derniere_facture": "2023-01-05"}}))   # plus facturé depuis un an
+        self.assertIsNone(R.origine({"pilotage": {}}))
         self.assertIsNone(R.origine({"cloture": {}}))   # connu seulement d'un vieux bilan : pas créé
 
 
@@ -48,7 +50,12 @@ class SynchroTests(TestCase):
         FuelGuardScope.objects.create(site_id="DKR_0001", provider="SCSS", active_from=date(2026, 1, 1))
         PgSite.objects.create(site_key="DKR_0001", name="DAKAR UN", region="DKR", tarif="PMP", tension="BT", puissance_kw=17.2,
                               porteur="AKTIVCO", contrat=2200123)
-        PgSite.objects.create(site_key="ZIG_0009", name="ZIGUI9", region="ZIG", tarif="PGP", tension="MT", porteur="SONATEL")
+        PgSite.objects.create(site_key="ZIG_0009", name="ZIGUI9", region="ZIG", tarif="PGP", tension="MT", porteur="SONATEL",
+                              derniere_facture=date.today().isoformat())
+        PgSite.objects.create(site_key="THS_0002", name="THIES", region="THS", tarif="ND", tension="BT", puissance_kw=0,
+                              porteur="Non renseigné", derniere_facture="")   # site « provisions uniquement »
+        PgSite.objects.create(site_key="MBR_0010", name="VIEUX", region="MBR", tarif="PGP", tension="BT", porteur="AKTIVCO",
+                              derniere_facture="2022-03-01")
         PgSite.objects.create(site_key="SANS_ID_1", region="DKR", tarif="PMP", tension="BT", porteur="AKTIVCO")
 
     def test_essai_a_blanc_n_ecrit_rien(self):
@@ -67,12 +74,15 @@ class SynchroTests(TestCase):
         s = Site.objects.get(site_id="DKR_0001")
         self.assertEqual(s.name, "DAKAR1")                       # nom de remplacement corrigé
         self.assertEqual(s.billing_typology, "A_Ax_S6")          # valeur GRID gardée
-        self.assertEqual(s.installed_typology, "A_Ax_PS")        # vide complété par le Fuel
+        self.assertIsNone(s.installed_typology)
         self.assertEqual(s.contract_number, "2200123")           # vide complété par le lien contrat
         self.assertEqual((s.nb_cuves, s.capacite_cuves_l, s.fuel_sensor, s.gardiennage), (2, Decimal("1500.0"), "OUI", "SCSS"))
         self.assertEqual((s.tarif_senelec, s.tension, s.puissance_souscrite_kw, s.porteur_facture), ("PMP", "BT", 17.2, "AKTIVCO"))
         self.assertEqual(s.referentiel_sources["name"]["source"], "Périmètre GE (Fuel)")
-        self.assertIsNone(Site.objects.get(site_id="THS_0002").zone)   # champ manuel : jamais écrit
+        t = Site.objects.get(site_id="THS_0002")
+        self.assertIsNone(t.zone)   # champ manuel : jamais écrit
+        self.assertEqual((t.tarif_senelec, t.tension, t.puissance_souscrite_kw, t.porteur_facture), ("", "", None, ""))   # ND = inconnu
+        self.assertFalse(Site.objects.filter(site_id="MBR_0010").exists())   # plus facturé depuis un an : pas créé
         n = Site.objects.get(site_id="KLD_0003")
         self.assertEqual((n.name, n.zone, n.raccordement_grid, n.referentiel_origine, n.referentiel_a_valider),
                          ("KAOLACK3", "KLD", "Grid", "FUEL", True))

@@ -2,13 +2,13 @@
 
 On prend ce qui est commun, puis ce que l'une a et que l'autre n'a pas, et inversement :
   1. Sites : tout site connu de la Configuration Fuel (périmètre GE, inventaire Snowflake, Base GE, Base cuves) ou du
-     Pilotage GRID mais absent de Gestion des sites est créé, marqué « à valider » (origine FUEL ou PILOTAGE_GRID).
+     Pilotage GRID (avec une facture de moins d'un an) mais absent de Gestion des sites est créé, marqué « à valider ».
   2. Champs communs (nom, zone, typologies, contrat) : la valeur de Gestion des sites est gardée ; un champ vide est complété
      depuis l'autre partie. Exception : un nom de remplacement « Remplace_Old_… » est remplacé par le nom de la Configuration Fuel.
      (L'audit prod du 21/12 a montré que la source la plus récente n'est pas toujours la bonne : Snowflake est recopié chaque jour
      mais écrit les noms autrement et se trompe sur 189 GE ; le périmètre GE inverse DBL_1304 / DBL_1305.)
   3. Champs propres à une partie : toujours la dernière valeur de cette partie —
-       Pilotage GRID : tarif, tension, puissance souscrite, porteur de la facture ;
+       Pilotage GRID : tarif, tension, puissance souscrite, porteur de la facture (« ND », « Non renseigné », 0 kW = non connu) ;
        Configuration Fuel : raccordement réseau (Snowflake), nombre et capacité des cuves, Fuel Sensor, gardiennage.
   Le statut GE reste calculé par fuel_tracking.services.referentiel_ge (Base GE → clôture → Snowflake), qui tourne ensuite.
 Jamais écrasé : un champ listé dans referentiel_champs_manuels. Chaque valeur écrite est journalisée (SiteReferentielChange)
@@ -28,6 +28,9 @@ from django.utils import timezone
 ZONES = {"DKR", "THS", "NDM", "KDG", "DBL", "KLK", "MBR", "ZIG", "BKL", "STL", "TMB", "KLD", "ORG"}
 CODE = re.compile(r"^([A-Z]{3})_\d+$")
 REMPLACE = re.compile(r"^remplace[_ ]?old", re.I)
+# Valeurs de remplissage du Pilotage GRID (sites « provisions uniquement », sans facture) : non connues, jamais écrites (essai prod 21/12).
+PILOTAGE_VIDE = {"ND", "NON RENSEIGNE", "NON RENSEIGNÉ", "SANS PORTEUR", "SANS_PORTEUR"}
+PILOTAGE_JOURS_FACTURE = 365   # un site connu du seul Pilotage GRID n'est créé que s'il a une facture de moins d'un an
 
 SRC = {
     "gestion": "Gestion des sites", "perimetre": "Périmètre GE (Fuel)", "inventaire": "Inventaire Snowflake (Fuel)",
@@ -64,6 +67,11 @@ def _egal(a, b) -> bool:
     return str(a).strip() == str(b).strip()
 
 
+def _pg(x):
+    v = _v(x)
+    return None if v is None or str(v).strip().upper() in PILOTAGE_VIDE else v
+
+
 def lire() -> dict:
     """Ce que chaque partie sait de chaque site : {SID: {source: {champ: valeur}}} (lecture seule)."""
     from billing.models import ContractSiteLink
@@ -73,8 +81,8 @@ def lire() -> dict:
 
     S: dict = defaultdict(dict)
     for p in FuelSiteScope.objects.all().iterator():
-        S[_sid(p.site_id)]["perimetre"] = {"name": _v(p.site_name), "billing_typology": _v(p.billing_typology),
-                                           "installed_typology": _v(p.catalogue_typology)}
+        # catalogue_typology (« PS », « HS- SX ») n'a pas le format des typologies de Gestion des sites : pas reprise.
+        S[_sid(p.site_id)]["perimetre"] = {"name": _v(p.site_name), "billing_typology": _v(p.billing_typology)}
     for p in FuelSiteInventory.objects.order_by("synced_at").iterator():   # la plus récente écrase
         S[_sid(p.site_id)]["inventaire"] = {"name": _v(p.site_name), "raccordement_grid": _v(p.grid_supply)}
     for sid, typo in FuelStockBalance.objects.order_by("observation_end").values_list("site_id", "typologie").iterator():
@@ -102,8 +110,11 @@ def lire() -> dict:
         if not CODE.match(k):   # « SANS_ID… », « SONATEL · … » : pas de code site
             continue
         zone = _sid(p.region)
-        S[k]["pilotage"] = {"name": _v(p.name), "zone": zone if zone in ZONES else None, "tarif_senelec": _v(p.tarif),
-                            "tension": _v(p.tension), "puissance_souscrite_kw": p.puissance_kw, "porteur_facture": _v(p.porteur)}
+        tarif = _pg(p.tarif)
+        S[k]["pilotage"] = {"name": _v(p.name), "zone": zone if zone in ZONES else None, "tarif_senelec": tarif,
+                            "tension": _pg(p.tension) if tarif else None,   # tension déduite par défaut (BT) quand le tarif est ND
+                            "puissance_souscrite_kw": p.puissance_kw if p.puissance_kw and p.puissance_kw > 0 else None,
+                            "porteur_facture": _pg(p.porteur), "derniere_facture": _v(p.derniere_facture)}
     liens: dict = defaultdict(set)
     for numero, sid in ContractSiteLink.objects.values_list("numero_compte_contrat", "site__site_id"):
         if _v(numero):
@@ -140,7 +151,7 @@ def cible(sid: str, srcs: dict, actuel: dict | None) -> dict:
             v, s = premier("zone", ("pilotage",))
             if v:
                 out["zone"] = (v, s)
-    for champ, ordre in (("billing_typology", ("perimetre", "cloture")), ("installed_typology", ("perimetre",)),
+    for champ, ordre in (("billing_typology", ("perimetre", "cloture")),
                          ("contract_number", ("contrats",))):
         if _v(a.get(champ)) is None:
             v, s = premier(champ, ordre)
@@ -160,8 +171,13 @@ def origine(srcs: dict) -> str | None:
     """Site à créer : connu de la Configuration Fuel (prioritaire) ou du Pilotage GRID ; None si connu seulement des bilans."""
     if {"perimetre", "inventaire", "genset", "cuves"} & set(srcs):
         return "FUEL"
-    if "pilotage" in srcs:
-        return "PILOTAGE_GRID"
+    df = (srcs.get("pilotage") or {}).get("derniere_facture")
+    if df:
+        try:
+            if (date.today() - date.fromisoformat(str(df)[:10])).days <= PILOTAGE_JOURS_FACTURE:
+                return "PILOTAGE_GRID"
+        except ValueError:
+            pass
     return None
 
 
@@ -211,8 +227,7 @@ def synchroniser(appliquer: bool = False, sites: set[str] | None = None, forcer:
                                                  nouveau=str(v), source=SRC[s]))
             par_champ[c] += 1
             par_source[SRC[s]] += 1
-            if len(exemples) < 2000:
-                exemples.append((site.site_id, c, "" if ancien is None else str(ancien), str(v), SRC[s]))
+            exemples.append((site.site_id, c, "" if ancien is None else str(ancien), str(v), SRC[s]))
             modif = True
         if modif:
             site.referentiel_maj_le = maintenant
