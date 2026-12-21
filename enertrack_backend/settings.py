@@ -306,6 +306,11 @@ CELERY_BEAT_SCHEDULE = {
         'schedule': crontab(hour=2, minute=41),
     },
     # Lot R2 : référentiel unique des sites et des GE + liste « À corriger » (après la relecture nocturne des GE)
+    # Base de sites unique GRID + Carburant (21/12/2026) : avant le référentiel GE, pour que les sites créés aient leur statut GE
+    'core-referentiel-sites-daily': {
+        'task': 'core.sync_referentiel_sites',
+        'schedule': crontab(hour=6, minute=5),
+    },
     'fuel-referentiel-ge-daily': {
         'task': 'fuel_tracking.referentiel_ge',
         'schedule': crontab(hour=6, minute=23),
@@ -559,6 +564,8 @@ FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "
 # Relevés de terrain ENOC (Fuel & GE › Relevé de terrain, codes REL-…, collection fuel_declarations), décision de l'utilisateur du
 # 21/12/2026 : première source du stock final des mois sans fichier de clôture, relevé le plus proche à ± FUEL_TERRAIN_ENOC_FENETRE_J
 # jours de la fin du mois ; cm seuls → barème de la cuve avec réserve ; 0 L gardé. 0 = règle précédente (comparer_releves_terrain_enoc).
+# Base de sites unique : la tâche de nuit n'écrit dans Gestion des sites que si activée (après relecture d'un essai à blanc).
+REFERENTIEL_SITES_SYNC_AUTO = os.getenv("REFERENTIEL_SITES_SYNC_AUTO", "0").lower() in ("1", "true", "yes", "on")
 FUEL_TERRAIN_ENOC_PRIORITE = os.getenv("FUEL_TERRAIN_ENOC_PRIORITE", "1").lower() in ("1", "true", "yes", "on")
 FUEL_TERRAIN_ENOC_FENETRE_J = int(os.getenv("FUEL_TERRAIN_ENOC_FENETRE_J", "3"))
 # Propositions du Fuel Manager du 15/12/2026 (DÉSACTIVÉES, mesurées par simuler_variation_stock E8 à E10 avant décision) :

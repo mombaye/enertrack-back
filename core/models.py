@@ -123,6 +123,23 @@ class Site(models.Model):
     statut_ge_maj_le = models.DateTimeField(null=True, blank=True)
     statut_ge_maj_par = models.CharField(max_length=150, blank=True, default="")
 
+    # Base de sites unique GRID + Carburant (21/12/2026) : champs recopiés par core.services.referentiel_sites depuis les autres
+    # parties (Pilotage GRID, Configuration Fuel). Lecture seule dans l'API : la synchro les tient à jour. Vide/NULL = non connu.
+    tarif_senelec = models.CharField(max_length=32, blank=True, default="", help_text="Tarif Senelec (Pilotage GRID).")
+    tension = models.CharField(max_length=8, blank=True, default="", help_text="BT / MT (Pilotage GRID).")
+    puissance_souscrite_kw = models.FloatField(null=True, blank=True, help_text="Puissance souscrite (Pilotage GRID).")
+    porteur_facture = models.CharField(max_length=64, blank=True, default="", help_text="Porteur de la facture (Pilotage GRID).")
+    raccordement_grid = models.CharField(max_length=64, blank=True, default="", help_text="Raccordement réseau (Snowflake SITE_ESCO_CURRENT).")
+    nb_cuves = models.IntegerField(null=True, blank=True, help_text="Cuves actives (Base cuves Fuel).")
+    capacite_cuves_l = models.DecimalField(max_digits=12, decimal_places=1, null=True, blank=True, help_text="Capacité totale des cuves (L).")
+    fuel_sensor = models.CharField(max_length=14, blank=True, default="", help_text="OUI / NON / NON_INSTALLE (Base cuves Fuel).")
+    gardiennage = models.CharField(max_length=32, blank=True, default="", help_text="Société de gardiennage active (Configuration Fuel).")
+    referentiel_sources = models.JSONField(default=dict, blank=True, help_text="{champ: {source, date}} : d'où vient chaque valeur.")
+    referentiel_champs_manuels = models.JSONField(default=list, blank=True, help_text="Champs corrigés à la main : jamais écrasés par la synchro.")
+    referentiel_origine = models.CharField(max_length=20, blank=True, default="", help_text="Vide = créé dans Gestion des sites ; FUEL / PILOTAGE_GRID = créé par la synchro.")
+    referentiel_a_valider = models.BooleanField(default=False, help_text="Site créé par la synchro : à valider dans Gestion des sites.")
+    referentiel_maj_le = models.DateTimeField(null=True, blank=True)
+
     # Métadonnées
     zone = models.CharField(max_length=3, choices=ZONE_CHOICES, null=True, blank=True)
     country = models.CharField(max_length=3, choices=COUNTRY_CHOICES, default='sen')
@@ -142,6 +159,23 @@ class Site(models.Model):
 
     def __str__(self):
         return f"{self.site_id} - {self.name}"
+
+
+class SiteReferentielChange(models.Model):
+    """Journal de la base de sites unique : chaque valeur écrite par la synchro (ancienne → nouvelle, source)."""
+    lot = models.CharField(max_length=32, db_index=True, help_text="Identifiant de l'exécution.")
+    site_id = models.CharField(max_length=50, db_index=True)
+    champ = models.CharField(max_length=64)
+    ancien = models.TextField(blank=True, default="")
+    nouveau = models.TextField(blank=True, default="")
+    source = models.CharField(max_length=64, blank=True, default="")
+    cree_le = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-cree_le", "site_id"]
+
+    def __str__(self):
+        return f"{self.site_id}.{self.champ} : {self.ancien} → {self.nouveau}"
 
 
 class GridTargetRule(models.Model):

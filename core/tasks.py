@@ -27,3 +27,19 @@ def check_sync_freshness() -> dict:
             dernier.get("statut") or "aucune", f" : {dernier['erreur']}" if dernier.get("erreur") else "",
         )
     return {"tout_a_jour": etat["tout_a_jour"], "nb_en_alerte": etat["nb_en_alerte"]}
+
+
+@shared_task(name="core.sync_referentiel_sites", soft_time_limit=900, time_limit=960)
+def sync_referentiel_sites() -> dict:
+    """Chaque nuit, avant le référentiel GE : base de sites unique GRID + Carburant. N'écrit que si REFERENTIEL_SITES_SYNC_AUTO=1
+    (sinon essai à blanc journalisé), pour qu'un premier passage soit relu avant d'activer l'écriture automatique."""
+    from django.conf import settings
+
+    from .services.referentiel_sites import synchroniser
+
+    r = synchroniser(appliquer=settings.REFERENTIEL_SITES_SYNC_AUTO)
+    if r["bloque"]:
+        logger.error("[referentiel_sites] écriture bloquée : %s sites seraient créés (limite 300) — vérifier les sources", r["crees"])
+    logger.info("[referentiel_sites] %s : %s créés, %s mis à jour, %s", "appliqué" if r["applique"] else "essai à blanc",
+                r["crees"], r["sites_mis_a_jour"], r["par_champ"])
+    return {k: v for k, v in r.items() if k != "changements"}
