@@ -8,7 +8,7 @@ Affiche, pour le mois : stock final trouvé, variation calculable, Σ variation 
 les changements (stock final, variation, écart à la conso théorique). --csv écrit la liste complète des sites changés.
 
     python manage.py comparer_releves_terrain_enoc --mois 2026-11
-    python manage.py comparer_releves_terrain_enoc --mois 2026-11 --csv /app/data_imports/comparaison_terrain_novembre.csv
+    python manage.py comparer_releves_terrain_enoc --mois 2026-11 --csv data_imports/comparaison_terrain_novembre.csv
 
 Mois suivant (décembre) : son stock initial vient du bilan de novembre, déjà recalculé avec la nouvelle règle ; la comparaison
 porte alors sur le stock final et la variation du mois avec ce même stock initial.
@@ -126,7 +126,14 @@ class Command(BaseCommand):
               f"{_l(x.get('ecart_l')):>7} → {_l(y.get('ecart_l')):<7}")
         if o["csv"]:
             cols = ["ini_l", "ini_src", "ini_date", "fin_l", "fin_src", "fin_date", "var_l", "theo_l", "ecart_l", "alerte"]
-            with open(o["csv"], "w", newline="", encoding="utf-8") as f:
+            import os
+
+            from django.conf import settings
+
+            chemin = o["csv"] if os.path.isabs(o["csv"]) else os.path.join(settings.BASE_DIR, o["csv"])   # relatif : dossier du projet
+            os.makedirs(os.path.dirname(chemin) or ".", exist_ok=True)
+            o["csv"] = chemin
+            with open(chemin, "w", newline="", encoding="utf-8") as f:
                 cw = csv.writer(f, delimiter=";")
                 cw.writerow(["site"] + [f"{c}_avant" for c in cols] + [f"{c}_apres" for c in cols])
                 for sid, x, y in ch:
