@@ -1035,6 +1035,27 @@ class SiteMonthlyLoadUpdateView(APIView):
 # au démarrage du conteneur, cf. docker-compose.yml).
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _fusionner_factures(bills: list) -> dict:
+    """Factures du mois de plusieurs contrats d'un même site → une seule entrée : montants et nombres additionnés,
+    première date de début et dernière date de fin. Contrat sans facture (None) ignoré ; aucun → {}."""
+    bills = [b for b in bills if b]
+    if not bills:
+        return {}
+    if len(bills) == 1:
+        return bills[0]
+    out = {}
+    for k in ("montant_paid", "montant_unpaid", "montant_raw"):
+        vals = [b.get(k) for b in bills if b.get(k) is not None]
+        out[k] = sum((_d(v) for v in vals), Decimal("0")) if vals else None
+    for k in ("paid_count", "unpaid_count", "raw_count"):
+        out[k] = sum(int(b.get(k) or 0) for b in bills)
+    debuts = [b["first_period_start"] for b in bills if b.get("first_period_start")]
+    fins = [b["last_period_end"] for b in bills if b.get("last_period_end")]
+    out["first_period_start"] = min(debuts) if debuts else None
+    out["last_period_end"] = max(fins) if fins else None
+    return out
+
+
 def _run_financial_evaluation(year: int, month: int) -> dict:
     from django.db.models import Min
 
@@ -1149,11 +1170,14 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
     # ─────────────────────────────────────────────────────────────
     # 4) Calcul par site
     # ─────────────────────────────────────────────────────────────
+    # Un site peut avoir plusieurs contrats Sénélec : ses factures du mois sont ADDITIONNÉES (21/12/2026). Avant, la boucle
+    # parcourait les liens contrat→site et le dernier contrat traité écrasait les autres (update_or_create par site/mois).
+    contrats_par_site: dict = {}
     for link in links:
-        site = link.site
-        acc = link.numero_compte_contrat
+        contrats_par_site.setdefault(link.site_id, (link.site, []))[1].append(link.numero_compte_contrat)
 
-        bill = billing_map.get(acc, {})
+    for site, contrats in contrats_par_site.values():
+        bill = _fusionner_factures([billing_map.get(acc) for acc in dict.fromkeys(contrats)])
         estimation = estimation_map.get(site.pk)
 
         paid_count = int(bill.get("paid_count") or 0)

@@ -1,0 +1,12 @@
+from django.urls import path
+
+from esco import views as V
+
+urlpatterns = [
+    path("accueil/", V.AccueilView.as_view()),
+    path("tickets/", V.TicketListView.as_view()),
+    path("tickets/<int:pk>/", V.TicketDetailView.as_view()),
+    path("tickets/<int:pk>/action/", V.TicketActionView.as_view()),
+    path("utilisateurs/", V.UtilisateursView.as_view()),
+    path("redevance/ecarts/", V.EcartsRedevanceView.as_view()),
+]

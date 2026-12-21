@@ -1,0 +1,196 @@
+from datetime import date, timedelta
+from decimal import Decimal
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+from rest_framework.test import APIClient
+
+from billing.models import ImportBatch, MonthlySynthesis, SonatelInvoice
+from certification.models import CertificationBatch, CertificationResult
+from core.models import Site
+from esco.models import Ticket, TicketEvenement
+from esco.services import tickets as T
+from financial.models import FinancialEvaluation, FinancialFeeRule
+from financial.views import _run_financial_evaluation
+
+S = CertificationResult.Status
+
+
+def _synthese(inv, montant, y=2026, m=10):
+    z = Decimal("0")
+    return MonthlySynthesis.objects.create(
+        source=inv, numero_compte_contrat=inv.numero_compte_contrat, year=y, month=m,
+        period_start=date(y, m, 1), period_end=date(y, m, 30), period_total_days=30, days_covered=30,
+        conso=z, montant_energie=z, montant_ttc=z, montant_hors_tva=Decimal(montant), montant_redevance=z,
+        montant_tco=z, montant_tva=z, montant_energie_k1=z, montant_energie_k2=z, rappel_k1=z, rappel_k2=z,
+        majoration_k1=z, majoration_k2=z, montant_prime_fixe=z, montant_cosinus_phi=z, conso_reactive=z,
+        majo_reactif=z, conso_h1=z, abonnement_calcule=z, penalite_abonnement_calculee=z, energie_calculee=z)
+
+
+class Base(TestCase):
+    def setUp(self):
+        self.batch = ImportBatch.objects.create(source_filename="f.xlsx")
+        FinancialFeeRule.objects.create(typology="T1", configuration="OUTDOOR", load_w=1000, redevance=Decimal("100000"))
+        self.site = Site.objects.create(site_id="DKR_0001", name="Un", invoice_payment="Aktivco", grid_fee=True,
+                                        billing_typology="T1", site_type="OUTDOOR", analysis_load=1000,
+                                        contract_number="C1 / C2")
+
+    def facture(self, contrat, montant, numero, statut="PAID", m=10):
+        inv = SonatelInvoice.objects.create(batch=self.batch, numero_compte_contrat=contrat, numero_facture=numero,
+                                            payment_status=statut, site=self.site, montant_ttc=Decimal(montant),
+                                            date_debut_periode=date(2026, m, 1), date_fin_periode=date(2026, m, 30))
+        _synthese(inv, montant, m=m)
+        return inv
+
+
+class MargeMultiContratsTests(Base):
+    def test_factures_des_deux_contrats_additionnees(self):
+        self.facture("C1", "70000", "F1")
+        self.facture("C2", "50000", "F2")
+        _run_financial_evaluation(2026, 10)
+        ev = FinancialEvaluation.objects.get(site=self.site, year=2026, month=10)
+        self.assertEqual(ev.montant_base_calcul, Decimal("120000"))
+        self.assertEqual(ev.marge, Decimal("-20000"))
+        self.assertEqual(ev.marge_statut, "NOK")
+        self.assertEqual(ev.paid_invoice_count, 2)
+
+    def test_un_seul_contrat_inchange(self):
+        self.facture("C1", "70000", "F1")
+        _run_financial_evaluation(2026, 10)
+        self.assertEqual(FinancialEvaluation.objects.get(site=self.site).marge, Decimal("30000"))
+
+
+class TicketsMargeTests(Base):
+    def test_creation_mise_a_jour_fermeture_auto_reouverture(self):
+        self.facture("C1", "130000", "F1")
+        _run_financial_evaluation(2026, 10)
+        r = T.generer_tickets(date(2026, 11, 2))
+        self.assertEqual(r["marge"]["crees"], 1)
+        t = Ticket.objects.get(source=Ticket.Source.MARGE_NOK)
+        self.assertEqual(t.cle_source, "DKR_0001:2026-10")
+        self.assertEqual(t.montant_en_jeu, Decimal("30000"))
+        self.assertEqual(t.echeance, date(2026, 11, 17))
+        self.assertTrue(t.reference.startswith("TK-"))
+        # rejouer ne duplique rien
+        self.assertEqual(T.generer_tickets(date(2026, 11, 3))["marge"]["crees"], 0)
+        # la marge redevient positive → fermeture automatique
+        FinancialEvaluation.objects.filter(pk=FinancialEvaluation.objects.get().pk).update(marge=Decimal("5"), marge_statut="OK")
+        self.assertEqual(T.generer_tickets(date(2026, 11, 4))["marge"]["clos_auto"], 1)
+        t.refresh_from_db()
+        self.assertEqual((t.statut, t.cloture), ("CLOS", "AUTO"))
+        self.assertIsNone(t.gain_valide)
+        # l'anomalie revient → réouverture
+        FinancialEvaluation.objects.update(marge=Decimal("-30000"), marge_statut="NOK")
+        self.assertEqual(T.generer_tickets(date(2026, 11, 5))["marge"]["rouverts"], 1)
+        t.refresh_from_db()
+        self.assertEqual(t.statut, "OUVERT")
+
+    def test_ticket_clos_par_une_personne_jamais_rouvert(self):
+        self.facture("C1", "130000", "F1")
+        _run_financial_evaluation(2026, 10)
+        T.generer_tickets(date(2026, 11, 2))
+        u = get_user_model().objects.create_user(username="m", email="m@t.sn", password="x", role="manager")
+        t = Ticket.objects.get()
+        T.agir(t, "clore", u, {"cloture": "RESOLU", "commentaire": "Réclamé", "gain_valide": "25 000"})
+        t.refresh_from_db()
+        self.assertEqual(t.gain_valide, Decimal("25000"))
+        self.assertEqual(T.generer_tickets(date(2026, 11, 3))["marge"]["rouverts"], 0)
+        self.assertEqual(Ticket.objects.get().statut, "CLOS")
+
+    def test_estimation_seule_ne_cree_pas_de_ticket(self):
+        FinancialEvaluation.objects.create(site=self.site, year=2026, month=10, marge=Decimal("-5"), marge_statut="NOK",
+                                           calculation_source="ESTIMATION_ONLY")
+        self.assertEqual(T.generer_tickets(date(2026, 11, 2))["marge"]["crees"], 0)
+
+
+class TicketsCertificationTests(Base):
+    def test_facture_en_anomalie_puis_decision(self):
+        inv = self.facture("C1", "90000", "F9")
+        cb = CertificationBatch.objects.create(import_batch=self.batch, status="DONE")
+        res = CertificationResult.objects.create(cert_batch=cb, invoice=inv, site=self.site, status=S.NEEDS_REVIEW)
+        today = date(2026, 11, 2)
+        self.assertEqual(T.generer_tickets(today)["certification"]["crees"], 1)
+        t = Ticket.objects.get(source=Ticket.Source.CERTIFICATION)
+        self.assertEqual((t.montant_en_jeu, t.responsable_role), (Decimal("90000"), "CERTIFICATION"))
+        CertificationResult.objects.filter(pk=res.pk).update(status=S.CERTIFIED_FMS, decision_validation="APPROVED")
+        self.assertEqual(T.generer_tickets(today)["certification"]["clos_auto"], 1)
+
+    def test_facture_certifiee_ignoree(self):
+        inv = self.facture("C1", "90000", "F9")
+        cb = CertificationBatch.objects.create(import_batch=self.batch, status="DONE")
+        CertificationResult.objects.create(cert_batch=cb, invoice=inv, site=self.site, status=S.CERTIFIED_FMS)
+        self.assertEqual(T.generer_tickets(date(2026, 11, 2))["certification"]["crees"], 0)
+
+
+class ApiTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.facture("C1", "130000", "F1")
+        _run_financial_evaluation(2026, 10)
+        T.generer_tickets(date(2026, 11, 2))
+        U = get_user_model()
+        self.analyste = U.objects.create_user(username="a", email="a@t.sn", password="x", role="analyst")
+        self.manager = U.objects.create_user(username="m", email="m@t.sn", password="x", role="manager")
+        self.bo = U.objects.create_user(username="b", email="b@t.sn", password="x", role="bo")
+        self.c = APIClient()
+        self.t = Ticket.objects.get()
+
+    def test_accueil(self):
+        self.c.force_authenticate(self.analyste)
+        r = self.c.get("/api/esco/accueil/")
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["marge"]["periode"], "2026-10")
+        self.assertEqual(d["marge"]["marge_grid"], -30000.0)
+        self.assertEqual(d["marge"]["nb_sites_nok"], 1)
+        self.assertFalse(d["marge"]["carburant"]["disponible"])
+        self.assertFalse(d["marge"]["om"]["disponible"])
+        self.assertEqual(d["en_jeu"]["montant"], 30000.0)
+        self.assertFalse(d["recupere"]["disponible"])
+        self.assertFalse(d["certification"]["disponible"])
+        self.assertEqual(len(d["actions"]), 1)
+        cles = {s["cle"] for s in d["fraicheur"]["sources"]}
+        self.assertTrue({"factures_senelec", "efms", "closing_carburant", "estimation", "fuel_enoc"} <= cles)
+        self.assertEqual(next(s for s in d["fraicheur"]["sources"] if s["cle"] == "efms")["etat"], "JAMAIS")
+
+    def test_role_bo_refuse(self):
+        self.c.force_authenticate(self.bo)
+        self.assertEqual(self.c.get("/api/esco/accueil/").status_code, 403)
+
+    def test_analyste_prend_mais_ne_valide_pas_de_gain(self):
+        self.c.force_authenticate(self.analyste)
+        url = f"/api/esco/tickets/{self.t.pk}/action/"
+        self.assertEqual(self.c.post(url, {"action": "prendre"}, format="json").status_code, 200)
+        r = self.c.post(url, {"action": "clore", "cloture": "RESOLU", "commentaire": "ok", "gain_valide": 10}, format="json")
+        self.assertEqual(r.status_code, 403)
+        r = self.c.post(url, {"action": "clore", "cloture": "RESOLU", "commentaire": "ok"}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["statut"], "CLOS")
+        actions = list(TicketEvenement.objects.filter(ticket=self.t).values_list("action", flat=True))
+        self.assertEqual(actions, ["CREATION", "PRISE_EN_CHARGE", "CLOTURE"])
+
+    def test_manager_valide_gain_et_recupere(self):
+        self.c.force_authenticate(self.manager)
+        url = f"/api/esco/tickets/{self.t.pk}/action/"
+        self.assertEqual(self.c.post(url, {"action": "clore", "cloture": "RESOLU"}, format="json").status_code, 400)
+        r = self.c.post(url, {"action": "clore", "cloture": "RESOLU", "commentaire": "Avoir Sénélec",
+                              "gain_valide": "12500,5"}, format="json")
+        self.assertEqual(r.status_code, 200)
+        Ticket.objects.filter(pk=self.t.pk).update(clos_le=self.t.cree_le)
+        d = self.c.get("/api/esco/accueil/").json()
+        self.assertEqual(d["recupere"]["montant"], 12500.5)
+
+    def test_liste_paginee_et_filtres(self):
+        self.c.force_authenticate(self.analyste)
+        d = self.c.get("/api/esco/tickets/?source=MARGE_NOK&page_size=10").json()
+        self.assertEqual(d["count"], 1)
+        self.assertEqual(self.c.get("/api/esco/tickets/?statut=CLOS").json()["count"], 0)
+        det = self.c.get(f"/api/esco/tickets/{self.t.pk}/").json()
+        self.assertEqual(det["evenements"][0]["par"], "Automatique")
+
+    def test_echeance_depassee(self):
+        Ticket.objects.filter(pk=self.t.pk).update(echeance=date.today() - timedelta(days=1))
+        self.c.force_authenticate(self.analyste)
+        d = self.c.get("/api/esco/accueil/").json()
+        self.assertEqual(d["en_jeu"]["nb_en_retard"], 1)
+        self.assertTrue(d["actions"][0]["en_retard"])

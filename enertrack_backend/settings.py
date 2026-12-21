@@ -79,6 +79,7 @@ INSTALLED_APPS = [
     "fuel_tracking",
     "bo_analysis",
     "pilotage_grid",
+    "esco",   # Pilotage ESCO (MVP0, 21/12/2026) : accueil orienté décision + tickets
 
 ]
 
@@ -307,6 +308,11 @@ CELERY_BEAT_SCHEDULE = {
     },
     # Lot R2 : référentiel unique des sites et des GE + liste « À corriger » (après la relecture nocturne des GE)
     # Base de sites unique GRID + Carburant (21/12/2026) : avant le référentiel GE, pour que les sites créés aient leur statut GE
+    # Pilotage ESCO (MVP0, 21/12/2026) : recalcul de la marge GRID (M-1 et M) puis tickets automatiques
+    'esco-pilotage-nuit': {
+        'task': 'esco.pilotage_nuit',
+        'schedule': crontab(hour=5, minute=20),
+    },
     'core-referentiel-sites-daily': {
         'task': 'core.sync_referentiel_sites',
         'schedule': crontab(hour=6, minute=5),
