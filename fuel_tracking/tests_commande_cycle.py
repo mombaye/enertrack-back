@@ -86,6 +86,13 @@ class BesoinTests(SimpleTestCase):
         self.assertEqual(codes(500, 500, 300, 1000, "GE_FIXE"), ["ECART_20"])               # vs M-1
         self.assertEqual(codes(0, None, None, 0, "SANS_GE"), [])
 
+    def test_mois_passe_calcule_au_25_du_mois_precedent(self):
+        from datetime import date as D_
+        self.assertEqual(C.date_calcul("2026-11", D_(2026, 12, 22)), (D_(2026, 10, 25), True))
+        self.assertEqual(C.date_calcul("2026-12", D_(2026, 12, 22)), (D_(2026, 12, 22), False))   # mois en cours : inchangé
+        self.assertEqual(C.date_calcul("2027-01", D_(2026, 12, 22)), (D_(2026, 12, 22), False))
+        self.assertEqual(C.date_calcul("2026-03", D_(2026, 12, 22)), (D_(2026, 2, 25), True))
+
     def test_typologie_resumee_du_fichier(self):
         self.assertEqual([C.typo_resumee(t) for t in ("SECTEUR+SOLAIRE", "SOLAIRE+GE", "SOLAIRE", "SECTEUR", "Secteur + Solaire + GE", None)],
                          ["GG-SO", "Hybrid Solar", "PS", "GG-NG", "GG-WG-SO", ""])
@@ -182,3 +189,17 @@ class CycleApiTests(TestCase):
         self.c.force_authenticate(self.sup)
         self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/calculer/", {"mois": "2026-12"}, format="json").status_code, 403)
         self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/valider-ops/", {"mois": "2026-12"}, format="json").status_code, 403)
+
+
+class StocksADateTests(TestCase):
+    def test_stocks_a_date_dernier_releve_connu(self):
+        from datetime import date as D_, datetime as DT
+        from django.utils import timezone
+        from fuel_tracking.models import FuelStockObservation as O
+        tz = timezone.get_current_timezone()
+        for j, l, st in ((10, 300, "VALIDATED"), (20, 250, "PENDING"), (24, 999, "REJECTED"), (28, 100, "VALIDATED")):
+            O.objects.create(source_type=O.SourceType.choices[0][0], source_event_id=f"t{j}", site_id="ABC_1", level_liters=l,
+                             observation_datetime=DT(2026, 10, j, 9, tzinfo=tz), validation_status=st)
+        s = C.stocks_a_date(D_(2026, 10, 25))
+        self.assertEqual((s["ABC_1"]["stock_l"], s["ABC_1"]["date"]), (250.0, D_(2026, 10, 20)))
+        self.assertNotIn("ABC_1", C.stocks_a_date(D_(2026, 10, 1)))

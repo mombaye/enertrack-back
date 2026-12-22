@@ -315,7 +315,48 @@ def stocks_actuels() -> dict[str, dict]:
     return out
 
 
-def livraisons_enoc(mois: str) -> dict[str, float]:
+# Jour du mois M-1 où le Fuel Manager arrête sa commande du mois M (fichier « Commande FUEL » : relevés et livraisons connus au
+# 25 du mois précédent). Sert au calcul d'un mois PASSÉ, pour le refaire comme il a été fait à l'époque.
+JOUR_ARRETE_COMMANDE = 25
+
+
+def date_calcul(mois: str, aujourd_hui: date) -> tuple[date, bool]:
+    """(date de calcul, rétroactif ?) : un mois PASSÉ (terminé) est recalculé au 25 du mois précédent, avec les seules données
+    connues à cette date ; le mois en cours et les mois à venir sont calculés à la date du jour, comme jusqu'ici."""
+    debut, fin = mois_bornes(mois)
+    if aujourd_hui <= fin:
+        return aujourd_hui, False
+    fin_prec = debut - timedelta(days=1)
+    return fin_prec.replace(day=min(JOUR_ARRETE_COMMANDE, fin_prec.day)), True
+
+
+def stocks_a_date(d: date) -> dict[str, dict]:
+    """site → dernier relevé de cuve en litres connu au jour d (registre des relevés, rejetés et non exploitables exclus),
+    avec la capacité de la cuve au moment du relevé, sinon celle de Snowflake."""
+    from fuel_tracking.models import FuelStockObservation as O
+    from fuel_tracking.models import FuelStockSnapshot
+
+    caps = {s.upper(): c for s, c in FuelStockSnapshot.objects.filter(snapshot_year__isnull=True).values_list("site_id", "capacity_snowflake_l")}
+    out: dict[str, dict] = {}
+    qs = (O.objects.filter(observation_datetime__date__lte=d, level_liters__isnull=False)
+          .exclude(validation_status__in=(O.ValidationStatus.REJECTED, O.ValidationStatus.NON_EXPLOITABLE))
+          .order_by("site_id", "-observation_datetime").values_list("site_id", "observation_datetime", "level_liters", "capacity_l"))
+    for sid, dt, litres, cap in qs:
+        k = sid.upper()
+        if k in out:
+            continue
+        cap = cap if cap is not None else caps.get(k)
+        out[k] = {"stock_l": float(litres), "date": timezone_localdate(dt), "capacite_l": None if cap is None else float(cap)}
+    return out
+
+
+def timezone_localdate(dt) -> date:
+    from django.utils import timezone
+
+    return timezone.localtime(dt).date() if timezone.is_aware(dt) else dt.date()
+
+
+def livraisons_enoc(mois: str, jusqu_au: date | None = None) -> dict[str, float]:
     """Livraisons ENOC du mois par site (Truck / EYDON et cartes TOTAL), quantité réelle sinon approuvée (option G : ticket
     validé non clôturé = livraison) ; demandes rejetées exclues."""
     from django.db.models import Q
@@ -323,6 +364,7 @@ def livraisons_enoc(mois: str) -> dict[str, float]:
     from fuel_tracking.models import FuelEnocQualifiedMovement as M
 
     a, b = mois_bornes(mois)
+    b = min(b, jusqu_au) if jusqu_au else b
     out: dict[str, float] = {}
     qs = (M.objects.filter(type_family__in=("TRUCK", "TOTAL_CARD")).exclude(execution_state="REJETEE")
           .filter(Q(actual_operation_at__date__range=(a, b)) | Q(actual_operation_at__isnull=True, approved_at__date__range=(a, b))))
@@ -344,7 +386,9 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
     from fuel_tracking.services.perimetre_ge import ensemble
 
     p = {**PARAMS_DEFAUT, **(params or {})}
-    aujourd_hui = aujourd_hui or timezone.localdate()
+    retro = False
+    if aujourd_hui is None:
+        aujourd_hui, retro = date_calcul(mois, timezone.localdate())
     cycle, _ = FuelCommandeCycle.objects.get_or_create(mois=mois)
     if cycle.gelee:
         raise ValueError("Commande gelée (bon fournisseur émis) : plus de recalcul.")
@@ -353,14 +397,14 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
     par_mois = reste[0] if reste else {}
     # Mois de référence : le plus récent des mois complets (terminés) ; par site, le premier certifié.
     complets = [m for m in hist_mois if mois_bornes(m)[1] < aujourd_hui]
-    stocks = stocks if stocks is not None else stocks_actuels()
+    stocks = stocks if stocks is not None else (stocks_a_date(aujourd_hui) if retro else stocks_actuels())
     ge = ensemble()
     sites = {s.site_id.upper(): s for s in Site.objects.all()}
     ops = {r.site_id.upper(): r.commande_avec_marge_l for r in FuelSuiviCommandeSite.objects.filter(month_year=mois)}
     m1 = mois_precedents(mois, 1)[0]
     prev_cycle = {x.site_id: x.quantite_validee_l for x in FuelCommandeLigne.objects.filter(cycle__mois=m1)}
     m1_ops = {r.site_id.upper(): r.commande_avec_marge_l for r in FuelSuiviCommandeSite.objects.filter(month_year=m1)}
-    livre_m1 = livraisons_m1 if livraisons_m1 is not None else livraisons_enoc(m1)
+    livre_m1 = livraisons_m1 if livraisons_m1 is not None else livraisons_enoc(m1, aujourd_hui if retro else None)
     marges = marges if marges is not None else marges_sites()
     batches = batches if batches is not None else batches_sites()
     typos_ops = typos_ops if typos_ops is not None else typos_operations_sites()
@@ -397,7 +441,7 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
         etapes = cycle.etapes or {}
         etapes["BESOIN"] = {"statut": "FAIT", "par": getattr(user, "username", "auto"), "le": timezone.now().isoformat()}
         etapes.setdefault("VALIDATION_OPS", {"statut": "A_FAIRE"})
-        cycle.etapes, cycle.parametres = etapes, p
+        cycle.etapes, cycle.parametres = etapes, {**p, "date_calcul": aujourd_hui.isoformat(), "retroactif": retro}
         cycle.calcule_le, cycle.calcule_par = timezone.now(), getattr(user, "username", "auto")
         cycle.save()
     return cycle
