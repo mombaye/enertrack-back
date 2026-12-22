@@ -40,6 +40,19 @@ def _f(v):
         return None
 
 
+def litres_heure(r: dict) -> tuple[float | None, float | None, float | None]:
+    """(L/h selon la cuve, L/h selon le capteur, L/h du groupe à pleine charge = courbe a + b + c à 100 % de charge)."""
+    e = r.get("estimation_theorique") or {}
+    av = r.get("analyse_variation") or {}
+    tm = _f(e.get("tm_retenu_h"))
+    var, capteur = _f(av.get("variation_l")), _f(e.get("conso_fuel_sensor_l"))
+    a, b, c = _f(e.get("cph_a")), _f(e.get("cph_b")), _f(e.get("cph_c"))
+    lh_max = a + b + c if None not in (a, b, c) and a + b + c > 0 else None
+    if not tm or tm <= 0:
+        return None, None, lh_max
+    return (var / tm if var is not None and var >= 0 else None), (capteur / tm if capteur is not None else None), lh_max
+
+
 def pistes(r: dict) -> list[str]:
     """Pistes d'explication, de la plus probable à la moins probable, à partir des seules valeurs de la ligne."""
     e = r.get("estimation_theorique") or {}
@@ -48,6 +61,8 @@ def pistes(r: dict) -> list[str]:
     theo, var = _f(av.get("conso_theorique_retenue_l")), _f(av.get("variation_l"))
     capteur = _f(e.get("conso_fuel_sensor_l"))
     charge = _f(e.get("taux_charge"))
+    tol = _f(av.get("tolerance_l")) or 0
+    lh_cuve, lh_capteur, lh_max = litres_heure(r)
     out: list[str] = []
 
     if theo is None or var is None:
@@ -56,11 +71,21 @@ def pistes(r: dict) -> list[str]:
     if var < 0:
         out.append("Variation négative : le stock final est plus haut que ce qui est entré — relevé de stock ou livraison manquante à vérifier.")
         return out
-    sur = var - theo
-    if sur <= (_f(av.get("tolerance_l")) or 0):
+    if var < theo - tol:
+        txt = (f"Pas de surconsommation : la consommation calculée sur la cuve ({_n(var, 'L')}) est bien plus basse que prévu "
+               f"({_n(theo, 'L')}).")
+        if lh_cuve is not None:
+            txt += f" Cela ferait {_n(lh_cuve, 'L/h', 1)} de marche"
+            txt += f", alors que le capteur indique {_n(lh_capteur, 'L/h', 1)}." if lh_capteur is not None else "."
+        out.append(txt + " Relevé de stock final ou heures de marche à vérifier.")
+        return out
+    if var <= theo + tol:
         out.append(f"Pas de surconsommation sur ce mois : variation {_n(var, 'L')} pour une théorique de {_n(theo, 'L')} (dans la tolérance).")
         return out
 
+    if lh_cuve is not None and lh_max is not None and lh_cuve > lh_max:
+        out.append(f"Impossible physiquement : la cuve indique {_n(lh_cuve, 'L/h', 1)} de marche, plus que le groupe à pleine charge "
+                   f"({_n(lh_max, 'L/h', 1)}). Les heures de marche sont sous-évaluées, ou un relevé / une livraison est faux. Pas le moteur.")
     if e.get("tm_compteur_a_verifier") or e.get("tm_terrain_controle") == "En écart" or e.get("tm_sources_ecartees"):
         detail = e.get("tm_compteur_motif") or e.get("tm_terrain_controle_motif") or ", ".join(e.get("tm_sources_ecartees") or [])
         out.append(f"Temps de marche douteux ({detail}) : si le GE a tourné plus que le temps retenu, la théorique est trop basse.")
@@ -69,13 +94,12 @@ def pistes(r: dict) -> list[str]:
     if charge is not None and charge < CHARGE_FAIBLE:
         out.append(f"Charge très faible ({charge * 100:.0f} % de la puissance du groupe) : un GE peu chargé consomme plus par heure "
                    "que ce que prévoit la courbe ; ce n'est pas un défaut moteur. Piste : dimensionnement ou bascule batterie/réseau.")
-    if capteur is not None and theo > 0:
-        if abs(capteur - theo) / theo <= ECART_CAPTEUR_PROCHE and var > capteur * (1 + ECART_CAPTEUR_PROCHE):
-            out.append(f"Le capteur de cuve mesure {_n(capteur, 'L')}, proche de la théorique, mais la variation calculée sur les relevés "
-                       f"et livraisons donne {_n(var, 'L')} : stock ou livraison à vérifier (relevé erroné, livraison partielle, sortie non déclarée).")
-        elif capteur > theo * (1 + ECART_CAPTEUR_PROCHE):
-            out.append(f"Le capteur de cuve confirme une consommation au-dessus de la théorique ({_n(capteur, 'L')} contre {_n(theo, 'L')}) : "
-                       "surconsommation réelle probable — contrôle moteur (injecteurs, filtres air/gasoil, refroidissement) et fuites.")
+    if capteur is not None and var > capteur * (1 + ECART_CAPTEUR_PROCHE) and var - capteur > tol:
+        out.append(f"La cuve (relevés et livraisons) donne {_n(var, 'L')} mais le capteur n'a vu que {_n(capteur, 'L')} : "
+                   f"{_n(var - capteur, 'L')} à expliquer côté stock ou livraison (relevé erroné, livraison partielle, sortie non déclarée).")
+    if capteur is not None and theo > 0 and capteur > theo * (1 + ECART_CAPTEUR_PROCHE):
+        out.append(f"Le capteur de cuve mesure plus que prévu ({_n(capteur, 'L')} contre {_n(theo, 'L')}, ×{capteur / theo:.2f}) : "
+                   "surconsommation réelle probable pour cette part — contrôle moteur (injecteurs, filtres air/gasoil, refroidissement) et fuites.")
     if _f(rv.get("vole_retenu_l") or rv.get("vole_l")):
         out.append(f"Vol déclaré sur la période : {_n(rv.get('vole_retenu_l') or rv.get('vole_l'), 'L')}.")
     if not out:
@@ -102,6 +126,7 @@ def explication(r: dict) -> list[str]:
         f"Charge du GE   : {_n(e.get('p_retenue_kw'), 'kW', 1)} = {('%.0f %%' % (charge * 100)) if charge is not None else 'n.d.'} "
         f"de la puissance du groupe",
         f"CPH            : {_n(e.get('cph_l_h'), 'L/h', 2)}{' (extrapolé)' if e.get('cph_extrapolation') else ''}",
+        "Litres / heure : cuve {} · capteur {} · groupe à pleine charge {}".format(*(_n(v, 'L/h', 1) for v in litres_heure(r))),
         f"Conso théorique: {_n(theo, 'L')}   (CPH × temps de marche)",
         f"Variation stock: {_n(var, 'L')}{ratio}   (stock initial {_n(si.get('retenue_l'), 'L')} + entrées − stock final {_n(sf.get('retenue_l'), 'L')})",
         f"Capteur de cuve: {_n(e.get('conso_fuel_sensor_l'), 'L')}"
