@@ -2209,3 +2209,33 @@ class FuelCommandeLigne(models.Model):
         db_table = "fuel_commande_ligne"
         ordering = ["site_id"]
         constraints = [models.UniqueConstraint(fields=["cycle", "site_id"], name="uniq_fuel_commande_ligne")]
+
+
+class FuelEnocCorrection(models.Model):
+    """
+    Corrections de suivi d'un ticket ENOC (vue « Suivi refueling », décision du 22/12/2026 : AFFICHAGE SEULEMENT).
+    Stockées à côté de la copie ENOC (relue toutes les 5 min, jamais modifiée) ; rien n'est renvoyé dans ENOC et AUCUN
+    calcul (stock, bilans, conso, commande) ne lit cette table. Une valeur NULL = pas de correction (la valeur ENOC s'affiche).
+    Chaque changement est tracé dans FuelRegistryCorrection (entity « ENOC_MOVEMENT », action « CORRECT », motif obligatoire).
+    """
+
+    movement = models.OneToOneField(FuelEnocQualifiedMovement, on_delete=models.CASCADE, related_name="correction_suivi")
+    tank_level_before_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    tank_level_after_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    tank_level_before_cm = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    tank_level_after_cm = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    actual_quantity_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    generator_hourmeter_before_h = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    generator_hourmeter_after_h = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    source_level_before_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    source_level_after_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    source_level_before_cm = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    source_level_after_cm = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    ponction_source_site_id = models.CharField(max_length=64, null=True, blank=True)
+    fms_ticket = models.CharField(max_length=64, null=True, blank=True)
+    explication = models.TextField(null=True, blank=True)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "fuel_enoc_correction"

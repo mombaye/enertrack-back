@@ -99,7 +99,46 @@ def row(q) -> dict:
         "qualite": q.quality_status, "qualite_manquant": q.quality_missing,
         "date_comptable": q.accounting_at, "date_source": q.date_source_used,
         "quantite_integree_l": _f(q.integrated_quantity_l),
+        **_corrections(q),
     }
+
+
+# Vue « Suivi refueling » (22/12/2026, décision utilisateur : AFFICHAGE SEULEMENT). Champs que l'Energy Desk peut corriger,
+# clé de l'API → (champ de FuelEnocCorrection, champ ENOC d'origine, type, réservé aux Ponctions). Aucun calcul ne lit ces
+# corrections ; la copie ENOC n'est jamais modifiée.
+CORRIGEABLES = {
+    "niveau_avant_l": ("tank_level_before_l", "tank_level_before_l", "litres", False),
+    "niveau_apres_l": ("tank_level_after_l", "tank_level_after_l", "litres", False),
+    "niveau_avant_cm": ("tank_level_before_cm", "tank_level_before_cm", "cm", False),
+    "niveau_apres_cm": ("tank_level_after_cm", "tank_level_after_cm", "cm", False),
+    "quantite_reelle_l": ("actual_quantity_l", "actual_quantity_l", "litres", False),
+    "compteur_avant_h": ("generator_hourmeter_before_h", "generator_hourmeter_before_h", "heures", False),
+    "compteur_apres_h": ("generator_hourmeter_after_h", "generator_hourmeter_after_h", "heures", False),
+    "niveau_source_avant_l": ("source_level_before_l", "source_level_before_l", "litres", True),
+    "niveau_source_apres_l": ("source_level_after_l", "source_level_after_l", "litres", True),
+    "niveau_source_avant_cm": ("source_level_before_cm", "source_level_before_cm", "cm", True),
+    "niveau_source_apres_cm": ("source_level_after_cm", "source_level_after_cm", "cm", True),
+    "site_source": ("ponction_source_site_id", "ponction_source_site_id", "site", True),
+    "ticket_fms": ("fms_ticket", None, "texte", False),
+    "explication": ("explication", None, "texte", False),
+}
+
+
+def _valeur_api(v):
+    from decimal import Decimal
+    return float(v) if isinstance(v, Decimal) else v
+
+
+def _corrections(q) -> dict:
+    """Corrections de suivi du ticket : {clé: valeur corrigée} (seulement les champs corrigés), auteur et date."""
+    from django.core.exceptions import ObjectDoesNotExist
+    try:
+        c = q.correction_suivi
+    except ObjectDoesNotExist:
+        return {"corrections": {}, "corrige_par": None, "corrige_le": None}
+    vals = {k: _valeur_api(getattr(c, champ)) for k, (champ, _, _, _) in CORRIGEABLES.items() if getattr(c, champ) not in (None, "")}
+    return {"corrections": vals, "corrige_par": getattr(c.updated_by, "username", None) if vals else None,
+            "corrige_le": c.updated_at if vals else None}
 
 
 def _date(v):
@@ -112,7 +151,7 @@ def _date(v):
 def filtered(params):
     from fuel_tracking.models import FuelEnocQualifiedMovement as M
 
-    qs = M.objects.select_related("reconciled_by", "fuel_manager_reviewed_by")
+    qs = M.objects.select_related("reconciled_by", "fuel_manager_reviewed_by", "correction_suivi__updated_by")
     p = params
     if p.get("type_brut"):
         v = p["type_brut"]
@@ -283,6 +322,65 @@ class EnocMovementReconcileView(APIView):
             return Response({"detail": str(e)}, status=400)
         sync_enoc_to_registry(only_ids=[q.enoc_movement_id])  # le registre reflète immédiatement l'éligibilité (tracé)
         q.refresh_from_db()
+        return Response(row(q))
+
+
+class EnocMovementCorrectionView(APIView):
+    """POST stock/enoc/mouvements/<id>/corriger/ {champ, valeur, motif} — correction de SUIVI (vue Suivi refueling).
+    Affichage seulement : rien n'est renvoyé dans ENOC, aucun calcul ne la lit. valeur vide / null = retour à la valeur ENOC.
+    Motif obligatoire ; chaque changement est tracé (ancienne valeur affichée → nouvelle, auteur, date)."""
+
+    permission_classes = [IsCphValidator]
+    parser_classes = [JSONParser]
+
+    def post(self, request, pk: int):
+        from decimal import Decimal, InvalidOperation
+
+        from django.db import transaction
+
+        from fuel_tracking.models import FuelEnocCorrection, FuelEnocQualifiedMovement as M, FuelRegistryCorrection
+
+        q = M.objects.select_related("correction_suivi__updated_by").filter(pk=pk).first()
+        if q is None:
+            return Response({"detail": "Mouvement introuvable."}, status=404)
+        cle = str(request.data.get("champ") or "")
+        if cle not in CORRIGEABLES:
+            return Response({"detail": "Ce champ ne peut pas être corrigé."}, status=400)
+        champ, origine, genre, ponction_seule = CORRIGEABLES[cle]
+        if ponction_seule and q.type_family != "PONCTION":
+            return Response({"detail": "Ce champ ne concerne que les Ponctions."}, status=400)
+        motif = str(request.data.get("motif") or "").strip()
+        if not motif:
+            return Response({"detail": "Le motif est obligatoire."}, status=400)
+        brut = request.data.get("valeur")
+        brut = None if brut is None else str(brut).strip()
+        valeur = None
+        if brut:
+            if genre in ("litres", "cm", "heures"):
+                try:
+                    valeur = Decimal(brut.replace(" ", "").replace("\u202f", "").replace(",", "."))
+                except InvalidOperation:
+                    return Response({"detail": "Saisir un nombre."}, status=400)
+                if not valeur.is_finite() or valeur < 0:
+                    return Response({"detail": "Saisir un nombre positif ou nul."}, status=400)
+            elif genre == "site":
+                valeur = brut.upper()[:64]
+            else:
+                valeur = brut[:64] if cle == "ticket_fms" else brut
+        with transaction.atomic():
+            c, _ = FuelEnocCorrection.objects.select_for_update().get_or_create(movement=q)
+            avant = getattr(c, champ)
+            if avant in (None, "") and origine:
+                avant = getattr(q, origine)
+            setattr(c, champ, valeur)
+            c.updated_by = request.user
+            c.save()
+            apres = valeur if valeur is not None else (getattr(q, origine) if origine else None)
+            FuelRegistryCorrection.objects.create(
+                entity="ENOC_MOVEMENT", entity_id=q.pk, site_id=q.site_id_resolved or q.site_id, action="CORRECT",
+                field=f"suivi:{cle}", old_value=None if avant in (None, "") else str(avant),
+                new_value=None if apres in (None, "") else str(apres), reason=motif, author=request.user)
+        q = M.objects.select_related("reconciled_by", "fuel_manager_reviewed_by", "correction_suivi__updated_by").get(pk=pk)
         return Response(row(q))
 
 
