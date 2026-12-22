@@ -86,6 +86,10 @@ class BesoinTests(SimpleTestCase):
         self.assertEqual(codes(500, 500, 300, 1000, "GE_FIXE"), ["ECART_20"])               # vs M-1
         self.assertEqual(codes(0, None, None, 0, "SANS_GE"), [])
 
+    def test_typologie_resumee_du_fichier(self):
+        self.assertEqual([C.typo_resumee(t) for t in ("SECTEUR+SOLAIRE", "SOLAIRE+GE", "SOLAIRE", "SECTEUR", "Secteur + Solaire + GE", None)],
+                         ["GG-SO", "Hybrid Solar", "PS", "GG-NG", "GG-WG-SO", ""])
+
     def test_typologie_et_rapprochement(self):
         t = C.controles_typologie([{"typologie": "Hybrid Solar", "quantite_validee_l": 2570}], {"Hybrid Solar": 1000}, P)
         self.assertEqual(t[0]["ecart_pct"], 157.0)
@@ -139,6 +143,16 @@ class CycleApiTests(TestCase):
             tot = d["synthese"][bloc][-1]
             self.assertEqual((tot["label"], tot["nb_sites"]), ("TOTAL SITES", d["kpis"]["sites"]))
             self.assertEqual(tot["total_l"], d["kpis"]["besoin_total_l"])
+        self.assertEqual(d["synthese"]["check_l"], 0)   # « Check » du fichier : catégories − typologies = 0
+        self.assertIsNone(d["synthese"]["categorie"][0]["commande_hivernale_l"])   # saison des pluies non calculée : n.d.
+        self.assertIn("taux_realisation_pct", d["suivi_livraisons"])
+        self.assertEqual(sum(z["sites"] for z in d["zones"]["zones"]), d["kpis"]["sites"])
+        # Lignes d'ajustement saisies → TOTAL COMMANDE = TOTAL SITES + ajustements
+        r = self.c.post("/api/fuel-tracking/commandes/cycle/ajustements/", {"mois": "2026-12", "plafond_cartes_l": "45500", "rattrapage_l": ""}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.c.post("/api/fuel-tracking/commandes/cycle/ajustements/", {"mois": "2026-12", "anticipee_l": "x"}, format="json").status_code, 400)
+        d2 = self.c.get("/api/fuel-tracking/commandes/cycle/?mois=2026-12").json()
+        self.assertEqual(d2["synthese"]["total_commande"]["total_l"], round(d["kpis"]["besoin_total_l"] + 45500, 1))
         # A7 : validation Ops bloquée tant qu'ADABERE n'est pas justifié
         r = self.c.post("/api/fuel-tracking/commandes/cycle/valider-ops/", {"mois": "2026-12"}, format="json")
         self.assertEqual(r.status_code, 400)

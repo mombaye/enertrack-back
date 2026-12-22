@@ -2142,6 +2142,8 @@ class FuelCommandeCycle(models.Model):
     gelee = models.BooleanField(default=False, help_text="Vrai après le bon fournisseur : quantités validées non modifiables.")
     parametres = models.JSONField(default=dict, blank=True, help_text="Paramètres du calcul (marge, arrondi, mois d'historique…).")
     justifications_typologie = models.JSONField(default=dict, blank=True)
+    ajustements = models.JSONField(default=dict, blank=True, help_text="Lignes d'ajustement de la Synthèse Commande du Fuel Manager "
+                                   "(stock_exces_l, rattrapage_l, plafond_cartes_l, anticipee_l), saisies.")
     calcule_le = models.DateTimeField(null=True, blank=True)
     calcule_par = models.CharField(max_length=150, blank=True, default="")
 
@@ -2183,6 +2185,8 @@ class FuelCommandeLigne(models.Model):
     stock_final_estime_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
     # Méthode du fichier « Commande FUEL ESCO SENEGAL » du Fuel Manager (21/12/2026) : colonnes de « Suivis commande ».
     batch = models.CharField(max_length=128, blank=True, default="", help_text="Catégorie / batch (synthèse par catégorie).")
+    typologie_resumee = models.CharField(max_length=32, blank=True, default="", help_text="PS, Hybrid Solar, GG-SO… (typo opérations).")
+    zone = models.CharField(max_length=128, blank=True, default="", help_text="Zone de livraison (dernier mouvement ENOC).")
     mois_ref = models.CharField(max_length=32, blank=True, default="", help_text="Mois de conso de référence (dernier mois complet certifié).")
     conso_mois_ref_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True, help_text="Conso retenue du mois de référence.")
     conso_fin_mois_l = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True, help_text="Conso estimée du relevé à la fin du mois précédent.")

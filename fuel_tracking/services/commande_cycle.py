@@ -52,6 +52,21 @@ CONTROLES = {
 }
 
 
+# Typologie facturée « résumée » de la Synthèse Commande du Fuel Manager : déduite des sources d'énergie installées (colonne
+# « Typo opérations » des fichiers Ops). Règle relevée sur le fichier de décembre 2026 (3 256 sites sur 3 405 classés ainsi).
+TYPO_RESUMEE = {"SECTEUR+SOLAIRE": "GG-SO", "SECTEUR+SOLAIRE+GE": "GG-WG-SO", "SOLAIRE+GE": "Hybrid Solar", "SECTEUR+GE": "GG-WG",
+                "SOLAIRE": "PS", "SECTEUR": "GG-NG", "GE": "HGB"}
+ORDRE_TYPO_RESUMEE = ["PS", "Hybrid Solar", "GG-SO", "GG-WG-SO", "GG-WG", "GG-NG", "HGB"]
+# Lignes d'ajustement de la Synthèse Commande (saisies par le Fuel Manager, comme dans son fichier).
+AJUSTEMENTS = {"stock_exces_l": "Stock Fuel en excès", "rattrapage_l": "Rattrapage commande", "plafond_cartes_l": "Plafond CARTES",
+               "anticipee_l": "Commande anticipée"}
+SEUIL_EXCES_L = 500.0   # fichier : « Stock Fuel utilisable de plus de 500 litres »
+
+
+def typo_resumee(typo_operations: str | None) -> str:
+    return TYPO_RESUMEE.get(" ".join(str(typo_operations or "").upper().split()).replace(" ", ""), "")
+
+
 class CalculIncoherent(ValueError):
     """Défaut de calcul (ex. stock final estimé négatif après commande) : doit lever une erreur, jamais s'afficher."""
 
@@ -245,6 +260,47 @@ def batches_sites() -> dict[str, str]:
     return out
 
 
+def typos_operations_sites() -> dict[str, str]:
+    """Typo opérations (sources d'énergie installées) par site : dernier fichier Ops importé."""
+    from fuel_tracking.models import FuelSuiviCommandeSite
+
+    out: dict[str, str] = {}
+    for sid, t in (FuelSuiviCommandeSite.objects.exclude(typo_operations__isnull=True).order_by("month_year")
+                   .values_list("site_id", "typo_operations")):
+        out[sid.upper()] = t
+    return out
+
+
+def zones_sites() -> dict[str, str]:
+    """Zone de livraison par site : zone du mouvement ENOC le plus récent."""
+    from fuel_tracking.models import FuelEnocQualifiedMovement as M
+
+    out: dict[str, str] = {}
+    for sid, z in (M.objects.exclude(zone__isnull=True).exclude(zone="").exclude(site_id_resolved__isnull=True)
+                   .order_by("approved_at").values_list("site_id_resolved", "zone")):
+        out[sid.upper()] = z.strip().upper()
+    return out
+
+
+def livraisons_detail(mois: str) -> dict[str, dict]:
+    """Suivi des livraisons du mois (onglet « Database_cmde » du fichier) : site → {livre_l, nb}."""
+    from django.db.models import Q
+
+    from fuel_tracking.models import FuelEnocQualifiedMovement as M
+
+    a, b = mois_bornes(mois)
+    out: dict[str, dict] = {}
+    qs = (M.objects.filter(type_family__in=("TRUCK", "TOTAL_CARD")).exclude(execution_state="REJETEE")
+          .filter(Q(actual_operation_at__date__range=(a, b)) | Q(actual_operation_at__isnull=True, approved_at__date__range=(a, b))))
+    for sid, act, app in qs.values_list("site_id_resolved", "actual_quantity_l", "approved_quantity_l"):
+        v = act if act is not None else app
+        if sid and v is not None:
+            e = out.setdefault(sid.upper(), {"livre_l": 0.0, "nb": 0})
+            e["livre_l"] += float(v)
+            e["nb"] += 1
+    return out
+
+
 def stocks_actuels() -> dict[str, dict]:
     """site → dernier relevé courant (le plus récent de Snowflake et ENOC), avec la capacité Snowflake."""
     from fuel_tracking.models import FuelStockSnapshot
@@ -278,7 +334,7 @@ def livraisons_enoc(mois: str) -> dict[str, float]:
 
 
 def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date | None = None,
-             historique=None, stocks=None, livraisons_m1=None, marges=None, batches=None):
+             historique=None, stocks=None, livraisons_m1=None, marges=None, batches=None, typos_ops=None, zones=None):
     """Étape 1 : (re)calcule les lignes du cycle. Les quantités et justifications saisies sont conservées. Refusé si gelé."""
     from django.db import transaction
     from django.utils import timezone
@@ -307,6 +363,8 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
     livre_m1 = livraisons_m1 if livraisons_m1 is not None else livraisons_enoc(m1)
     marges = marges if marges is not None else marges_sites()
     batches = batches if batches is not None else batches_sites()
+    typos_ops = typos_ops if typos_ops is not None else typos_operations_sites()
+    zones = zones if zones is not None else zones_sites()
     fin_prec = mois_bornes(m1)[1]
     perimetre = set(ge) if ge is not None else {k for k, v in sites.items() if (v.statut_ge or "") == "GE_FIXE"}
     perimetre |= set(ops)   # un site commandé par Ops hors GE fixe reste visible (contrôle SANS_GE_FIXE)
@@ -328,6 +386,7 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
             statut_ge = (getattr(site, "statut_ge", None) or "") if site else ""
             champs = {**b, "site_name": getattr(site, "name", "") or "", "statut_ge": statut_ge,
                       "batch": batches.get(sid) or ((getattr(site, "batch_operational", None) or "") if site else ""),
+                      "typologie_resumee": typo_resumee(typos_ops.get(sid)), "zone": zones.get(sid, ""),
                       "typologie": (getattr(site, "billing_typology", None) or "") if site else "",
                       "ref_ops_l": ref, "commande_m1_l": m1v, "quantite_validee_l": q, "conso_connue_3m_l": connue.get(sid),
                       "controles": controles_ligne(q, b["besoin_l"], m1v, connue.get(sid), statut_ge, p)}
