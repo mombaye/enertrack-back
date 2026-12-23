@@ -113,3 +113,13 @@ class EcartsRedevanceView(APIView):
         if not per:
             return Response({"detail": "Aucune évaluation financière sur factures réelles."}, status=404)
         return Response(ecarts_grilles(*per))
+
+
+class SourcesView(APIView):
+    """Sources & synchronisation : fraîcheur de chaque source et journal des imports (lecture seule)."""
+    permission_classes = [PeutLire]
+
+    def get(self, request):
+        from esco.services.sources import page_sources
+
+        return Response(page_sources())

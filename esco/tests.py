@@ -194,3 +194,49 @@ class ApiTests(Base):
         d = self.c.get("/api/esco/accueil/").json()
         self.assertEqual(d["en_jeu"]["nb_en_retard"], 1)
         self.assertTrue(d["actions"][0]["en_retard"])
+
+
+class SourcesTests(Base):
+    def setUp(self):
+        super().setUp()
+        from fuel_tracking.models import FuelImportBatch
+        from pilotage_grid.models import PilotageDataset
+
+        U = get_user_model()
+        self.analyste = U.objects.create_user(username="a", email="a@t.sn", password="x", role="analyst")
+        self.bo = U.objects.create_user(username="b", email="b@t.sn", password="x", role="bo")
+        FuelImportBatch.objects.create(source_type="CLOSING", file_name="closing.xlsx", file_hash="h", status="ACCEPTED",
+                                       rows_accepted=3332, rows_rejected=45)
+        PilotageDataset.objects.create(key="paiements", version=1, is_active=True, data={}, checksum="c",
+                                       source_file="bap.xlsx")
+        self.c = APIClient()
+
+    def test_sources_et_journal(self):
+        self.c.force_authenticate(self.analyste)
+        r = self.c.get("/api/esco/sources/")
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        par_cle = {s["cle"]: s for s in d["sources"]}
+        self.assertEqual(par_cle["pilotage_paiements"]["etat"], "A_JOUR")
+        self.assertEqual(par_cle["pilotage_tarifs"]["etat"], "JAMAIS")   # jamais affiché « à jour » sans trace
+        self.assertEqual(par_cle["optimisation"]["etat"], "JAMAIS")
+        self.assertEqual(par_cle["factures_senelec"]["mode"], "Fichier")
+        self.assertEqual(d["nb_a_jour"] + d["nb_en_retard"] + d["nb_bloquees"] + d["nb_jamais"], len(d["sources"]))
+        self.assertEqual(d["dernier_import_carburant"]["lignes_rejetees"], 45)
+        sources_journal = {l["source"] for l in d["journal"]}
+        self.assertIn("Carburant · CLOSING", sources_journal)
+        self.assertIn("Pilotage GRID · Paiements (BAP)", sources_journal)
+
+    def test_estimation_en_echec_bloquee(self):
+        from estimation.models import EstimationBatch
+
+        EstimationBatch.objects.create(year=2026, month=7, status=EstimationBatch.Status.FAILED)
+        self.c.force_authenticate(self.analyste)
+        d = self.c.get("/api/esco/sources/").json()
+        est = next(s for s in d["sources"] if s["cle"] == "estimation")
+        self.assertTrue(est["en_echec"])
+        self.assertGreaterEqual(d["nb_bloquees"], 1)
+
+    def test_role_bo_refuse(self):
+        self.c.force_authenticate(self.bo)
+        self.assertEqual(self.c.get("/api/esco/sources/").status_code, 403)

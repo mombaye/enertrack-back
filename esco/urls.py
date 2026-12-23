@@ -8,5 +8,6 @@ urlpatterns = [
     path("tickets/<int:pk>/", V.TicketDetailView.as_view()),
     path("tickets/<int:pk>/action/", V.TicketActionView.as_view()),
     path("utilisateurs/", V.UtilisateursView.as_view()),
+    path("sources/", V.SourcesView.as_view()),
     path("redevance/ecarts/", V.EcartsRedevanceView.as_view()),
 ]
