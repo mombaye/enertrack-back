@@ -10,9 +10,10 @@
 | Carburant        | Lecture  | —           | —         | —          | Validation | —       |
 | Admin plateforme | Lecture  | Lecture     | Lecture   | Lecture    | Lecture    | Édition |
 
-Validation = bon à payer, commande, clôture de ticket. Usage actuel : attribution des tickets et des alertes mail par rôle.
-Le blocage des écrans n'est PAS encore appliqué (il viendra page par page, pour ne couper l'accès à personne d'un coup) ;
-les droits actuels (rôle plateforme, rôle Fuel) restent inchangés.
+Validation = bon à payer, commande, clôture de ticket. Usages : attribution des tickets et des alertes mail par rôle ;
+validation des tickets (valide_ticket) ; écrans (interface, src/auth/droitsEsco.ts) : un compte AVEC rôle ESCO ne voit que
+les modules où il a au moins « Lecture ». Transition : un compte SANS rôle ESCO garde exactement ses accès actuels, et le
+rôle ESCO ne retire jamais rien à un admin plateforme. Les droits du rôle plateforme et du rôle Fuel s'appliquent en plus.
 """
 from __future__ import annotations
 
@@ -54,6 +55,23 @@ def matrice_publique() -> dict:
                   for r in MATRICE],
         "nb_actifs": actifs.count(),
         "nb_sans_role": actifs.filter(role_esco="").count(),
-        "applique_aux_ecrans": False,
-        "note": "Sert à attribuer les tickets et les alertes mail. Les accès aux écrans restent ceux d'aujourd'hui.",
+        "applique_aux_ecrans": True,
+        "note": ("Sert à attribuer les tickets et les alertes mail, à valider les tickets, et limite les écrans : un compte "
+                 "avec rôle ESCO ne voit que ses modules. Un compte sans rôle ESCO garde ses accès actuels."),
     }
+
+
+# Module de la matrice dont relève chaque source de ticket (validation = clôture avec gain, voir esco/views.py).
+MODULE_SOURCE = {
+    "MARGE_NOK": "FINANCIER", "CERTIFICATION": "FACTURATION", "NON_PARVENUE": "FACTURATION",
+    "PENALITE_COSPHI": "ENERGIE", "PENALITE_PUISSANCE": "ENERGIE", "TARIF_OPTIMISABLE": "ENERGIE",
+    "FUEL_RUPTURE": "CARBURANT", "FUEL_NON_CERTIFIE": "CARBURANT",
+}
+
+
+def valide_ticket(user, source: str) -> bool:
+    """Règle actuelle (rôles plateforme admin / manager) OU rôle ESCO qui a « Validation » sur le module de la source.
+    N'enlève aucun droit existant : le rôle ESCO ne fait qu'ajouter la validation prévue par la matrice."""
+    if getattr(user, "role", None) in ("admin", "manager"):
+        return True
+    return peut(getattr(user, "role_esco", ""), MODULE_SOURCE.get(source, ""), V)

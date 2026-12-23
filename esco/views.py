@@ -80,11 +80,15 @@ class TicketActionView(APIView):
     def post(self, request, pk):
         t = get_object_or_404(Ticket, pk=pk)
         action = request.data.get("action")
-        role = getattr(request.user, "role", None)
-        if role not in VALIDATION and t.responsable_id != request.user.pk and action not in ("prendre", "commenter"):
-            return Response({"detail": "Action réservée aux rôles admin / manager ou au responsable du ticket."}, status=403)
-        if action == "clore" and request.data.get("gain_valide") not in (None, "") and role not in VALIDATION:
-            return Response({"detail": "La validation d'un gain est réservée aux rôles admin et manager."}, status=403)
+        from esco.droits import valide_ticket
+
+        valideur = valide_ticket(request.user, t.source)   # admin / manager, ou rôle ESCO « Validation » sur le module
+        if not valideur and t.responsable_id != request.user.pk and action not in ("prendre", "commenter"):
+            return Response({"detail": "Action réservée aux valideurs (admin / manager ou rôle ESCO avec validation) "
+                                       "ou au responsable du ticket."}, status=403)
+        if action == "clore" and request.data.get("gain_valide") not in (None, "") and not valideur:
+            return Response({"detail": "La validation d'un gain est réservée aux valideurs (admin / manager ou rôle ESCO "
+                                       "avec validation sur ce module)."}, status=403)
         try:
             t = T.agir(t, action, request.user, request.data)
         except T.ActionRefusee as e:

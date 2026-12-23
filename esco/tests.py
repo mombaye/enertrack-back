@@ -264,7 +264,7 @@ class RolesEscoTests(TestCase):
         self.assertEqual(gm["nb_utilisateurs"], 1)
         self.assertEqual(gm["droits"]["ENERGIE"], "VALIDATION")
         self.assertEqual(d["nb_sans_role"], 1)
-        self.assertFalse(d["applique_aux_ecrans"])
+        self.assertTrue(d["applique_aux_ecrans"])
 
 
 class TicketsMvp1Tests(Base):
@@ -324,3 +324,38 @@ class AlertesMailTests(TestCase):
         self.assertEqual(mail.outbox[0].to, [gm.email])
         self.assertIn("1 en retard", mail.outbox[0].subject)
         self.assertIn("EN RETARD", mail.outbox[0].body)
+
+
+class ValidationTicketParRoleTests(TestCase):
+    """Validation d'un ticket : admin / manager, ou rôle ESCO avec « Validation » sur le module de la source."""
+
+    def test_valide_ticket(self):
+        from esco.droits import valide_ticket
+        U = get_user_model()
+        gm = U.objects.create_user(username="gm", email="gm@ex.sn", password="x", role="analyst", role_esco="GRID_MANAGER")
+        carb = U.objects.create_user(username="carb", email="carb@ex.sn", password="x", role="analyst", role_esco="CARBURANT")
+        sans = U.objects.create_user(username="sans", email="sans@ex.sn", password="x", role="analyst")
+        mgr = U.objects.create_user(username="mgr", email="mgr@ex.sn", password="x", role="manager")
+        self.assertTrue(valide_ticket(gm, "TARIF_OPTIMISABLE"))
+        self.assertFalse(valide_ticket(gm, "FUEL_RUPTURE"))
+        self.assertTrue(valide_ticket(carb, "FUEL_RUPTURE"))
+        self.assertFalse(valide_ticket(sans, "TARIF_OPTIMISABLE"))
+        self.assertTrue(valide_ticket(mgr, "FUEL_RUPTURE"))
+
+
+class AuditDeploiementTests(TestCase):
+    """La commande d'audit tourne sur une base vide sans écrire et sans planter."""
+
+    def test_audit_lecture_seule(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        avant = Ticket.objects.count()
+        out = StringIO()
+        call_command("audit_deploiement_esco", stdout=out)
+        texte = out.getvalue()
+        self.assertIn("1. Migrations", texte)
+        self.assertIn("Résumé", texte)
+        self.assertIn("aucun rôle ESCO attribué", texte)
+        self.assertEqual(Ticket.objects.count(), avant)
