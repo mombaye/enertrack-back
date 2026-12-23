@@ -276,6 +276,13 @@ class StockBalanceCertifyView(APIView):
         b = B.objects.filter(pk=pk).first()
         if b is None:
             return Response({"detail": "Bilan introuvable."}, status=404)
+        from django.utils import timezone
+
+        from fuel_tracking.services.cloture_mois import mois_gele
+
+        mois = timezone.localtime(b.observation_end).strftime("%Y-%m") if timezone.is_aware(b.observation_end) else b.observation_end.strftime("%Y-%m")
+        if mois_gele(mois):   # mois envoyé à la Finance : litres et statuts de certification gelés (23/12/2026)
+            return Response({"detail": f"Le mois {mois} a été envoyé à la Finance : la certification de ses bilans est gelée."}, status=409)
         try:
             certify(b, request.user, str(request.data.get("decision") or ""), str(request.data.get("comment") or ""))
         except BalanceError as e:

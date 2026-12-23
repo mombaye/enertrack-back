@@ -571,6 +571,8 @@ FUEL_ESTIME_TOLERANCE_L = float(os.getenv("FUEL_ESTIME_TOLERANCE_L", "50"))
 # Prix du litre [FCFA] de Suivis Stock (projection) : valeur du classeur « Projection Stock & Sites a risque v5 » (636), à confirmer
 # par le Fuel Manager ; vide = valeur du stock et coût des commandes affichés « n.d. ».
 FUEL_PRIX_LITRE_FCFA = os.getenv("FUEL_PRIX_LITRE_FCFA", "636")
+# Clôture carburant (vue Direction) : destinataires du mail « Envoyer à la Finance », séparés par des virgules (réglé par l'IT dans .env).
+FUEL_FINANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_FINANCE_DESTINATAIRES", "").split(",") if a.strip()]
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")
 # Relevés de terrain ENOC (Fuel & GE › Relevé de terrain, codes REL-…, collection fuel_declarations), décision de l'utilisateur du
 # 21/12/2026 : première source du stock final des mois sans fichier de clôture, relevé le plus proche à ± FUEL_TERRAIN_ENOC_FENETRE_J

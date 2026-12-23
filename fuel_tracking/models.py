@@ -2239,3 +2239,41 @@ class FuelEnocCorrection(models.Model):
 
     class Meta:
         db_table = "fuel_enoc_correction"
+
+
+class ClotureCarburantMois(models.Model):
+    """Clôture carburant d'un mois (vue Direction de Suivis Consommations, 23/12/2026).
+
+    « Envoyer à la Finance » gèle les chiffres du tableau Finance et les statuts de certification de chaque site (instantané
+    ci-dessous) ; la certification des bilans du mois est ensuite refusée. « Exporter vers l'ERP » trace l'export du stock valorisé."""
+
+    class Statut(models.TextChoices):
+        ENVOYEE = "ENVOYEE", "Envoyée à la Finance (mois gelé)"
+
+    class Mail(models.TextChoices):
+        ENVOYE = "ENVOYE", "Mail envoyé"
+        NON_CONFIGURE = "NON_CONFIGURE", "Aucun destinataire Finance configuré"
+        ECHEC = "ECHEC", "Échec de l'envoi du mail"
+
+    mois = models.CharField(max_length=7, unique=True, help_text="AAAA-MM")
+    statut = models.CharField(max_length=10, choices=Statut.choices, default=Statut.ENVOYEE)
+    envoye_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    envoye_le = models.DateTimeField(auto_now_add=True)
+    chiffres = models.JSONField(default=dict, help_text="Lignes du tableau Finance au moment de l'envoi {clé: {libelle, valeur}}.")
+    sites = models.JSONField(default=list, help_text="Instantané par site : stock fin, variation, certification.")
+    sites_non_traites = models.IntegerField(null=True, blank=True, help_text="Sites non certifiés au moment de l'envoi (avertissement).")
+    justification = models.TextField(blank=True, default="", help_text="Justification d'un écart M-1 avec le chiffre envoyé le mois précédent.")
+    ecarts_m1 = models.JSONField(default=list, blank=True)
+    mail_statut = models.CharField(max_length=14, choices=Mail.choices, default=Mail.NON_CONFIGURE)
+    mail_detail = models.CharField(max_length=500, blank=True, default="")
+    nb_destinataires = models.IntegerField(default=0)
+    prix_litre = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    export_erp_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    export_erp_le = models.DateTimeField(null=True, blank=True)
+    export_erp_nb = models.IntegerField(default=0, help_text="Nombre d'exports ERP réalisés.")
+
+    class Meta:
+        ordering = ["-mois"]
+
+    def __str__(self):
+        return f"Clôture carburant {self.mois} ({self.get_statut_display()})"
