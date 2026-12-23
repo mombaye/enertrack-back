@@ -24,6 +24,17 @@ v1.1 (validée le 09/12/2026, décisions D5 à D8) :
   - CE-30 : C27, écart = 1 − FMS / SENELEC sur les périodes facturées,
     > +15 % METER_UNDER, < −10 % METER_OVER, _PERSISTENT sur 2 périodes.
 
+Corrections v1.1 (note Energy Desk du 22/12/2026, audit du 16/12 ; seuils A4/A5 validés le 23/12) :
+  - A2 : facture > 5 × la médiane des factures du site → exclue de l'historique, FACTURE_SUSPECTE ;
+    estimation 2a/2b > 3 × R et > 10 000 kWh (R = max(médiane des 6 dernières factures ; théorique))
+    → HISTO_OUTLIER ; rejet (passage à l'étape 4) seulement si HISTO_OUTLIER_MODE = REJET,
+    en alerte seule par défaut le temps de calibrer ;
+  - A3 : S = médiane des rapports par site (et non plus rapport des sommes), S brut exporté ;
+  - A4 : K brut du site > 1,25 → la mesure n'est plus utilisée (étape 2 sur l'historique, sinon 4), K_CAP ;
+    K site retenu seulement s'il est stable sur 3 périodes (rapports à ±10 % de leur médiane), sinon K réseau ;
+  - A5 : F du site = Σ kWh facturés / Σ théorique sur ses 3 dernières périodes facturées, borné 0,5–2,0,
+    prioritaire sur le F réseau (typologie / source).
+
 Étape 5 (fournisseurs tiers) et prorata de mise en service : non implémentés,
 faute de données (montants tiers, dates de raccordement — DA-09).
 """
@@ -35,7 +46,7 @@ from statistics import median
 from typing import Optional
 
 D0 = Decimal("0")
-ALGO_VERSION = "1.1.0"
+ALGO_VERSION = "1.1.1"
 
 # Paramètres par défaut (surchargés par billing.GridParameter, voir senelec_engine.get_params)
 DEFAULT_PARAMS_ESTIMATION: dict = {
@@ -64,6 +75,17 @@ DEFAULT_PARAMS_ESTIMATION: dict = {
     "F_MIN_SITES": 30,                     # ES-14 : sites minimum pour calibrer F (à confirmer)
     "C27_SEUIL_SOUS_MESURE": "0.15",       # CE-30 (D5)
     "C27_SEUIL_SUR_MESURE": "0.10",
+    # Corrections v1.1 (note du 22/12/2026)
+    "HISTO_SUSPECT_RATIO": "5",            # A2.1 : facture > 5 × médiane du site → exclue
+    "HISTO_SUSPECT_MIN_FACTURES": 3,       # médiane calculée à partir de 3 factures non nulles
+    "HISTO_OUTLIER_RATIO": "3",            # A2.3 : estimation > 3 × R …
+    "HISTO_OUTLIER_MIN_KWH": 10000,        # … et > 10 000 kWh
+    "HISTO_OUTLIER_NB_FACTURES": 6,        # A2.2 : R = max(médiane des 6 dernières factures ; théorique)
+    "HISTO_OUTLIER_MODE": "ALERTE",        # A2.4 : ALERTE (signal seul) puis REJET une fois le seuil calibré
+    "K_SITE_STABILITE": "0.10",            # A4.2 : rapports à ±10 % de leur médiane (validé 23/12)
+    "K_SITE_STABILITE_NB": 3,
+    "F_SITE_BORNES": ["0.5", "2"],         # A5 : bornes du F site (validé 23/12)
+    "F_SITE_NB_PERIODES": 3,
 }
 
 # Rangs de la conso théorique (ES-14) ; le rang 2 (load AC) n'a pas de donnée (DA-17)
@@ -99,6 +121,33 @@ def mesure_mensuelle(delta_kwh, jours, nb_jours_mois: int, params: dict) -> tupl
     if jours < int(params["ESTIM_COUVERTURE_MIN_JOURS"]):
         return None, "PARTIAL_COVERAGE"
     return max(D0, delta) * Decimal(nb_jours_mois) / Decimal(int(jours)), None
+
+
+def factures_suspectes(factures: list[tuple], params: dict) -> set:
+    """
+    A2.1 : indices des factures dont les kWh dépassent 5 × la médiane des factures
+    non nulles du site (au moins 3). ``factures`` = [(conso_kwh, nb_jours), …].
+    """
+    valeurs = [(i, _d(c)) for i, (c, _) in enumerate(factures) if _d(c) is not None and _d(c) > D0]
+    if len(valeurs) < int(params["HISTO_SUSPECT_MIN_FACTURES"]):
+        return set()
+    seuil = _p(params, "HISTO_SUSPECT_RATIO") * Decimal(str(median([v for _, v in valeurs])))
+    return {i for i, v in valeurs if v > seuil}
+
+
+def reference_histo(factures: list[tuple], nb_jours_mois: int, params: dict) -> Optional[Decimal]:
+    """A2.2 : médiane des 6 dernières factures non nulles, ramenées au mois estimé (kWh / jour × D)."""
+    journalieres = []
+    for conso, jours in factures:
+        c = _d(conso)
+        if c is None or c <= D0 or not jours or jours <= 0:
+            continue
+        journalieres.append(c / Decimal(int(jours)))
+        if len(journalieres) >= int(params["HISTO_OUTLIER_NB_FACTURES"]):
+            break
+    if not journalieres:
+        return None
+    return Decimal(str(median(journalieres))) * Decimal(nb_jours_mois)
 
 
 def historique(factures: list[tuple], nb_jours_mois: int, s: Decimal, params: dict) -> tuple[Optional[Decimal], int]:
@@ -155,29 +204,36 @@ def calibrer_k(paires: list[tuple], params: dict) -> tuple[Decimal, int, str]:
     return k.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP), len(ratios), "CALCULE"
 
 
-def calibrer_s(sites: list[tuple], params: dict) -> tuple[Decimal, int, str]:
+def calibrer_s_detail(sites: list[tuple], params: dict) -> dict:
     """
-    ES-07 : S = conso journalière du mois de l'année N−1 / moyenne journalière
-    des 3 mois précédents de N−1, sur les sites ayant les 4 factures, bornée
-    0,90–1,10 ; 1,00 sous 100 sites. ``sites`` = [(journalier_mois, [j1, j2, j3]), …].
-    Agrégation : rapport des sommes (règle à confirmer avec la spécification).
+    ES-07 corrigé (A3) : S = médiane, sur les sites ayant les 4 factures de N−1, du
+    rapport conso journalière du mois / moyenne journalière des 3 mois précédents ;
+    bornée 0,90–1,10, 1,00 sous 100 sites. ``sites`` = [(journalier_mois, [j1, j2, j3]), …].
+    Retourne {s, brut (avant bornage), n, origine, hors_bornes}.
     """
     if params.get("S_FORCE") not in (None, ""):
-        return Decimal(str(params["S_FORCE"])), 0, "FORCE"
-    num = den = D0
-    n = 0
+        return {"s": Decimal(str(params["S_FORCE"])), "brut": None, "n": 0, "origine": "FORCE", "hors_bornes": False}
+    ratios = []
     for j_mois, precedents in sites:
         if j_mois is None or not precedents or len(precedents) < 3 or any(p is None or p <= 0 for p in precedents):
             continue
         if j_mois <= 0:
             continue
-        num += Decimal(str(j_mois))
-        den += sum(Decimal(str(p)) for p in precedents) / Decimal(len(precedents))
-        n += 1
-    if n < int(params["S_MIN_SITES"]) or den <= D0:
-        return Decimal("1.00"), n, "DEFAUT"
-    s = _borner(num / den, params["S_BORNES"])
-    return s.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP), n, "CALCULE"
+        moy = sum(Decimal(str(p)) for p in precedents) / Decimal(len(precedents))
+        ratios.append(Decimal(str(j_mois)) / moy)
+    n = len(ratios)
+    if n < int(params["S_MIN_SITES"]):
+        brut = Decimal(str(median(ratios))).quantize(Decimal("0.000001")) if ratios else None
+        return {"s": Decimal("1.00"), "brut": brut, "n": n, "origine": "DEFAUT", "hors_bornes": False}
+    brut = Decimal(str(median(ratios))).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    s = _borner(brut, params["S_BORNES"])
+    return {"s": s.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP), "brut": brut, "n": n,
+            "origine": "CALCULE", "hors_bornes": s != brut}
+
+
+def calibrer_s(sites: list[tuple], params: dict) -> tuple[Decimal, int, str]:
+    d = calibrer_s_detail(sites, params)
+    return d["s"], d["n"], d["origine"]
 
 
 def _ratios_valides(paires: list[tuple], params: dict) -> list[Decimal]:
@@ -195,17 +251,32 @@ def _ratios_valides(paires: list[tuple], params: dict) -> list[Decimal]:
     return out
 
 
-def k_site(paires: list[tuple], k_reseau: Decimal, params: dict) -> tuple[Decimal, str, int]:
+def k_site_detail(paires: list[tuple], k_reseau: Decimal, params: dict) -> dict:
     """
-    ES-13 : K_site = min(1,25 ; max(K réseau ; médiane des rapports facture / FMS
-    des 3 dernières périodes alignées du site)). K réseau si aucun rapport valide.
-    Retourne (K utilisé, source SITE / RESEAU, nombre de périodes).
+    ES-13 corrigé (A4) : K brut = médiane des rapports facture / FMS des 3 dernières
+    périodes alignées du site.
+      - K brut > 1,25 → source CAP : la mesure ne doit pas servir (compteur qui sous-mesure) ;
+      - 3 rapports à ±10 % de leur médiane → K site = max(K réseau ; K brut) ;
+      - sinon (moins de 3 périodes ou dispersion) → K réseau, instable = True si des rapports existent.
+    Retourne {k, source SITE / RESEAU / CAP, n, brut, instable}.
     """
     ratios = _ratios_valides(paires, params)[: int(params["K_SITE_NB_PERIODES"])]
     if not ratios:
-        return k_reseau, "RESEAU", 0
-    k = min(_p(params, "K_SITE_MAX"), max(k_reseau, Decimal(str(median(ratios)))))
-    return k.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP), "SITE", len(ratios)
+        return {"k": k_reseau, "source": "RESEAU", "n": 0, "brut": None, "instable": False}
+    brut = Decimal(str(median(ratios))).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    if brut > _p(params, "K_SITE_MAX"):
+        return {"k": k_reseau, "source": "CAP", "n": len(ratios), "brut": brut, "instable": False}
+    tol = _p(params, "K_SITE_STABILITE")
+    stable = (len(ratios) >= int(params["K_SITE_STABILITE_NB"])
+              and all(abs(r / brut - 1) <= tol for r in ratios))
+    if not stable:
+        return {"k": k_reseau, "source": "RESEAU", "n": len(ratios), "brut": brut, "instable": True}
+    return {"k": max(k_reseau, brut), "source": "SITE", "n": len(ratios), "brut": brut, "instable": False}
+
+
+def k_site(paires: list[tuple], k_reseau: Decimal, params: dict) -> tuple[Decimal, str, int]:
+    d = k_site_detail(paires, k_reseau, params)
+    return d["k"], d["source"], d["n"]
 
 
 def c27(paires: list[tuple], params: dict) -> tuple[Optional[str], Optional[Decimal]]:
@@ -271,6 +342,36 @@ def calibrer_f(observations: list[tuple], params: dict) -> dict:
     }
 
 
+def facteur_f_site(factures: list[tuple], load_w, params: dict) -> dict:
+    """
+    A5 : F du site = Σ kWh facturés / Σ (load × 24 h × jours) sur ses 3 dernières
+    périodes facturées non nulles. Le load est celui du mois estimé (pas d'historique
+    des loads). Retenu s'il porte sur 3 périodes et reste dans [0,5 ; 2] ; sinon None.
+    Retourne {f, brut, n}.
+    """
+    w = _d(load_w)
+    if w is None or w <= D0:
+        return {"f": None, "brut": None, "n": 0}
+    seuil = _p(params, "K_MIN_KWH")
+    fact = theo = D0
+    n = 0
+    for conso, jours in factures:
+        c = _d(conso)
+        if c is None or c < seuil or not jours or jours <= 0:
+            continue
+        fact += c
+        theo += energie_load(w, int(jours))
+        n += 1
+        if n >= int(params["F_SITE_NB_PERIODES"]):
+            break
+    if n == 0 or theo <= D0:
+        return {"f": None, "brut": None, "n": n}
+    brut = (fact / theo).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    lo, hi = (Decimal(str(b)) for b in params["F_SITE_BORNES"])
+    ok = n >= int(params["F_SITE_NB_PERIODES"]) and lo <= brut <= hi
+    return {"f": brut if ok else None, "brut": brut, "n": n}
+
+
 def facteur_f(table: dict, source: str, typologie) -> tuple[Decimal, str]:
     """F de la typologie, sinon F de la source toutes typologies, sinon 1,00 (indicateur F_DEFAULT)."""
     if (source, typologie) in table and typologie is not None:
@@ -291,7 +392,7 @@ class Theorique:
 
 
 def theorique(acm_kwh: Optional[Decimal], loads: list[tuple], cible: Optional[Decimal], typologie,
-              table_f: dict, nb_jours: int, params: dict) -> Theorique:
+              table_f: dict, nb_jours: int, params: dict, factures: Optional[list] = None) -> Theorique:
     """
     ES-14 : première source disponible dans l'ordre des rangs.
     ``loads`` = [(source, load_w)] parmi PWC, PWM, ANALYSIS_LOAD, LOAD_M1.
@@ -307,7 +408,8 @@ def theorique(acm_kwh: Optional[Decimal], loads: list[tuple], cible: Optional[De
             return Theorique(kwh=acm_kwh, rang=1, source="ACM")
     for src in SOURCES_AVEC_F:
         if src in par_source:
-            f, origine = facteur_f(table_f, src, typologie)
+            fs = facteur_f_site(factures or [], par_source[src], params)
+            f, origine = (fs["f"], "SITE") if fs["f"] is not None else facteur_f(table_f, src, typologie)
             return Theorique(kwh=energie_load(par_source[src], nb_jours) * f, rang=RANG_SOURCE[src], source=src,
                              load_w=par_source[src], f=f, f_origine=origine)
     if cible is not None and cible > D0:
@@ -353,6 +455,11 @@ class SortieSite:
     k_periodes: int = 0
     theo: Theorique = field(default_factory=Theorique)
     c27_ecart: Optional[Decimal] = None
+    # Corrections v1.1 (22/12/2026)
+    k_brut: Optional[Decimal] = None
+    f_site: dict = field(default_factory=dict)          # A5 : {f, brut, n, source} sur le premier load disponible
+    reference_outlier_kwh: Optional[Decimal] = None     # A2 : R
+    factures_suspectes: int = 0                          # A2.1 : factures exclues de l'historique
 
 
 def estimer(e: EntreeSite, k: Decimal, s: Decimal, params: dict, table_f: Optional[dict] = None) -> SortieSite:
@@ -365,23 +472,42 @@ def estimer(e: EntreeSite, k: Decimal, s: Decimal, params: dict, table_f: Option
     if f:
         flags.append(f)
     acm, _ = mesure_mensuelle(e.acm_delta_kwh, e.acm_jours, D, params)
-    h, h_nb = historique(e.factures, D, s, params)
+    # A2.1 : factures suspectes exclues de l'historique (signalées si elles touchent les 6 dernières)
+    suspectes = factures_suspectes(e.factures, params)
+    factures = [f for i, f in enumerate(e.factures) if i not in suspectes]
+    recentes = [i for i, (c, _) in enumerate(e.factures) if _d(c) is not None and _d(c) > D0]
+    recentes = recentes[: int(params["HISTO_OUTLIER_NB_FACTURES"])]
+    if suspectes & set(recentes):
+        flags.append("FACTURE_SUSPECTE")
+    h, h_nb = historique(factures, D, s, params)
     cible = _d(e.cible_kwh) if e.cible_kwh is not None and _d(e.cible_kwh) > D0 else None
     reference = h if h is not None else cible
 
     out = SortieSite(etape="NC", kwh=None, confiance=None, mesure_kwh=mesure, acm_kwh=acm,
-                     histo_kwh=h, histo_nb=h_nb, reference_kwh=reference)
+                     histo_kwh=h, histo_nb=h_nb, reference_kwh=reference, factures_suspectes=len(suspectes))
 
     # v1.1 : K du site (ES-13), concordance des compteurs (C27), conso théorique (ES-14)
-    k_utilise, out.k_source, out.k_periodes = k_site(e.k_paires, k, params)
+    kd = k_site_detail(e.k_paires, k, params)
+    k_utilise, out.k_source, out.k_periodes, out.k_brut = kd["k"], kd["source"], kd["n"], kd["brut"]
+    k_cap = kd["source"] == "CAP"
+    if k_cap:
+        flags.append("K_CAP")
+    elif kd["instable"]:
+        flags.append("K_SITE_INSTABLE")
     flag27, out.c27_ecart = c27(e.k_paires, params)
     if flag27:
         flags.append(flag27)
     loads = list(e.loads)
     if e.charge_w is not None and not any(src == "ANALYSIS_LOAD" for src, _ in loads):
         loads.append(("ANALYSIS_LOAD", e.charge_w))
-    theo = theorique(acm, loads, cible, e.typologie, table_f or {}, D, params)
+    theo = theorique(acm, loads, cible, e.typologie, table_f or {}, D, params, factures=factures)
     out.theo = theo
+    # A5 : F du site exporté pour tout site ayant un load, même hors étape 4
+    for src in SOURCES_AVEC_F:
+        w = next((_d(v) for x, v in loads if x == src and _d(v) is not None and _d(v) > D0), None)
+        if w is not None:
+            out.f_site = {**facteur_f_site(factures, w, params), "source": src}
+            break
 
     # Garde-fous : une mesure à zéro ou aberrante est écartée (= pas de mesure)
     if mesure is not None:
@@ -399,13 +525,17 @@ def estimer(e: EntreeSite, k: Decimal, s: Decimal, params: dict, table_f: Option
     tol_acm = _p(params, "ESTIM_TOLERANCE_ACM")
 
     if mesure is not None and h is not None and h > D0:
-        if abs(mesure / h - 1) <= tol_h:
+        if k_cap:                                   # A4 : K brut > 1,25 → historique
+            out.etape, out.kwh = "2a", h
+        elif abs(mesure / h - 1) <= tol_h:
             out.etape, out.kwh = "1", mesure * k_utilise
         else:
             flags.append("MEASURE_REJECTED")
             out.etape, out.kwh = "2a", h
     elif mesure is not None and h is None:
-        if acm is not None and mesure > D0 and abs(acm / mesure - 1) <= tol_acm:
+        if k_cap:                                   # A4 : pas d'historique → étape 4
+            pass
+        elif acm is not None and mesure > D0 and abs(acm / mesure - 1) <= tol_acm:
             out.etape, out.kwh = "3", mesure * k_utilise
         else:
             flags.append("MEASURE_NOT_CONFIRMED")
@@ -414,6 +544,17 @@ def estimer(e: EntreeSite, k: Decimal, s: Decimal, params: dict, table_f: Option
 
     if out.etape in ("1", "3"):
         out.k_utilise = k_utilise
+
+    # A2.2–A2.4 : estimation par l'historique face à R = max(médiane des 6 dernières factures ; théorique)
+    if out.etape in ("2a", "2b") and out.kwh is not None:
+        r_h = reference_histo(factures, D, params)
+        r = max([v for v in (r_h, theo.kwh) if v is not None and v > D0], default=None)
+        out.reference_outlier_kwh = r
+        if (r is not None and out.kwh > _p(params, "HISTO_OUTLIER_RATIO") * r
+                and out.kwh > _p(params, "HISTO_OUTLIER_MIN_KWH")):
+            flags.append("HISTO_OUTLIER")
+            if str(params.get("HISTO_OUTLIER_MODE", "ALERTE")).upper() == "REJET":
+                out.etape, out.kwh = "NC", None
 
     if out.kwh is None:
         if theo.kwh is not None:

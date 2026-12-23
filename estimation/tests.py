@@ -143,17 +143,21 @@ class PipelineV11Tests(Base):
         return r
 
     def test_k_site_et_c27_sur_les_periodes_facturees(self):
+        self.facture("PGP", n="AVRIL", d1=date(2026, 4, 1), d2=date(2026, 4, 30), conso="3000")
         self.facture("PGP", n="MAI", d1=date(2026, 5, 1), d2=date(2026, 5, 31), conso="3100")
         self.facture("PGP", n="JUIN", d1=date(2026, 6, 1), d2=date(2026, 6, 30), conso="3000")
         r = self.run_site({
             ("DKR_0001", *JUILLET): {"grid_kwh": D("2500"), "grid_jours": 31},
             ("DKR_0001", date(2026, 6, 1), date(2026, 6, 30)): {"grid_kwh": D("2500"), "grid_jours": 30},
             ("DKR_0001", date(2026, 5, 1), date(2026, 5, 31)): {"grid_kwh": D("2600"), "grid_jours": 31},
+            ("DKR_0001", date(2026, 4, 1), date(2026, 4, 30)): {"grid_kwh": D("2500"), "grid_jours": 30},
         })
-        # rapports 1,2 et 1,1923 → médiane 1,196 ; mesure 2 500 à −19 % de H → étape 1
-        self.assertEqual((r.etape, r.k_source, r.k_periodes), ("1", "SITE", 2))
-        self.assertAlmostEqual(float(r.k_utilise), 1.196154, places=6)
-        self.assertAlmostEqual(float(r.conso_estimee_kwh), 2500 * 1.196154, places=2)
+        # rapports 1,2 / 1,1923 / 1,2 → médiane 1,2, stables à ±10 % (A4.2) ; mesure 2 500 à −19 % de H → étape 1
+        self.assertEqual((r.etape, r.k_source, r.k_periodes), ("1", "SITE", 3))
+        self.assertEqual(r.k_brut, D("1.2"))
+        self.assertAlmostEqual(float(r.k_utilise), 1.2, places=6)
+        self.assertAlmostEqual(float(r.conso_estimee_kwh), 3000, places=2)
+        self.assertEqual(r.diagnostic["k_periodes"][0], ["2026-06-01", "2026-06-30"])
         self.assertIn("METER_UNDER_PERSISTENT", r.indicateurs)       # +16,7 % puis +16,1 %
         self.assertAlmostEqual(float(r.c27_ecart), 0.1667, places=4)
 

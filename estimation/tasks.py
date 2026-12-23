@@ -14,9 +14,10 @@
 
 import calendar
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
+from statistics import median
 
 from celery import shared_task, chord, group
 from django.core.cache import cache
@@ -217,7 +218,7 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
 
     link = ContractSiteLink.objects.filter(site=site).first()
     if not link:
-        return {"error": "Aucun lien contrat-site trouvé", "unknown_tariff": True}
+        return {"error": "Aucun lien contrat-site trouvé", "unknown_tariff": True, "motif": "CONTRAT_ABSENT"}
 
     inv = (
         SonatelInvoice.objects
@@ -227,7 +228,7 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
         .first()
     )
     if not inv:
-        return {"error": "Aucune facture de référence", "unknown_tariff": True}
+        return {"error": "Aucune facture de référence", "unknown_tariff": True, "motif": "FACTURE_ABSENTE"}
 
     police = engine.normalize_police(inv.type_de_tarif)
     if not police:
@@ -323,15 +324,20 @@ def _periodes_sites(sites, debut: date, nb: int) -> dict:
     return dict(out)
 
 
-def _k_paires(periodes: list, site_id: str, mesures: dict, params: dict) -> list:
-    """[(facture, FMS ramené aux jours facturés)] sur les périodes où la mesure couvre au moins 20 jours."""
+def _k_paires_dates(periodes: list, site_id: str, mesures: dict, params: dict) -> list:
+    """[(facture, FMS ramené aux jours facturés, début, fin)] sur les périodes où la mesure couvre ≥ 20 jours."""
     out = []
     for d1, d2, conso, jours in periodes:
         m = mesures.get((site_id, d1, d2)) or {}
         fms, _ = algo_v1.mesure_mensuelle(m.get("grid_kwh"), m.get("grid_jours"), jours, params)
         if fms is not None:
-            out.append((conso, fms))
+            out.append((conso, fms, d1.isoformat(), d2.isoformat()))
     return out
+
+
+def _k_paires(periodes: list, site_id: str, mesures: dict, params: dict) -> list:
+    """[(facture, FMS ramené aux jours facturés)] sur les périodes où la mesure couvre au moins 20 jours."""
+    return [(c, f) for c, f, _, _ in _k_paires_dates(periodes, site_id, mesures, params)]
 
 
 def _typologie(site) -> str | None:
@@ -399,8 +405,12 @@ def calibrer_k_mois(paires_k: dict, mesures: dict, params: dict) -> tuple[Decima
     return algo_v1.calibrer_k(couples, params)
 
 
-def calibrer_s_mois(sites, year: int, month: int, params: dict) -> tuple[Decimal, int, str]:
-    """S sur l'année N−1 : mois M face aux 3 mois précédents, sites ayant les 4 factures."""
+def calibrer_s_mois(sites, year: int, month: int, params: dict) -> dict:
+    """
+    S sur l'année N−1 : mois M face aux 3 mois précédents, sites ayant les 4 factures (A3 : médiane des
+    rapports par site ; un site dont une des 4 factures dépasse 5 × la médiane des 4 est écarté, A2).
+    Retourne le détail de algo_v1.calibrer_s_detail complété de la période (« AAAA-MM / AAAA-MM→AAAA-MM »).
+    """
     from billing.models import SonatelInvoice
 
     n1 = year - 1
@@ -419,8 +429,19 @@ def calibrer_s_mois(sites, year: int, month: int, params: dict) -> tuple[Decimal
         mf, jours = _mois_facture(r), _jours_facture(r)
         if mf in cibles and jours:
             journalier[r["site_id"]][mf] = Decimal(str(r["conso_facturee"])) / Decimal(jours)
-    donnees = [(j[cibles[0]], [j.get(c) for c in cibles[1:]]) for j in journalier.values() if cibles[0] in j]
-    return algo_v1.calibrer_s(donnees, params)
+    ratio = Decimal(str(params["HISTO_SUSPECT_RATIO"]))
+    donnees = []
+    for j in journalier.values():
+        if cibles[0] not in j:
+            continue
+        valeurs = [j.get(c) for c in cibles]
+        connues = [v for v in valeurs if v is not None]
+        if len(connues) == 4 and max(connues) > ratio * Decimal(str(median(connues))):
+            continue                                            # historique aberrant : hors calcul de S
+        donnees.append((j[cibles[0]], [j.get(c) for c in cibles[1:]]))
+    d = algo_v1.calibrer_s_detail(donnees, params)
+    d["periode"] = f"{cibles[0][0]}-{cibles[0][1]:02d} / {cibles[-1][0]}-{cibles[-1][1]:02d}→{cibles[1][0]}-{cibles[1][1]:02d}"
+    return d
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -440,7 +461,7 @@ def _mesure_site(batch, site, debut: date, fin: date, params: dict) -> tuple[dic
         periodes = _periodes_sites([site], debut, int(params["K_SITE_NB_PERIODES"])).get(site.site_id, [])
         mesures = lire_mesures([(site.site_id, debut, fin)] + [(site.site_id, d1, d2) for d1, d2, _, _ in periodes])
         return (mesures.get((site.site_id, debut, fin)) or {},
-                _k_paires(periodes, site.site_id, mesures, params), None)
+                _k_paires_dates(periodes, site.site_id, mesures, params), None)
     except Exception as e:   # Snowflake indisponible : le site passe sur l'historique
         return {}, [], f"FMS indisponible : {e}"
 
@@ -465,7 +486,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
         factures=[(f["conso_facturee"], _jours_facture(f)) for f in factures],
         cible_kwh=cible,
         charge_w=site.analysis_load,
-        k_paires=k_paires,
+        k_paires=[(c, f) for c, f, *_ in k_paires],
         loads=_loads_site(site, year, month),
         typologie=_typologie(site),
     )
@@ -481,6 +502,9 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     theo = sortie.theo
     result.load_rang, result.load_source, result.load_w = theo.rang, theo.source, theo.load_w
     result.f_utilise = theo.f
+    result.f_source = theo.f_origine
+    result.k_brut = sortie.k_brut
+    result.diagnostic = _diagnostic(sortie, k_paires, factures, params)
     result.s_utilise = s if sortie.etape in ("2a", "2b") else None
     result.mesure_brute_kwh = mesure.get("grid_kwh")
     result.mesure_jours = mesure.get("grid_jours")
@@ -504,6 +528,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
         result.source_utilisee = SOURCE_PAR_ETAPE.get(sortie.etape, EstimationResult.Source.NC)
     flags = list(sortie.indicateurs)
     erreurs = [err_fms] if err_fms else []
+    result.motif_nc = "AUCUNE_SOURCE" if sortie.etape == "NC" else None
     if sortie.etape == "NC":
         erreurs.append("Aucune source disponible (mesure FMS, historique facturé, loads, cible) : traitement manuel")
 
@@ -515,6 +540,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
         m = _compute_montant_from_conso(site, sortie.kwh, nb_j, debut, part_k2=part_k2)
         if m.get("error"):
             erreurs.append(f"Montant : {m['error']}")
+            result.motif_nc = m.get("motif") or ("TARIF_INCONNU" if m.get("unknown_tariff") else "MONTANT_ERREUR")
             if m.get("unknown_tariff"):
                 flags.append("UNKNOWN_TARIFF")
         else:
@@ -529,6 +555,35 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     result.indicateurs = flags
     result.error_message = " · ".join(erreurs) or None
     return result
+
+
+def _diagnostic(sortie, k_paires: list, factures: list[dict], params: dict) -> dict:
+    """Pièces de l'export (A2, A4, A5) : R, factures suspectes, K brut et F du site avec leurs périodes."""
+    def num(v):
+        return None if v is None else str(v)
+
+    seuil = Decimal(str(params["K_MIN_KWH"]))
+    couples = [(f["conso_facturee"], _jours_facture(f)) for f in factures]
+    suspectes = algo_v1.factures_suspectes(couples, params)
+    periodes_f = []
+    for i, f in enumerate(factures):
+        if i in suspectes or f["conso_facturee"] is None or Decimal(str(f["conso_facturee"])) < seuil:
+            continue
+        if not _jours_facture(f):
+            continue
+        periodes_f.append([str(f["date_debut_periode"]), str(f["date_fin_periode"])])
+        if len(periodes_f) >= int(params["F_SITE_NB_PERIODES"]):
+            break
+    fs = sortie.f_site or {}
+    return {
+        "reference_outlier_kwh": num(sortie.reference_outlier_kwh),
+        "factures_suspectes": [f["numero_facture"] for i, f in enumerate(factures) if i in suspectes][:12],
+        "k_brut": num(sortie.k_brut),
+        "k_periodes": [[d1, d2] for *_, d1, d2 in k_paires][: int(params["K_SITE_NB_PERIODES"])],
+        "f_site": num(fs.get("f")), "f_site_brut": num(fs.get("brut")), "f_site_n": fs.get("n"),
+        "f_site_load": fs.get("source"),
+        "f_site_periodes": periodes_f if fs.get("n") else [],
+    }
 
 
 @shared_task(
@@ -589,15 +644,110 @@ def finalize_estimation_batch(results: list, batch_id: int) -> dict:
         (r["etape"] or "NC"): r["n"]
         for r in batch.results.values("etape").annotate(n=Count("id"))
     }
+    batch.rapport = rapport_batch(batch)
     batch.status      = EstimationBatch.Status.DONE
     batch.finished_at = timezone.now()
     batch.save(update_fields=[
         "status", "finished_at", "total", "count_acm", "count_grid", "count_senelec", "count_target",
-        "count_theorique", "count_histo", "count_nc", "count_hors_scope", "repartition_etapes",
+        "count_theorique", "count_histo", "count_nc", "count_hors_scope", "repartition_etapes", "rapport",
     ])
+    if batch.lance_auto:
+        from .services.batch_auto import envoyer_rapport
+        envoyer_rapport(batch)
     cache.delete(_cache_key(batch_id))
     cache.delete(_hb_key(batch_id))
     return {"batch_id": batch_id, "status": "DONE", "total": batch.total}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A1 — Périmètre du batch et rapport de complétude
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _mois_precedent(year: int, month: int) -> tuple[int, int]:
+    return (year, month - 1) if month > 1 else (year - 1, 12)
+
+
+def perimetre_batch(year: int, month: int) -> dict:
+    """
+    A1.3 : sites à estimer = sites IN_SCOPE (redevance grid, payés par Aktivco ou déclarés IN_SCOPE — un site
+    IN_SCOPE sans redevance grid, souvent off-grid, n'est pas ajouté par ce seul critère),
+    plus tout site ayant une facture SENELEC dans les 6 derniers mois, plus tout site de la provision du
+    Grid Manager du mois précédent (fichier Provisions importé). Les sites déclarés hors périmètre
+    (grid_fee = False) restent à l'étape 0 ; ceux qui ont pourtant une facture ou une provision sont listés
+    pour le Grid Manager (B1).
+    Retourne {"sites": {pk: (site, motif)}, "hors": {pk: site}, "hors_signales": [...], "inconnus": [...],
+              "provision_gm_mois": "AAAA-MM", "provision_gm_nb": n}.
+    """
+    from billing.models import SonatelInvoice
+    from core.models import Site
+    from django.db.models import Q
+    from .models import ExternalEstimationUpload
+
+    debut = date(year, month, 1)
+    y6, m6 = year, month
+    for _ in range(6):
+        y6, m6 = _mois_precedent(y6, m6)
+    debut_6m = date(y6, m6, 1)
+
+    hors = {s.pk: s for s in Site.objects.filter(invoice_payment__iexact="Aktivco", grid_fee=False)}
+    sites: dict = {}
+    for s in Site.objects.filter(
+            Q(invoice_payment__iexact="Aktivco") | Q(scope_status="IN_SCOPE"), grid_fee=True).exclude(pk__in=hors):
+        sites[s.pk] = (s, "IN_SCOPE")
+
+    factures = set(SonatelInvoice.objects
+                   .filter(site__isnull=False, date_fin_periode__gte=debut_6m, date_debut_periode__lt=debut)
+                   .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
+                   .values_list("site_id", flat=True).distinct())
+    py, pm = _mois_precedent(year, month)
+    provision = ExternalEstimationUpload.objects.filter(year=py, month=pm)
+    prov_ids = set(provision.filter(site__isnull=False).values_list("site_id", flat=True))
+    inconnus = sorted(set(provision.filter(site__isnull=True).values_list("site_id_raw", flat=True)))
+
+    hors_signales = sorted({hors[pk].site_id for pk in (factures | prov_ids) if pk in hors})
+    for motif, ids in (("FACTURE_6M", factures), ("PROVISION_GM", prov_ids)):
+        manquants = [pk for pk in ids if pk not in sites and pk not in hors]
+        for s in Site.objects.filter(pk__in=manquants):
+            sites[s.pk] = (s, motif)
+    return {"sites": sites, "hors": hors, "hors_signales": hors_signales, "inconnus": inconnus,
+            "provision_gm_mois": f"{py}-{pm:02d}", "provision_gm_nb": provision.count(),
+            "provision_gm_ids": prov_ids}
+
+
+def rapport_batch(batch: EstimationBatch) -> dict:
+    """
+    A1.4 / A8 : rapport publié avec le batch — complétude (attendus, estimés, NC par motif), sites de la
+    provision du Grid Manager absents, indicateurs (HISTO_OUTLIER, K_CAP…), S brut.
+    """
+    base = dict(batch.rapport or {})
+    res = list(batch.results.values("id", "etape", "indicateurs", "motif_nc", "perimetre", "conso_estimee_kwh",
+                                    "montant_estime", "site_id"))
+    en_perimetre = [r for r in res if r["etape"] != "0"]
+    estimes = [r for r in en_perimetre if r["conso_estimee_kwh"] is not None and r["montant_estime"] is not None]
+    ids_estimes = {r["id"] for r in estimes}
+    motifs = Counter(r["motif_nc"] or "AUTRE" for r in en_perimetre if r["id"] not in ids_estimes)
+    flags = Counter(f for r in res for f in (r["indicateurs"] or []))
+    prov_ids = set(base.get("provision_gm_ids") or [])
+    absents_gm = sorted(prov_ids - {r["site_id"] for r in res})
+    base.pop("provision_gm_ids", None)
+    base.update({
+        "attendus": len(en_perimetre),
+        "estimes": len(estimes),
+        "non_estimes": len(en_perimetre) - len(estimes),
+        "nc_par_motif": dict(motifs),
+        "par_perimetre": dict(Counter(r["perimetre"] or "IN_SCOPE" for r in en_perimetre)),
+        "hors_scope": len(res) - len(en_perimetre),
+        "provision_gm_absents_sans_motif": len(absents_gm),
+        "indicateurs": {k: flags.get(k, 0) for k in
+                        ("HISTO_OUTLIER", "FACTURE_SUSPECTE", "K_CAP", "K_SITE_INSTABLE", "THEORETICAL",
+                         "F_DEFAULT", "METER_UNDER", "METER_UNDER_PERSISTENT", "METER_OVER", "NO_LOAD_MANUAL")},
+        "s": {"retenu": str(batch.s_saison) if batch.s_saison is not None else None,
+              "brut": str(batch.s_brut) if batch.s_brut is not None else None,
+              "nb_sites": batch.s_nb_sites, "periode": batch.s_periode, "hors_bornes": batch.s_hors_bornes,
+              "valide": batch.s_valide_le is not None},
+        "fiabilite": None,                                   # A7 : onglet Fiabilité, lot suivant
+    })
+    return base
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -631,7 +781,12 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
         logger.warning("[estimation] batch #%s %s", batch.id, erreur)
 
     k, k_n, k_orig = calibrer_k_mois(paires_k, mesures, params)
-    s, s_n, s_orig = calibrer_s_mois(sites, year, month, params)
+    sd = calibrer_s_mois(sites, year, month, params)
+    s, s_n, s_orig = sd["s"], sd["n"], sd["origine"]
+    batch.s_brut, batch.s_periode, batch.s_hors_bornes = sd["brut"], sd["periode"], sd["hors_bornes"]
+    if sd["hors_bornes"]:
+        logger.warning("[estimation] batch #%s : S brut %s hors bornes (%d sites) — validation Energy Desk requise",
+                       batch.id, sd["brut"], s_n)
     table_f = calibrer_f_mois(sites, paires_k, year, month, params)
     batch.f_facteurs = {f"{src}|{typo or ''}": [str(f), n] for (src, typo), (f, n) in table_f.items()}
     batch.k_reseau, batch.k_nb_sites, batch.k_origine = k, k_n, k_orig
@@ -639,11 +794,12 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
     batch.version_algo, batch.version_moteur = algo_v1.ALGO_VERSION, ENGINE_VERSION
     batch.fms_erreur = erreur
     batch.save(update_fields=["k_reseau", "k_nb_sites", "k_origine", "s_saison", "s_nb_sites", "s_origine",
-                              "version_algo", "version_moteur", "fms_erreur", "f_facteurs"])
+                              "version_algo", "version_moteur", "fms_erreur", "f_facteurs",
+                              "s_brut", "s_periode", "s_hors_bornes"])
     cache.set(_cache_key(batch.id), {
         "erreur": erreur,
         "mesures": {sid: v for (sid, d1, d2), v in mesures.items() if d1 == debut and d2 == fin},
-        "k_paires": {sid: _k_paires(lst, sid, mesures, params) for sid, lst in periodes.items()},
+        "k_paires": {sid: _k_paires_dates(lst, sid, mesures, params) for sid, lst in periodes.items()},
     }, timeout=CACHE_TTL)
     logger.info("[estimation] batch #%s : K=%s (%s, %d sites) S=%s (%s, %d sites)",
                 batch.id, k, k_orig, k_n, s, s_orig, s_n)
@@ -661,30 +817,26 @@ def launch_estimation_batch(batch_id: int) -> None:
     try:
         from billing.models import ContractSiteLink
 
-        active_links = ContractSiteLink.objects.filter(
-            site__invoice_payment__iexact="Aktivco",
-            site__grid_fee=True,
-        ).select_related("site")
-
-        # Sites hors périmètre → étape 0, indicateur OUT_OF_SCOPE (jamais absents du résultat)
-        hors_scope_links = ContractSiteLink.objects.filter(
-            site__invoice_payment__iexact="Aktivco",
-            site__grid_fee=False,
-        ).select_related("site")
+        # A1 (22/12/2026) : périmètre élargi — IN_SCOPE, facture SENELEC < 6 mois, provision GM de M−1.
+        # Un site sans lien contrat est estimé en kWh et sort sans montant, motif CONTRAT_ABSENT.
+        perim = perimetre_batch(batch.year, batch.month)
+        contrats = {}
+        for pk, num in ContractSiteLink.objects.order_by("pk").values_list("site_id", "numero_compte_contrat"):
+            contrats.setdefault(pk, num)
 
         result_ids = []
         hors_scope = 0
         sites = []
 
         with transaction.atomic():
-            for link in active_links:
-                site = link.site
+            for pk, (site, motif_perim) in perim["sites"].items():
                 result, created = EstimationResult.objects.get_or_create(
                     batch=batch,
                     site=site,
                     defaults={
-                        "numero_compte_contrat": link.numero_compte_contrat,
+                        "numero_compte_contrat": contrats.get(pk),
                         "source_utilisee":       EstimationResult.Source.NC,
+                        "perimetre":             motif_perim,
                     },
                 )
                 if not created:
@@ -694,16 +846,19 @@ def launch_estimation_batch(batch_id: int) -> None:
                     result.error_message     = None
                     result.etape = result.confiance = None
                     result.indicateurs = []
+                    result.perimetre = motif_perim
+                    result.motif_nc = None
                     result.save()
                 result_ids.append(result.id)
                 sites.append(site)
 
-            for link in hors_scope_links:
+            for pk, site in perim["hors"].items():
                 EstimationResult.objects.update_or_create(
                     batch=batch,
-                    site=link.site,
+                    site=site,
                     defaults={
-                        "numero_compte_contrat": link.numero_compte_contrat,
+                        "numero_compte_contrat": contrats.get(pk),
+                        "perimetre":             "HORS_SCOPE",
                         "source_utilisee":       EstimationResult.Source.HORS_SCOPE,
                         "etape":                 "0",
                         "confiance":             None,
@@ -715,7 +870,14 @@ def launch_estimation_batch(batch_id: int) -> None:
                 )
                 hors_scope += 1
 
+        rapport = {
+            "provision_gm_mois": perim["provision_gm_mois"], "provision_gm_nb": perim["provision_gm_nb"],
+            "provision_gm_ids": sorted(perim["provision_gm_ids"]),
+            "sites_inconnus_provision_gm": perim["inconnus"][:500],
+            "hors_scope_avec_facture_ou_provision": perim["hors_signales"][:500],
+        }
         EstimationBatch.objects.filter(pk=batch_id).update(
+            rapport=rapport,
             total=len(result_ids) + hors_scope,
             count_acm=0, count_grid=0, count_senelec=0, count_target=0,
             count_theorique=0, count_histo=0, count_nc=0, count_hors_scope=hors_scope,
@@ -745,3 +907,19 @@ def launch_estimation_batch(batch_id: int) -> None:
         logger.exception(f"[estimation] Erreur critique batch #{batch_id}: {exc}")
         arreter_batch(batch, f"erreur critique : {exc}")
         raise
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A8 — Lancement automatique le 2 du mois et surveillance
+# ─────────────────────────────────────────────────────────────────────────────
+
+@shared_task(name="estimation.lancer_batch_mensuel", soft_time_limit=240, time_limit=300)
+def lancer_batch_mensuel() -> dict:
+    from .services.batch_auto import lancer_batch_mensuel as lancer
+    return lancer()
+
+
+@shared_task(name="estimation.surveiller_batchs_auto", soft_time_limit=240, time_limit=300)
+def surveiller_batchs_auto() -> list:
+    from .services.batch_auto import surveiller_batchs_auto as surveiller
+    return surveiller()

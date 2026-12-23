@@ -284,6 +284,16 @@ CELERY_WORKER_MAX_MEMORY_PER_CHILD = 500_000  # Ko (≈500 Mo)
 from celery.schedules import crontab  # noqa: E402
 
 CELERY_BEAT_SCHEDULE = {
+    # A8 (note Energy Desk du 22/12/2026) : batch d'estimation grid de M−1 le 2 du mois à 06:00 (Dakar = UTC),
+    # surveillance horaire (alerte si échec ou non terminé sous 24 h).
+    'estimation-batch-mensuel': {
+        'task': 'estimation.lancer_batch_mensuel',
+        'schedule': crontab(day_of_month=2, hour=6, minute=0),
+    },
+    'estimation-surveillance-batch': {
+        'task': 'estimation.surveiller_batchs_auto',
+        'schedule': crontab(minute=40),
+    },
     'fuel-consommation-sync-5min': {
         'task': 'fuel_tracking.sync_fuel_consommation_current_month',
         'schedule': crontab(minute='*/5'),
@@ -573,6 +583,8 @@ FUEL_ESTIME_TOLERANCE_L = float(os.getenv("FUEL_ESTIME_TOLERANCE_L", "50"))
 FUEL_PRIX_LITRE_FCFA = os.getenv("FUEL_PRIX_LITRE_FCFA", "636")
 # Clôture carburant (vue Direction) : destinataires du mail « Envoyer à la Finance », séparés par des virgules (réglé par l'IT dans .env).
 FUEL_FINANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_FINANCE_DESTINATAIRES", "").split(",") if a.strip()]
+# A8 : destinataires du rapport et des alertes du batch d'estimation grid (en plus des rôles ESCO NRJ Desk / Grid Manager)
+GRID_ESTIMATION_DESTINATAIRES = [a.strip() for a in os.getenv("GRID_ESTIMATION_DESTINATAIRES", "").split(",") if a.strip()]
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")
 # Relevés de terrain ENOC (Fuel & GE › Relevé de terrain, codes REL-…, collection fuel_declarations), décision de l'utilisateur du
 # 21/12/2026 : première source du stock final des mois sans fichier de clôture, relevé le plus proche à ± FUEL_TERRAIN_ENOC_FENETRE_J

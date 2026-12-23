@@ -7,6 +7,11 @@ from .models import EstimationBatch, EstimationResult
 class EstimationBatchSerializer(serializers.ModelSerializer):
     label = serializers.ReadOnlyField()
     bloque = serializers.SerializerMethodField()
+    s_valide_par_nom = serializers.SerializerMethodField()
+
+    def get_s_valide_par_nom(self, obj):
+        u = obj.s_valide_par
+        return (u.get_full_name() or u.email) if u else None
 
     def get_bloque(self, obj) -> bool:
         """En attente / en cours sans aucune activité depuis 45 min (worker redémarré, tâches perdues)."""
@@ -23,13 +28,16 @@ class EstimationBatchSerializer(serializers.ModelSerializer):
             # Algorithme v1.0 (dossier v1.1)
             "version_algo", "version_moteur", "k_reseau", "k_nb_sites", "k_origine",
             "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes", "f_facteurs",
+            # Corrections v1.1 (22/12/2026) : S brut, validation, rapport de batch, lancement automatique
+            "s_brut", "s_periode", "s_hors_bornes", "s_valide_le", "s_valide_par_nom", "rapport", "lance_auto",
         ]
         read_only_fields = ["id", "created_at", "finished_at", "celery_task_id",
                             "total", "count_acm", "count_grid", "count_histo",
                             "count_nc", "count_hors_scope", "count_senelec", "count_target", "count_theorique",
                             "version_algo", "version_moteur", "k_reseau", "k_nb_sites", "k_origine",
                             "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes",
-                            "f_facteurs",
+                            "f_facteurs", "s_brut", "s_periode", "s_hors_bornes", "s_valide_le", "rapport",
+                            "lance_auto",
                             ]
 
 
@@ -47,6 +55,8 @@ class EstimationResultSerializer(serializers.ModelSerializer):
             "k_utilise", "s_utilise", "part_k2",
             # v1.1 : K du site, conso théorique hiérarchisée, concordance compteurs (C27)
             "k_source", "k_periodes", "load_rang", "load_source", "load_w", "f_utilise", "c27_ecart",
+            # Corrections v1.1 (22/12/2026) : K brut, origine de F, périmètre, motif, diagnostic (R, périodes)
+            "k_brut", "f_source", "perimetre", "motif_nc", "diagnostic",
             # FMS
             "acm_disponible", "acm_conso_kwh", "acm_nb_points",
             "grid_disponible", "grid_conso_kwh", "grid_conso_kvah",

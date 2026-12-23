@@ -58,6 +58,19 @@ class EstimationBatch(models.Model):
     repartition_etapes = models.JSONField(default=dict, blank=True)
     f_facteurs     = models.JSONField(default=dict, blank=True,
                                       help_text="ES-14 : F par « source|typologie » → [F, nb sites]")
+    # ── Corrections v1.1 (note Energy Desk du 22/12/2026) ────────────────────
+    s_brut         = models.DecimalField(max_digits=8, decimal_places=6, null=True, blank=True,
+                                         help_text="A3 : S avant bornage")
+    s_periode      = models.CharField(max_length=32, blank=True, default="",
+                                      help_text="A3 : mois N−1 et 3 mois précédents ayant produit S")
+    s_hors_bornes  = models.BooleanField(default=False, help_text="A3 : S brut hors [0,90 ; 1,10] → à valider")
+    s_valide_par   = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                       related_name="estimation_s_validees")
+    s_valide_le    = models.DateTimeField(null=True, blank=True)
+    rapport        = models.JSONField(default=dict, blank=True,
+                                      help_text="A1/A8 : complétude, indicateurs (HISTO_OUTLIER, K_CAP…), S brut")
+    lance_auto     = models.BooleanField(default=False, help_text="A8 : lancé par la planification du 2 du mois")
+    alerte_envoyee_le = models.DateTimeField(null=True, blank=True, help_text="A8 : alerte échec / retard envoyée")
 
 
     class Meta:
@@ -217,6 +230,17 @@ class EstimationResult(models.Model):
     f_utilise    = models.DecimalField(max_digits=8, decimal_places=4, null=True, blank=True)
     c27_ecart    = models.DecimalField(max_digits=8, decimal_places=4, null=True, blank=True,
                                        help_text="1 − FMS / SENELEC sur la dernière période facturée")
+    # Corrections v1.1 (note Energy Desk du 22/12/2026)
+    k_brut       = models.DecimalField(max_digits=8, decimal_places=6, null=True, blank=True,
+                                       help_text="A4 : médiane facture / FMS du site avant plancher et plafond")
+    f_source     = models.CharField(max_length=10, null=True, blank=True,
+                                    help_text="A5 : SITE, TYPOLOGIE, SOURCE ou DEFAUT")
+    perimetre    = models.CharField(max_length=16, null=True, blank=True,
+                                    help_text="A1 : IN_SCOPE, FACTURE_6M, PROVISION_GM ou HORS_SCOPE")
+    motif_nc     = models.CharField(max_length=24, null=True, blank=True,
+                                    help_text="A1 : motif d'un site sans conso ou sans montant")
+    diagnostic   = models.JSONField(default=dict, blank=True,
+                                    help_text="A2/A4/A5 : R, factures suspectes, K brut et F du site avec leurs périodes")
 
     # ── Erreur / raison NC ────────────────────────────────────────────────────
     error_message         = models.TextField(null=True, blank=True)

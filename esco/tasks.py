@@ -37,7 +37,7 @@ def pilotage_nuit():
     return r
 
 
-@shared_task(name="esco.alertes_mail")
+@shared_task(name="esco.alertes_mail", soft_time_limit=540, time_limit=600)
 def alertes_mail():
     """Mail quotidien par responsable (après la génération des tickets de la nuit)."""
     from esco.services.alertes import envoyer_alertes

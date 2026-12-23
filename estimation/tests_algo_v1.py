@@ -153,9 +153,16 @@ class V11Tests(SimpleTestCase):
     """Cas du cahier du Grid Manager rejoués en v1.1 (guide § 17)."""
 
     def test_T1_k_site(self):
+        # A4.2 (22/12/2026) : une seule période → K site non stable, K réseau
         s = a.estimer(site11(k_paires=[(1150, 1100)], mesure=1180, factures=[(1150, 30)]), K, D("1"), P)
-        self.assertEqual((s.etape, s.k_source, s.k_periodes), ("1", "SITE", 1))
-        self.assertAlmostEqual(float(s.kwh), 1233.7, delta=0.1)
+        self.assertEqual((s.etape, s.k_source, s.k_periodes), ("1", "RESEAU", 1))
+        self.assertIn("K_SITE_INSTABLE", s.indicateurs)
+        self.assertEqual(s.kwh, D("1180") * K)
+        # trois périodes à ±10 % de leur médiane → K site
+        s = a.estimer(site11(k_paires=[(1150, 1100), (1100, 1000), (1120, 1050)], mesure=1180,
+                             factures=[(1150, 30)]), K, D("1"), P)
+        self.assertEqual((s.k_source, s.k_periodes), ("SITE", 3))
+        self.assertAlmostEqual(float(s.k_utilise), 1.066667, places=6)
 
     def test_T3_sur_mesure_k_plancher_reseau(self):
         s = a.estimer(site11(k_paires=[(1100, 1400)], mesure=1300, factures=[(1100, 30)]), K, D("1"), P)
@@ -172,13 +179,24 @@ class V11Tests(SimpleTestCase):
 
     def test_T5_sous_mesure_un_mois(self):
         s = a.estimer(site11(k_paires=[(1500, 1200)], mesure=1250, factures=[(1500, 30)]), K, D("1"), P)
-        self.assertEqual(s.kwh, D("1562.500000"))
+        self.assertEqual(s.kwh, D("1250") * K)                           # une période : K réseau (A4.2)
         self.assertIn("METER_UNDER", s.indicateurs)
         self.assertNotIn("METER_UNDER_PERSISTENT", s.indicateurs)
 
-    def test_cas_3_k_site_plafonne(self):
+    def test_cas_3_k_brut_au_dessus_du_plafond_passe_a_l_historique(self):
+        # A4.1 : K brut 1,32 > 1,25 → la mesure n'est pas utilisée, étape 2 sur l'historique, K_CAP
         s = a.estimer(site11(k_paires=[(1320, 1000)], mesure=D("1979.93"), factures=[(1900, 30)]), K, D("1"), P)
-        self.assertAlmostEqual(float(s.kwh), 2474.91, places=2)
+        self.assertEqual((s.etape, s.kwh, s.k_brut), ("2a", D("1900"), D("1.320000")))
+        self.assertIn("K_CAP", s.indicateurs)
+        self.assertIsNone(s.k_utilise)
+        # sans historique : étape 4
+        s = a.estimer(site11(k_paires=[(1320, 1000)], mesure=2000, loads=[("PWC", 1000)]), K, D("1"), P)
+        self.assertEqual(s.etape, "4")
+        self.assertIn("K_CAP", s.indicateurs)
+
+    def test_k_site_disperse_reste_au_k_reseau(self):
+        d = a.k_site_detail([(D("1250"), D("1000")), (D("1000"), D("1000")), (D("1100"), D("1000"))], K, P)
+        self.assertEqual((d["source"], d["k"], d["brut"], d["instable"]), ("RESEAU", K, D("1.100000"), True))
 
     def test_k_site_ignore_rapports_aberrants_et_petites_energies(self):
         self.assertEqual(a.k_site([(D("3000"), D("1000")), (D("90"), D("50"))], K, P), (K, "RESEAU", 0))
@@ -221,3 +239,51 @@ class V11Tests(SimpleTestCase):
         self.assertEqual(t[("PWC", "T1")], (D("0.9722"), 30))
         self.assertNotIn(("PWC", "T2"), t)                                 # < 30 sites
         self.assertEqual(t[("PWC", None)][1], 35)
+
+
+class CorrectionsNote2212Tests(SimpleTestCase):
+    """Note Energy Desk « Corrections à apporter » du 22/12/2026 : A2, A3, A5."""
+
+    def test_A2_facture_suspecte_exclue_de_l_historique(self):
+        factures = [(D("150000"), 30), (D("2700"), 30), (D("2650"), 31), (D("2750"), 30)]
+        self.assertEqual(a.factures_suspectes(factures, P), {0})
+        s = a.estimer(site11(factures=[(c, j) for c, j in factures]), K, D("1"), P)
+        self.assertEqual(s.etape, "2b")
+        self.assertIn("FACTURE_SUSPECTE", s.indicateurs)
+        self.assertAlmostEqual(float(s.kwh), (90 + 2650 / 31 + 2750 / 30) / 3 * 30, places=3)
+
+    def test_A2_histo_outlier_en_alerte_puis_en_rejet(self):
+        # historique régulier de 12 000 kWh : R = médiane = 12 000, pas d'outlier
+        s = a.estimer(site11(factures=[(12000, 30)] * 3, loads=[("PWC", 1000)]), K, D("1"), P)
+        self.assertNotIn("HISTO_OUTLIER", s.indicateurs)
+        self.assertEqual(s.reference_outlier_kwh, D("12000"))           # R = max(médiane ; théorique)
+        # facture récente de 4 000 kWh sur 3 jours (pas suspecte en kWh) : H ≈ 14 000 kWh, R = 1 000 kWh
+        e = site11(factures=[(4000, 3)] + [(1000, 30)] * 5, loads=[("PWC", 100)])
+        s = a.estimer(e, K, D("1"), P)
+        self.assertNotIn("FACTURE_SUSPECTE", s.indicateurs)
+        self.assertIn("HISTO_OUTLIER", s.indicateurs)
+        self.assertEqual(s.etape, "2b")                                  # mode ALERTE par défaut
+        s = a.estimer(e, K, D("1"), {**P, "HISTO_OUTLIER_MODE": "REJET"})
+        self.assertEqual((s.etape, s.source_theorique), ("4", "PWC"))   # étape suivante de la cascade
+
+    def test_A3_s_mediane_et_brut_hors_bornes(self):
+        sites = [(D("102"), [D("100")] * 3)] * 119 + [(D("900"), [D("100")] * 3)]
+        d = a.calibrer_s_detail(sites, P)
+        self.assertEqual((d["s"], d["brut"], d["n"], d["hors_bornes"]), (D("1.020000"), D("1.020000"), 120, False))
+        d = a.calibrer_s_detail([(D("125"), [D("100")] * 3)] * 120, P)
+        self.assertEqual((d["s"], d["brut"], d["hors_bornes"]), (D("1.100000"), D("1.250000"), True))
+
+    def test_A5_f_du_site_prioritaire_et_borne(self):
+        # 3 factures de 600 kWh sur 30 j face à 1 000 W × 24 × 30 = 720 kWh → F site 0,8333
+        e = site11(loads=[("PWC", 1000)], typo="T")
+        e.factures = []
+        s = a.estimer(e, K, D("1"), P)
+        self.assertEqual(s.theo.f_origine, "DEFAUT")
+        f = a.facteur_f_site([(D("600"), 30)] * 3, D("1000"), P)
+        self.assertEqual((f["f"], f["n"]), (D("0.8333"), 3))
+        t = a.theorique(None, [("PWC", D("1000"))], None, "T", {}, 30, P, factures=[(D("600"), 30)] * 3)
+        self.assertEqual((t.f, t.f_origine), (D("0.8333"), "SITE"))
+        self.assertAlmostEqual(float(t.kwh), 600, places=1)
+        # hors bornes (F brut 3,0) ou moins de 3 périodes : F réseau
+        self.assertIsNone(a.facteur_f_site([(D("2160"), 30)] * 3, D("1000"), P)["f"])
+        self.assertIsNone(a.facteur_f_site([(D("600"), 30)] * 2, D("1000"), P)["f"])

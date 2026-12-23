@@ -60,6 +60,9 @@ def _reset_and_launch(year: int, month: int, user):
         batch.count_histo = 0
         batch.count_nc = 0
         batch.count_hors_scope = 0
+        batch.s_brut, batch.s_periode, batch.s_hors_bornes = None, "", False
+        batch.s_valide_par = batch.s_valide_le = None
+        batch.rapport, batch.lance_auto, batch.alerte_envoyee_le = {}, False, None
         batch.created_by = user
         batch.save()
 
@@ -292,6 +295,26 @@ class EstimationBatchViewSet(
             },
         })
 
+
+    @action(detail=True, methods=["post"], url_path="valider-s")
+    def valider_s(self, request, pk=None):
+        """A3 : un S brut hors [0,90 ; 1,10] est validé par l'Energy Desk (rôle ESCO NRJ Desk) ou un admin."""
+        batch = self.get_object()
+        u = request.user
+        if not (getattr(u, "role", "") == "admin" or u.is_superuser or getattr(u, "role_esco", "") in ("NRJ_DESK", "ADMIN")):
+            return Response({"detail": "Validation réservée à l'Energy Desk (NRJ Desk) ou à un administrateur."},
+                            status=status.HTTP_403_FORBIDDEN)
+        if not batch.s_hors_bornes:
+            return Response({"detail": "Le coefficient S de ce lot est dans ses bornes : rien à valider."},
+                            status=status.HTTP_409_CONFLICT)
+        if batch.s_valide_le:
+            return Response({"detail": "Coefficient S déjà validé."}, status=status.HTTP_409_CONFLICT)
+        batch.s_valide_par, batch.s_valide_le = u, timezone.now()
+        rapport = dict(batch.rapport or {})
+        rapport.setdefault("s", {})["valide"] = True
+        batch.rapport = rapport
+        batch.save(update_fields=["s_valide_par", "s_valide_le", "rapport"])
+        return Response(EstimationBatchSerializer(batch).data)
 
     @action(methods=["get"], detail=True, url_path="controle")
     def controle(self, request, pk=None):
