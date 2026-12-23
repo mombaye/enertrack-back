@@ -1109,6 +1109,8 @@ class CphFilePlaquesView(APIView):
             start, end = _parse_period(request.query_params)
         except ValueError as e:
             return Response({"detail": str(e)}, status=400)
+        if (end - start).days + 1 > E.MAX_PERIOD_DAYS:   # limite de l'écran CPH inchangée (Suivi Conso va jusqu'à 366 j)
+            return Response({"detail": f"Période limitée à {E.MAX_PERIOD_DAYS} jours."}, status=400)
         sites_par_plaque: dict[str, set] = defaultdict(set)
         for lab, sid in FuelGenset.objects.filter(actif=True).exclude(plaque_normalisee="").values_list("plaque_normalisee", "site_id"):
             sites_par_plaque[lab].add(sid.upper())

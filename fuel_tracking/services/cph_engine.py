@@ -58,7 +58,8 @@ AC_REFERENCE_LOOKBACK_DAYS = 60          # historique indoor avant le début de 
 AC_REFERENCE_MIN_DAYS = 5                # jours de référence minimum pour la médiane
 POWER_CAP_RATIO = Decimal("1.05")        # refus au-delà de 105 % × kVA × cos φ
 EXTRAPOLATION_BELOW = Decimal("0.5")     # charge < 50 % : estimation mathématique
-MAX_PERIOD_DAYS = 92
+MAX_PERIOD_DAYS = 92                     # écran Contrôle CPH (détail jour par jour)
+MAX_PERIOD_DAYS_CONSO = 366              # Suivis Consommations : simulation sur toute période (23/12/2026)
 
 # Sources runtime (priorité stricte, instruction §4)
 RT_DSE = "DSE"

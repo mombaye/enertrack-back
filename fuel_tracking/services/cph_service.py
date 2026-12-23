@@ -380,25 +380,36 @@ def load_observations(site_ids: list[str], start: date, end: date) -> dict[str, 
     return out
 
 
+SITES_PAR_PAQUET = 150   # période longue : faits chargés par paquets de sites (mémoire bornée, résultat identique)
+
+
 def compute_period(start: date, end: date, country: str | None = None, site_ids: list[str] | None = None,
-                   zone: str | None = None, include_out_of_scope: bool = True) -> list[dict]:
-    """include_out_of_scope=False : sites avec GE seulement (calculs qui n'utilisent que la conso estimée)."""
+                   zone: str | None = None, include_out_of_scope: bool = True, max_jours: int | None = None,
+                   sans_detail: bool = False) -> list[dict]:
+    """include_out_of_scope=False : sites avec GE seulement (calculs qui n'utilisent que la conso estimée).
+    max_jours : limite de durée (défaut : écran Contrôle CPH). sans_detail : retire le jour par jour au fil du calcul."""
     if end < start:
         raise ValueError("La date de fin précède la date de début.")
-    if (end - start).days + 1 > E.MAX_PERIOD_DAYS:
-        raise ValueError(f"Période limitée à {E.MAX_PERIOD_DAYS} jours.")
+    limite = max_jours or E.MAX_PERIOD_DAYS
+    if (end - start).days + 1 > limite:
+        raise ValueError(f"Période limitée à {limite} jours.")
     from fuel_tracking.services.site_referential import in_referential, referential_upper_ids
 
     # Tous les sites restent affichés ; ceux absents de Gestion des sites sont signalés (hors_referentiel).
     ref = referential_upper_ids()
     contexts = load_contexts(country=country, site_ids=site_ids, zone=zone)
-    facts = load_facts(contexts, start, end)
-    observations = load_observations([c.site_id for c in contexts], start, end)
     es = engine_settings()
-    rows = [
-        E.compute_site_period(ctx, facts.get(ctx.site_id, {}), start, end, observations.get(ctx.site_id, []), es)
-        for ctx in contexts
-    ]
+    rows = []
+    for i in range(0, len(contexts), SITES_PAR_PAQUET):   # chaque site est calculé seul : le découpage ne change rien au résultat
+        paquet = contexts[i:i + SITES_PAR_PAQUET]
+        facts = load_facts(paquet, start, end)
+        observations = load_observations([c.site_id for c in paquet], start, end)
+        for ctx in paquet:
+            r = E.compute_site_period(ctx, facts.get(ctx.site_id, {}), start, end, observations.get(ctx.site_id, []), es)
+            if sans_detail:
+                r.pop("daily", None)
+            rows.append(r)
+        del facts, observations
     # Tout le parc apparaît : les sites sans GE confirmé sont listés hors calcul, avec leur motif.
     from fuel_tracking.models import FuelSiteInventory
 
@@ -462,7 +473,8 @@ def compute_period_summary(start: date, end: date, country: str | None = None, z
         rows = None
     if rows is not None:
         return rows
-    rows = [{k: v for k, v in r.items() if k != "daily"} for r in compute_period(start, end, country=country, zone=zone)]
+    rows = [{k: v for k, v in r.items() if k != "daily"}
+            for r in compute_period(start, end, country=country, zone=zone, max_jours=E.MAX_PERIOD_DAYS_CONSO, sans_detail=True)]
     try:
         cache.set(key, rows, CACHE_TTL_SECONDS)
     except Exception:

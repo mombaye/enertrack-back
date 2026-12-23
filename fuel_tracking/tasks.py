@@ -424,3 +424,14 @@ def validation_conso_v12_run(self, mois: str, username: str = "", sites=None):
         except Exception:
             pass
     return {"run_id": run.pk, "duree_s": run.duree_s}
+
+
+@shared_task(name="fuel_tracking.simulation_conso_periode", soft_time_limit=40 * 60, time_limit=45 * 60)
+def simulation_conso_periode(date_debut: str, date_fin: str, params: dict):
+    """Suivis Consommations, période de plus de 92 jours (simulation, 23/12/2026) : calcul hors du serveur web,
+    résultat rangé dans le cache de l'écran. Lecture seule sur les sources."""
+    from datetime import date
+
+    from fuel_tracking.views_comparison import calculer_et_mettre_en_cache
+
+    calculer_et_mettre_en_cache(date.fromisoformat(date_debut), date.fromisoformat(date_fin), params)

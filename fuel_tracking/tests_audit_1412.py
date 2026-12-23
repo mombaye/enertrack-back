@@ -27,7 +27,7 @@ class ParametresInvalidesTests(TestCase):
         self.addCleanup(cache.clear)   # verrous posés par les tests : ne jamais les laisser aux suites suivantes
 
     def test_periode_trop_longue_400(self):
-        r = client().get("/api/fuel-tracking/consommations/", {"date_debut": "2026-01-01", "date_fin": "2026-12-31"})
+        r = client().get("/api/fuel-tracking/consommations/", {"date_debut": "2025-01-01", "date_fin": "2026-03-31"})   # > 366 j (limite 92 j levée le 23/12/2026)
         self.assertEqual(r.status_code, 400)
         self.assertIn("jours", r.json()["detail"])
 

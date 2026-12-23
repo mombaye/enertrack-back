@@ -27,8 +27,8 @@ def _period(p):
             raise ValueError("date_fin est antérieure à date_debut.")
         from fuel_tracking.services import cph_engine as E
 
-        if (d_to - d_from).days + 1 > E.MAX_PERIOD_DAYS:   # 14/12/2026 : 400 au lieu d'une 500 dans le calcul CPH
-            raise ValueError(f"Période limitée à {E.MAX_PERIOD_DAYS} jours.")
+        if (d_to - d_from).days + 1 > E.MAX_PERIOD_DAYS_CONSO:   # 23/12/2026 : simulation sur toute période, 12 mois au plus
+            raise ValueError(f"Période limitée à {E.MAX_PERIOD_DAYS_CONSO} jours.")
         return d_from, d_to, False
     dflt = previous_month_period()   # mois N-1 (16/12/2026)
     if dflt is None:
@@ -47,7 +47,10 @@ class ConsommationsView(APIView):
             return Response({"detail": str(e)}, status=400)
         if d_from is None:
             return Response({"detail": "Aucun bilan de stock calculé : lancez le calcul des bilans.", "rows": [], "total": 0, "periode": None}, status=200)
-        data = _cached_build(d_from, d_to, p)
+        try:
+            data = _cached_build(d_from, d_to, p)
+        except CalculEnCours as e:
+            return Response(e.reponse(), status=202)
         rows = data.pop("rows")
         cf = CF.parse(p.get(CF.PARAM))
         if cf:   # filtres de colonnes « comme Excel » : sur les valeurs affichées, avant pagination
@@ -106,7 +109,13 @@ class ConsommationsExportView(APIView):
             return Response({"detail": str(e)}, status=400)
         if d_from is None:
             return Response({"detail": "Aucun bilan de stock calculé."}, status=404)
-        name, content, n = C.export_csv(kind, d_from, d_to, request.query_params)
+        pre = None
+        if kind != "rapport_imports" and (d_to - d_from).days + 1 > JOURS_CALCUL_DIRECT:   # période longue : résultat de la simulation
+            try:
+                pre = _cached_build(d_from, d_to, request.query_params)
+            except CalculEnCours as e:
+                return Response(e.reponse(), status=409)
+        name, content, n = C.export_csv(kind, d_from, d_to, request.query_params, data=pre)
         r = HttpResponse(content, content_type="text/csv; charset=utf-8")
         r["Content-Disposition"] = f'attachment; filename="{name}"'
         r["X-Row-Count"] = str(n)
@@ -300,27 +309,80 @@ class ConsommationsValeursView(APIView):
             return Response({"detail": str(e)}, status=400)
         if d_from is None:
             return Response({"colonne": col, "valeurs": []})
-        rows = _cached_build(d_from, d_to, p)["rows"]
+        try:
+            rows = _cached_build(d_from, d_to, p)["rows"]
+        except CalculEnCours:
+            return Response({"colonne": col, "valeurs": [], "calcul_en_cours": True})
         idx = _cached_index(d_from, d_to, p, rows)
         return Response({"colonne": col, "valeurs": CF.distinct(idx, CF.parse(p.get(CF.PARAM)), [r["site_id"] for r in rows], col)})
 
 
-def _cached_build(d_from, d_to, p):
-    """Résultat du calcul de l'écran mis en cache (6 h, clé = période + filtres + version des données) : changer de page ou
-    revenir sur l'écran ne recalcule plus tout. Jamais servi périmé : tout nouveau calcul ou import change la version."""
-    import copy
+JOURS_CALCUL_DIRECT = 92   # au-delà : calcul en tâche de fond (le serveur web coupe une requête à 180 s)
+
+
+class CalculEnCours(Exception):
+    """Période longue en cours de calcul en tâche de fond : l'écran réessaie quelques secondes plus tard."""
+
+    def __init__(self, d_from, d_to):
+        super().__init__("calcul en cours")
+        self.d_from, self.d_to = d_from, d_to
+
+    def reponse(self) -> dict:
+        jours = (self.d_to - self.d_from).days + 1
+        return {"calcul_en_cours": True, "rows": [], "total": 0, "periode": None,
+                "detail": (f"Simulation sur {jours} jours ({self.d_from:%d/%m/%Y} → {self.d_to:%d/%m/%Y}) en cours de calcul : "
+                           "l'écran se met à jour tout seul dès qu'elle est prête (quelques minutes au plus).")}
+
+
+def _build_params(p) -> dict:
+    return {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne", "seuil", "seuil_target", "seuil_mensuel")}
+
+
+def _build_key(d_from, d_to, params: dict) -> str:
     import hashlib
     import json
 
+    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version()], default=str)
+    return "fuel-conso-build-v11:" + hashlib.sha1(raw.encode()).hexdigest()
+
+
+def calculer_et_mettre_en_cache(d_from, d_to, params: dict) -> None:
+    """Tâche de fond (fuel_tracking.simulation_conso_periode) : même calcul que l'écran, rangé sous la même clé."""
     from django.core.cache import cache
 
-    params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne", "seuil", "seuil_target", "seuil_mensuel")}
-    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version()], default=str)
-    key = "fuel-conso-build-v11:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = _build_key(d_from, d_to, params)
+    try:
+        cache.set(key, C.build(d_from, d_to, params), BUILD_TTL)
+    finally:
+        cache.delete(key + ":en-cours")
+
+
+def _cached_build(d_from, d_to, p):
+    """Résultat du calcul de l'écran mis en cache (6 h, clé = période + filtres + version des données) : changer de page ou
+    revenir sur l'écran ne recalcule plus tout. Jamais servi périmé : tout nouveau calcul ou import change la version.
+    Période de plus de JOURS_CALCUL_DIRECT jours absente du cache : calcul lancé en tâche de fond → CalculEnCours."""
+    import copy
+
+    from django.core.cache import cache
+
+    params = _build_params(p)
+    key = _build_key(d_from, d_to, params)
     try:   # 14/12/2026 : Redis indisponible → calcul direct, l'écran ne tombe pas en 500
         data = cache.get(key)
+        cache_ok = True
     except Exception:
-        data = None
+        data, cache_ok = None, False
+    if data is None and cache_ok and (d_to - d_from).days + 1 > JOURS_CALCUL_DIRECT:
+        try:
+            lance = cache.add(key + ":en-cours", 1, 45 * 60)   # une seule tâche par période et filtres
+            if lance:
+                from fuel_tracking.tasks import simulation_conso_periode
+
+                simulation_conso_periode.delay(d_from.isoformat(), d_to.isoformat(), params)
+        except Exception:
+            cache.delete(key + ":en-cours")
+            raise
+        raise CalculEnCours(d_from, d_to)
     if data is None:
         data = C.build(d_from, d_to, params)
         try:
@@ -355,7 +417,10 @@ class ConsommationsSitesBoostesView(APIView):
         from fuel_tracking.services.sites_boostes import vue
 
         base = {"date_debut": d_from.isoformat(), "date_fin": d_to.isoformat()}
-        rows = [r for r in _cached_build(d_from, d_to, base)["rows"] if r.get("boost")]
+        try:
+            rows = [r for r in _cached_build(d_from, d_to, base)["rows"] if r.get("boost")]
+        except CalculEnCours as e:
+            return Response(e.reponse(), status=202)
         return Response(vue(S.enriched_copy(rows) if rows else [], d_from, d_to))
 
 
@@ -407,7 +472,10 @@ class BilanMoisView(APIView):
         except Exception:  # noqa: BLE001
             hit = None
         if hit is None:
-            rows = _cached_build(d_from, d_to, q)["rows"]
+            try:
+                rows = _cached_build(d_from, d_to, q)["rows"]
+            except CalculEnCours as e:
+                return Response({**e.reponse(), "calcule": False}, status=202)
             hit = BM.bilan(S.enriched_copy(rows))
             try:
                 cache.set(key, hit, 600)

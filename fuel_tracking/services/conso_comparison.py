@@ -799,7 +799,8 @@ def _flat(r: dict) -> dict:
     }
 
 
-def export_csv(kind: str, d_from: date, d_to: date, params) -> tuple[str, str, int]:
+def export_csv(kind: str, d_from: date, d_to: date, params, data: dict | None = None) -> tuple[str, str, int]:
+    """data : résultat déjà calculé de l'écran (période longue en cache) ; sinon calcul direct."""
     label = f"{d_from:%Y-%m-%d}_{d_to:%Y-%m-%d}"
     if kind == "rapport_imports":
         from fuel_tracking.models import FuelImportBatch as B
@@ -811,7 +812,7 @@ def export_csv(kind: str, d_from: date, d_to: date, params) -> tuple[str, str, i
                   "Lignes avec alerte": b.rows_warning, "Lignes rejetées": b.rows_rejected, "Doublons": b.rows_duplicate, "Statut": b.status, "Motif / message": b.status_message,
                   "Version de règle": b.mapping_version} for b in B.objects.select_related("received_by").order_by("-received_at")[:500]]
         return "rapport_imports.csv", _csv(cols, lines), len(lines)
-    data = build(d_from, d_to, params, with_cph_quality=False)
+    data = data if data is not None else build(d_from, d_to, params, with_cph_quality=False)
     rows = data["rows"]
     if kind == "anomalies_fuel":
         lines = [_flat(r) for r in rows if r["stock"]["statut"] in (NON_CALCULABLE, VARIATION_CALCULEE)]
