@@ -99,7 +99,7 @@ class UtilisateursView(APIView):
     def get(self, request):
         from django.contrib.auth import get_user_model
 
-        return Response([{"id": u.pk, "nom": u.get_full_name() or u.username, "role": u.role}
+        return Response([{"id": u.pk, "nom": u.get_full_name() or u.username, "role": u.role, "role_esco": u.role_esco}
                          for u in get_user_model().objects.filter(is_active=True).order_by("first_name", "username")])
 
 
@@ -123,3 +123,13 @@ class SourcesView(APIView):
         from esco.services.sources import page_sources
 
         return Response(page_sources())
+
+
+class RolesView(APIView):
+    """Matrice des droits ESCO (maquette) et nombre d'utilisateurs par rôle."""
+    permission_classes = [PeutLire]
+
+    def get(self, request):
+        from esco.droits import matrice_publique
+
+        return Response(matrice_publique())

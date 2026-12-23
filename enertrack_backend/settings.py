@@ -313,6 +313,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'esco.pilotage_nuit',
         'schedule': crontab(hour=5, minute=20),
     },
+    # Alerte mail quotidienne par responsable (23/12/2026), jours ouvrés, après les tickets de la nuit
+    'esco-alertes-mail': {
+        'task': 'esco.alertes_mail',
+        'schedule': crontab(hour=7, minute=30, day_of_week='mon-fri'),
+    },
     'core-referentiel-sites-daily': {
         'task': 'core.sync_referentiel_sites',
         'schedule': crontab(hour=6, minute=5),

@@ -240,3 +240,87 @@ class SourcesTests(Base):
     def test_role_bo_refuse(self):
         self.c.force_authenticate(self.bo)
         self.assertEqual(self.c.get("/api/esco/sources/").status_code, 403)
+
+
+class RolesEscoTests(TestCase):
+    def test_matrice_maquette(self):
+        from esco import droits as D
+
+        self.assertEqual(D.niveau("CERTIFICATION", "FACTURATION"), "VALIDATION")
+        self.assertIsNone(D.niveau("CERTIFICATION", "FINANCIER"))
+        self.assertTrue(D.peut("GRID_MANAGER", "ENERGIE", "EDITION"))
+        self.assertFalse(D.peut("NRJ_DESK", "ENERGIE", "VALIDATION"))
+        self.assertFalse(D.peut("", "PILOTAGE", "LECTURE"))
+        self.assertEqual(D.niveau("ADMIN", "ADMIN"), "EDITION")
+
+    def test_api_roles_et_utilisateur(self):
+        U = get_user_model()
+        a = U.objects.create_user(username="a", email="a@t.sn", password="x", role="analyst", role_esco="GRID_MANAGER")
+        U.objects.create_user(username="b", email="b@t.sn", password="x", role="analyst")
+        c = APIClient()
+        c.force_authenticate(a)
+        d = c.get("/api/esco/roles/").json()
+        gm = next(r for r in d["roles"] if r["cle"] == "GRID_MANAGER")
+        self.assertEqual(gm["nb_utilisateurs"], 1)
+        self.assertEqual(gm["droits"]["ENERGIE"], "VALIDATION")
+        self.assertEqual(d["nb_sans_role"], 1)
+        self.assertFalse(d["applique_aux_ecrans"])
+
+
+class TicketsMvp1Tests(Base):
+    def test_non_parvenue(self):
+        from esco.services.tickets_mvp1 import anomalies_non_parvenues
+        from pilotage_grid.models import PilotageDataset
+
+        PilotageDataset.objects.create(key="sites", version=1, is_active=True, checksum="c", data={
+            "sites": [["DKR_0001", "Un"], ["DKR_0002", "Deux"], ["SANS_ID_1", ""]],
+            "gp": [["2026-09-01", "00", [0, 0], [50000, 70000]], ["2026-12-10", "33", [100, 100], [0, 0]],
+                   ["2026-01-01", "00", [0], [9000]]]})
+        a = anomalies_non_parvenues(date(2026, 12, 23))
+        self.assertEqual(set(a), {"DKR_0001"})       # facture récente et « sans Site_ID » ignorés
+        self.assertEqual(a["DKR_0001"]["montant_en_jeu"], 120000)
+        self.assertEqual(a["DKR_0001"]["site"], self.site)
+        self.assertEqual(a["DKR_0001"]["responsable_role"], Ticket.Role.NRJ_DESK)
+
+    def test_penalites_seuil(self):
+        from esco.services.tickets_mvp1 import anomalies_penalites
+
+        inv = self.facture("C1", "130000", "F1")
+        ms = inv.months.get()
+        ms.montant_cosinus_phi, ms.penalite_abonnement_calculee = Decimal("7000"), Decimal("1000")
+        ms.save()
+        cos, pui = anomalies_penalites()
+        self.assertEqual(cos["DKR_0001"]["montant_en_jeu"], Decimal("7000"))
+        self.assertEqual(cos["DKR_0001"]["responsable_role"], Ticket.Role.OM)
+        self.assertEqual(pui, {})                      # 1 000 F < 5 000 F
+
+    def test_source_absente_ne_ferme_rien(self):
+        from esco.services.tickets_mvp1 import generer_tickets_mvp1
+
+        t = Ticket.objects.create(source=Ticket.Source.NON_PARVENUE, cle_source="DKR_0001", site_code="DKR_0001",
+                                  probleme="x", responsable_role=Ticket.Role.NRJ_DESK)
+        r = generer_tickets_mvp1(date(2026, 12, 23))
+        self.assertIn("ignoree", r["non_parvenues"])   # jeu « sites » non importé
+        t.refresh_from_db()
+        self.assertEqual(t.statut, Ticket.Statut.OUVERT)
+
+
+class AlertesMailTests(TestCase):
+    def test_un_mail_par_responsable(self):
+        from django.core import mail
+        from esco.services.alertes import envoyer_alertes
+
+        U = get_user_model()
+        gm = U.objects.create_user(username="g", email="g@t.sn", password="x", role="analyst", role_esco="GRID_MANAGER")
+        U.objects.create_user(username="s", email="s@t.sn", password="x", role="analyst")   # sans rôle ESCO : rien
+        U.objects.create_user(username="o", email="o@t.sn", password="x", role="analyst", role_esco="OM")  # aucun ticket
+        Ticket.objects.create(source=Ticket.Source.TARIF_OPTIMISABLE, cle_source="contrat:1", site_code="DKR_1",
+                              probleme="Contrat optimisable", responsable_role=Ticket.Role.GRID_MANAGER,
+                              montant_en_jeu=Decimal("80000"), echeance=date(2020, 1, 1))
+        Ticket.objects.create(source=Ticket.Source.MARGE_NOK, cle_source="k", site_code="DKR_2", probleme="Marge",
+                              responsable_role=Ticket.Role.GRID_MANAGER, statut=Ticket.Statut.CLOS)
+        r = envoyer_alertes()
+        self.assertEqual((r["envoyes"], r["sans_ticket"]), (1, 1))
+        self.assertEqual(mail.outbox[0].to, [gm.email])
+        self.assertIn("1 en retard", mail.outbox[0].subject)
+        self.assertIn("EN RETARD", mail.outbox[0].body)

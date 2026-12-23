@@ -26,7 +26,10 @@ CERTIF_FENETRE_JOURS = 180   # factures dont la période se termine dans les 6 d
 
 
 def _delai(source: str) -> int:
-    return int(getattr(settings, "ESCO_TICKET_DELAIS_JOURS", {}).get(source, DELAIS_DEFAUT.get(source, 15)))
+    from esco.services.tickets_mvp1 import DELAIS_MVP1
+
+    defaut = DELAIS_DEFAUT.get(source, DELAIS_MVP1.get(source, 15))
+    return int(getattr(settings, "ESCO_TICKET_DELAIS_JOURS", {}).get(source, defaut))
 
 
 def _f(v):
@@ -195,11 +198,14 @@ def certification_encore_en_anomalie(cles: list[str]) -> set[str]:
 
 
 def generer_tickets(aujourd_hui: date | None = None) -> dict:
-    """Passe complète sur les deux sources pilotes (tâche de nuit, après le recalcul de la marge)."""
+    """Passe complète (tâche de nuit, après le recalcul de la marge) : sources pilotes + sources du 23/12/2026."""
+    from esco.services.tickets_mvp1 import generer_tickets_mvp1
+
     return {
         "marge": synchroniser_source(Ticket.Source.MARGE_NOK, anomalies_marge(_mois_evalues()), marge_encore_nok, aujourd_hui),
         "certification": synchroniser_source(Ticket.Source.CERTIFICATION, anomalies_certification(aujourd_hui),
                                              certification_encore_en_anomalie, aujourd_hui),
+        **generer_tickets_mvp1(aujourd_hui),
     }
 
 

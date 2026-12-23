@@ -104,7 +104,7 @@ def bloc_tickets(annee: int) -> dict:
     return {
         "en_jeu": {"montant": _f(ouverts.aggregate(m=Sum("montant_en_jeu"))["m"]), "nb": ouverts.count(),
                    "nb_en_retard": en_retard, "par_source": par_source,
-                   "note": "Somme des tickets ouverts : perte de marge du mois (sites NOK) + TTC des factures en anomalie."},
+                   "note": "Somme des tickets ouverts, toutes sources (montant propre à chaque source ; tickets non chiffrés exclus)."},
         "recupere": ({"disponible": True, "montant": _f(g["gain"]), "nb_tickets": g["n"], "annee": annee}
                      if g["n"] else _nd(f"Aucun gain validé sur un ticket clos en {annee}.")),
         "nb_clos_annee": g["total"],

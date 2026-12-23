@@ -14,6 +14,13 @@ class Ticket(models.Model):
     class Source(models.TextChoices):
         MARGE_NOK = "MARGE_NOK", "Marge GRID négative"
         CERTIFICATION = "CERTIFICATION", "Facture en anomalie (certification)"
+        # Sources ajoutées le 23/12/2026 (retours CG, validées par le user)
+        NON_PARVENUE = "NON_PARVENUE", "Facture non parvenue"
+        PENALITE_COSPHI = "PENALITE_COSPHI", "Pénalité cos φ"
+        PENALITE_PUISSANCE = "PENALITE_PUISSANCE", "Pénalité de puissance"
+        TARIF_OPTIMISABLE = "TARIF_OPTIMISABLE", "Tarif / puissance optimisable"
+        FUEL_RUPTURE = "FUEL_RUPTURE", "Carburant : rupture imminente"
+        FUEL_NON_CERTIFIE = "FUEL_NON_CERTIFIE", "Carburant : conso non certifiée"
 
     class Role(models.TextChoices):   # rôles métier de la maquette (matrice des rôles en MVP1)
         DIRECTION = "DIRECTION", "Direction"

@@ -33,6 +33,18 @@ class CustomUser(AbstractUser):
         ('DIRECTION', 'Direction'),
     )
     role_fuel = models.CharField(max_length=20, choices=FUEL_ROLE_CHOICES, blank=True, default='')
+    # Rôle ESCO (matrice de la maquette, validée le 23/12/2026) : sert d'abord à attribuer tickets et alertes mail ;
+    # le blocage des écrans viendra page par page. Vide = pas de rôle ESCO (aucun droit modifié). Voir esco/droits.py.
+    ESCO_ROLE_CHOICES = (
+        ('DIRECTION', 'Direction'),
+        ('CERTIFICATION', 'Certification'),
+        ('NRJ_DESK', 'NRJ Desk'),
+        ('GRID_MANAGER', 'Grid Manager'),
+        ('OM', 'O&M'),
+        ('CARBURANT', 'Carburant'),
+        ('ADMIN', 'Admin plateforme'),
+    )
+    role_esco = models.CharField(max_length=20, choices=ESCO_ROLE_CHOICES, blank=True, default='')
     pays = models.CharField(max_length=3, choices=COUNTRY_CHOICES, default='sen')
 
     def __str__(self):

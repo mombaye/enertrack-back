@@ -35,3 +35,13 @@ def pilotage_nuit():
     r = pilotage_esco_nuit()
     logger.info("Pilotage ESCO nuit : %s", r)
     return r
+
+
+@shared_task(name="esco.alertes_mail")
+def alertes_mail():
+    """Mail quotidien par responsable (après la génération des tickets de la nuit)."""
+    from esco.services.alertes import envoyer_alertes
+
+    r = envoyer_alertes()
+    logger.info("Pilotage ESCO alertes mail : %s", r)
+    return r
