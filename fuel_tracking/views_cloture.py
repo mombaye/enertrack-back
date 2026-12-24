@@ -91,8 +91,11 @@ class ChaineComptableView(APIView):
         ok, motif = CC.mois_calculable(mois)
         r.update(calculable=ok, motif=motif, gele=CL.mois_gele(mois), premier_mois=CC.premier_mois(),
                  peut_recalculer=CL.peut_envoyer(request.user))
-        if request.query_params.get("lignes") == "0":
+        q = request.query_params.get("lignes")
+        if q == "0":
             r.pop("lignes", None)
+        elif q == "a_commenter":   # régularisations > 50 L : commentaire obligatoire avant l'envoi
+            r["lignes"] = [x for x in r["lignes"] if x.get("commentaire_obligatoire")]
         return Response(r)
 
 
@@ -150,9 +153,13 @@ class BilansTerrainView(APIView):
         st = request.query_params.get("statut")
         lignes = [CT.ligne(b, request.user) for b in qs]
         if st:
-            lignes = [x for x in lignes if x["statut"] == st]
+            lignes = [x for x in lignes if x["statut"] in st.split(",")]
+        try:
+            limite = max(1, min(int(request.query_params.get("limite") or 200), 1000))
+        except ValueError:
+            limite = 200
         return Response({"mois": mois, "compteurs": CT.compteurs(mois), "peut_valider": CT.peut_valider(request.user),
-                         "libelles": CT.LIBELLES, "bilans": lignes})
+                         "libelles": CT.LIBELLES, "total": len(lignes), "bilans": lignes[:limite]})
 
 
 class BilanTerrainDecisionView(APIView):
