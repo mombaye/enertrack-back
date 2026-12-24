@@ -4,7 +4,7 @@
 |------------------------------|---------|------------------------------------------------------------------------------------|
 | Fuel Manager                 | oui     | demandes de qualification, validation Ops des commandes, pertes non saisies par lui |
 | Energy Desk Manager local    | oui     | puissance GE, modèles par plaque, certification manuelle, validations de quantités, |
-|                              |         | référentiel GE, rapprochement des commandes, gel J+3                                |
+|                              |         | référentiel GE, rapprochement des commandes, gel J+5                                |
 | Support régional Energy Desk | oui     | aucune écriture sur les quantités ni sur les validations                            |
 | O&M                          | oui     | justification des écarts de commande                                                |
 | Direction                    | oui     | aucune                                                                              |

@@ -582,6 +582,9 @@ FUEL_ESTIME_TOLERANCE_L = float(os.getenv("FUEL_ESTIME_TOLERANCE_L", "50"))
 # par le Fuel Manager ; vide = valeur du stock et coût des commandes affichés « n.d. ».
 FUEL_PRIX_LITRE_FCFA = os.getenv("FUEL_PRIX_LITRE_FCFA", "636")
 # Clôture carburant (vue Direction) : destinataires du mail « Envoyer à la Finance », séparés par des virgules (réglé par l'IT dans .env).
+# Gel de l'envoi Finance (addendum v1.2.1 § 15.2 E1, décision du 23/12/2026) : la clôture du mois N est envoyée APRÈS
+# J + FUEL_GEL_FINANCE_JOURS (J = dernier jour du mois), pour que les relevés de J+1 à J+5 puissent fermer les bilans.
+FUEL_GEL_FINANCE_JOURS = int(os.getenv("FUEL_GEL_FINANCE_JOURS", "5"))
 FUEL_FINANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_FINANCE_DESTINATAIRES", "").split(",") if a.strip()]
 # A8 : destinataires du rapport et des alertes du batch d'estimation grid (en plus des rôles ESCO NRJ Desk / Grid Manager)
 GRID_ESTIMATION_DESTINATAIRES = [a.strip() for a in os.getenv("GRID_ESTIMATION_DESTINATAIRES", "").split(",") if a.strip()]

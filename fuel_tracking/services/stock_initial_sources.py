@@ -1147,7 +1147,11 @@ def fm_final_readings(rows: list[dict], lines: dict) -> dict:
       - tickets ENOC créés dans la fenêtre FUEL_PARAM_END_WINDOW autour du dernier jour du mois, TOUS statuts (validée, terminée,
         rejetée) et TOUS types (Carte Total, Camion, Ponction) ;
       - par site, le DERNIER jour (date de création) qui a un ticket ; plusieurs tickets ce jour-là : niveaux et quantités additionnés ;
-      - stock de fin = niveau après ; s'il vaut 0 (ou est vide) : niveau avant + quantité approuvée (vides comptés 0).
+      - stock de fin = niveau après ; s'il vaut 0 (ou est vide) : niveau avant + quantité approuvée.
+    Addendum v1.2.1 § 3.2 et § 15.2 E7 (23/12/2026), qui prévaut : un niveau avant vide n'est JAMAIS lu comme 0 (0 L sans
+    hauteur en cm = non saisi, comme _level_ok). Le jour est refusé comme borne — et on passe à la donnée suivante de la
+    fenêtre — si ni le niveau avant ni le niveau après n'est saisi, ou si le niveau après est égal à la quantité livrée alors
+    que le niveau avant est vide. Les jours refusés sont rendus sous la clé « _refus » (site → motif).
     Seulement pour les lignes au relevé de fin automatique (R-08, mois sans fichier de clôture). Renvoie site → relevé « fm »."""
     from django.utils import timezone
 
@@ -1163,25 +1167,42 @@ def fm_final_readings(rows: list[dict], lines: dict) -> dict:
     jours: dict = {}
     for m in (EQ.objects.filter(site_id_resolved__in=list(cibles), requested_at__gte=lo, requested_at__lt=hi)
               .values("id", "site_id_resolved", "enoc_reference", "type_family", "raw_status", "requested_at", "actual_operation_at",
-                      "approved_quantity_l", "actual_quantity_l", "tank_level_before_l", "tank_level_after_l")):
+                      "approved_quantity_l", "actual_quantity_l", "tank_level_before_l", "tank_level_after_l",
+                      "tank_level_before_cm")):
         sid, d = m["site_id_resolved"], timezone.localtime(m["requested_at"], tz).date()
         D = cibles[sid]
         if D + timedelta(days=a) <= d <= D + timedelta(days=b):
             jours.setdefault(sid, {}).setdefault(d, []).append(m)
-    out = {}
+    out: dict = {}
+    refus: dict = {}
+
+    def avant_saisi(m) -> bool:
+        v, cm = m["tank_level_before_l"], m.get("tank_level_before_cm")
+        return v is not None and (float(v) > 0 or (cm is not None and float(cm) > 0))
+
     for sid, par in jours.items():
         d = max(par)
         ms = sorted(par[d], key=lambda m: m["requested_at"])
         som = lambda k: sum(float(m[k] or 0) for m in ms)  # noqa: E731
-        avant, appr, apres = som("tank_level_before_l"), som("approved_quantity_l"), som("tank_level_after_l")
+        appr, apres = som("approved_quantity_l"), som("tank_level_after_l")
+        avant_ok = any(avant_saisi(m) for m in ms)
+        avant = sum(float(m["tank_level_before_l"]) for m in ms if avant_saisi(m)) if avant_ok else None
+        if apres > 0 and not avant_ok and abs(apres - appr) < 0.5:
+            refus[sid] = f"ticket du {d:%d/%m/%Y} refusé : niveau après égal à la quantité livrée, niveau avant vide"
+            continue
+        if apres <= 0 and not avant_ok:
+            refus[sid] = f"ticket du {d:%d/%m/%Y} refusé : ni niveau avant ni niveau après saisi"
+            continue
         out[sid] = {"type": "fm", "jour": d, "heure": timezone.localtime(ms[-1]["requested_at"], tz).isoformat(timespec="minutes"),
-                    "litres": round(apres if apres != 0 else avant + appr, 3), "avant_l": avant, "approuve_l": appr, "apres_l": apres,
-                    "calcul": "niveau après" if apres != 0 else "niveau avant + quantité approuvée",
+                    "litres": round(apres if apres > 0 else avant + appr, 3), "avant_l": avant, "approuve_l": appr, "apres_l": apres,
+                    "calcul": "niveau après" if apres > 0 else "niveau avant + quantité approuvée",
                     "ref": ", ".join(m["enoc_reference"] or "?" for m in ms), "famille": ms[-1]["type_family"],
                     "mouvements": [{"id": m["id"], "ref": m["enoc_reference"], "famille": m["type_family"], "statut": m["raw_status"],
                                     "approuve_l": float(m["approved_quantity_l"] or 0),
                                     "quantite_l": float(m["actual_quantity_l"] if m["actual_quantity_l"] is not None
                                                         else m["approved_quantity_l"] or 0)} for m in ms]}
+    if refus:
+        out["_refus"] = refus
     return out
 
 
@@ -1196,6 +1217,7 @@ def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, 
     from fuel_tracking.services import releves_terrain_enoc as TE
 
     fm_all = fm_final_readings(rows, lines) if enoc_methode_fm() else {}
+    fm_refus = fm_all.pop("_refus", {})
     for r in rows:
         if not _final_auto(r, lines):
             continue
@@ -1217,6 +1239,9 @@ def app_final_dates(rows: list[dict], lines: dict, guards: dict, refuels: dict, 
         d0 = _day(st.get("date_initial"))
         fm = (fm_all or {}).get(sid)
         st.pop("date_final_fm", None)
+        st.pop("ticket_fm_refuse", None)
+        if sid in fm_refus:
+            st["ticket_fm_refuse"] = fm_refus[sid]   # § 3.2 : on passe à la donnée suivante de la fenêtre
         st.pop("date_final_terrain_enoc", None)
         jt = (TE.jour_final(sid.upper(), D, terrain, d0, lambda v: stock_plausible(v, cap)[0])
               if terrain and TE.priorite_active() else None)

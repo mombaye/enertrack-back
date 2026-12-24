@@ -56,6 +56,19 @@ def mois_precedent(mois: str) -> str:
     return (d0 - timedelta(days=1)).strftime("%Y-%m")
 
 
+def jours_gel() -> int:
+    """Nombre de jours après la fin du mois avant l'envoi Finance (FUEL_GEL_FINANCE_JOURS, J+5 par défaut)."""
+    try:
+        return max(0, int(getattr(settings, "FUEL_GEL_FINANCE_JOURS", 5)))
+    except (TypeError, ValueError):
+        return 5
+
+
+def date_gel_finance(mois: str) -> date:
+    """date_gel_finance (addendum v1.2.1 E1) : J + FUEL_GEL_FINANCE_JOURS ; l'envoi est possible le lendemain."""
+    return bornes(mois)[1] + timedelta(days=jours_gel())
+
+
 def peut_envoyer(user) -> bool:
     return bool(user and (getattr(user, "role", None) == "admin" or getattr(user, "role_fuel", "") == "FUEL_MANAGER"
                           or getattr(user, "role_esco", "") == "CARBURANT"))
@@ -128,6 +141,8 @@ def etat(mois: str, user=None) -> dict:
     prix = prix_litre()
     return {
         "mois": mois, "gele": c is not None, "peut_envoyer": peut_envoyer(user),
+        "jours_gel": jours_gel(), "date_gel_finance": date_gel_finance(mois),
+        "envoi_possible_le": date_gel_finance(mois) + timedelta(days=1),
         "destinataires_configures": len(destinataires()), "prix_litre": prix,
         "envoi": None if c is None else {
             "par": _nom(c.envoye_par), "le": c.envoye_le, "sites_non_traites": c.sites_non_traites, "justification": c.justification or None,
@@ -147,6 +162,10 @@ def envoyer(mois: str, user, justification: str = "") -> dict:
     d0, d1 = bornes(mois)
     if d1 >= timezone.localdate():
         raise ClotureRefusee("Le mois n'est pas terminé : l'envoi à la Finance se fait après la fin du mois.")
+    gel = date_gel_finance(mois)
+    if gel >= timezone.localdate():
+        raise ClotureRefusee(f"Envoi à la Finance après J+{jours_gel()} : possible à partir du "
+                             f"{gel + timedelta(days=1):%d/%m/%Y} (relevés jusqu'au {gel:%d/%m/%Y} attendus).")
     if C.objects.filter(mois=mois).exists():
         raise ClotureRefusee("Ce mois a déjà été envoyé à la Finance : il est gelé.", 409)
     d = donnees_ecran(d0, d1)

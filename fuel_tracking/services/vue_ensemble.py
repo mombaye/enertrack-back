@@ -3,7 +3,7 @@ user du 17/12/2026 : structure et libellés de la maquette, valeurs calculées p
 tableau (mêmes chiffres que la synthèse et le tableau : aucune nouvelle règle de calcul).
 
   - bandeau de clôture (4 étapes) : relevés de fin, validation (certifiés / non certifiés), envoi Finance et export ERP (pas
-    encore de gel J+3 dans le programme : « à venir », jamais présentés comme faits) ;
+    encore de gel J+5 dans le programme : « à venir », jamais présentés comme faits) ;
   - 6 indicateurs avec un mini-historique de 6 mois (mois déjà calculés sans filtre ; mois jamais calculé = n.d.) ;
   - certification des sites, règle 1 de la spec (|théorique − variation| ≤ max(50 L ; 5 %)) = « Alerte App Fuel » du tableau ;
   - bilan matière (valeurs de la synthèse du mois) et qualité des données.
@@ -164,9 +164,15 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
         {"cle": "releves", "libelle": "J+1 · Relevés de stock", "detail": f"{releves} / {n} sites relevés", "etat": "fait" if n and releves == n else "en_cours"},
         {"cle": "validation", "libelle": "Validation Energy Desk",
          "detail": f"{len(cert)} certifiés auto · {len(nonc)} non certifiés", "etat": "en_cours"},
-        {"cle": "envoi", "libelle": "J+3 · Envoi Finance", "detail": "gel du mois non disponible (lot à venir)", "etat": "a_venir"},
+        {"cle": "envoi", "libelle": f"J+{_jours_gel()} · Envoi Finance", "detail": "gel du mois non disponible (lot à venir)", "etat": "a_venir"},
         {"cle": "erp", "libelle": "Export ERP", "detail": "stock valorisé : prix du litre non disponible", "etat": "a_venir"},
     ]
     return {"mois": mois, "periode": [d_from.isoformat(), d_to.isoformat()], "cloture": cloture, "indicateurs": indicateurs,
             "certification": certification, "bilan": bilan, "qualite": qualite,
             "sites_boostes": {"sites": len(rows) - n, "note": "Sites sans GE fixe boostés : hors de ces compteurs (addendum v1.1)."}}
+
+
+def _jours_gel() -> int:
+    from fuel_tracking.services.cloture_mois import jours_gel
+
+    return jours_gel()

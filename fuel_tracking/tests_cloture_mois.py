@@ -74,6 +74,22 @@ class ClotureTests(TestCase):
         self.assertEqual(len(mail.outbox), 0)
         self.assertTrue(C.objects.filter(mois="2026-11").exists())
 
+    def test_gel_j_plus_5_parametrable(self):
+        """Addendum v1.2.1 E1 : envoi Finance après J+5 (FUEL_GEL_FINANCE_JOURS), pas avant."""
+        from datetime import date
+
+        c, _ = client(username="ad", email="ad@ex.sn", role="admin")
+        e = c.get("/api/fuel-tracking/cloture/?mois=2026-11").json()
+        self.assertEqual((e["jours_gel"], e["date_gel_finance"], e["envoi_possible_le"]), (5, "2026-12-05", "2026-12-06"))
+        with mock.patch("fuel_tracking.services.cloture_mois.timezone.localdate", return_value=date(2026, 12, 5)):
+            r = c.post("/api/fuel-tracking/cloture/envoyer/", {"mois": "2026-11"}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("06/12/2026", r.json()["detail"] if "detail" in r.json() else str(r.json()))
+        with mock.patch("fuel_tracking.services.cloture_mois.timezone.localdate", return_value=date(2026, 12, 6)):
+            self.assertEqual(c.post("/api/fuel-tracking/cloture/envoyer/", {"mois": "2026-11"}, format="json").status_code, 200)
+        with override_settings(FUEL_GEL_FINANCE_JOURS=3):
+            self.assertEqual(CL.date_gel_finance("2026-12"), date(2027, 1, 3))
+
     def test_mois_en_cours_refuse(self):
         c, _ = client(username="ad", email="ad@ex.sn", role="admin")
         from django.utils import timezone

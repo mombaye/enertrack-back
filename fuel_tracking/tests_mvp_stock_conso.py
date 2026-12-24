@@ -1335,8 +1335,8 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
     @override_settings(FUEL_PARAM_END_WINDOW=(-15, 5))
     def test_methode_fuel_manager_stock_de_fin(self):
         """16/12/2026 — algorithme du Fuel Manager (Export ENOC v16122026 v2, onglet TCD) : dernier jour de ticket ENOC créé dans la
-        fenêtre (tous statuts et types, tickets du jour additionnés) ; niveau après, sinon niveau avant + quantité approuvée (0 L
-        avant accepté) ; il passe devant un relevé plus proche du 30/11. Les tickets du jour sont ajoutés aux entrées."""
+        fenêtre (tous statuts et types, tickets du jour additionnés) ; niveau après, sinon niveau avant + quantité approuvée (niveau
+        avant vide jamais lu comme 0 : addendum v1.2.1 E7) ; il passe devant un relevé plus proche du 30/11. Les tickets du jour sont ajoutés aux entrées."""
         from datetime import date
 
         from fuel_tracking.services import stock_initial_sources as S
@@ -1353,13 +1353,23 @@ class StockInitialSourcesTests(OutputAppFuelImportTests):
         rv = r["ravitaillement"]
         self.assertEqual(sorted(c["delta_l"] for c in rv["corrections_refueling"]), [50.0, 100.0])   # tickets du 03/12 ajoutés
         self.assertTrue(r["stock"]["date_final_fm"])
-        # cuve vide déclarée (0 L avant) + approuvé : accepté
+        # addendum v1.2.1 § 3.2 (E7) : niveau avant 0 L sans hauteur = non saisi, jamais lu comme 0 ; aucun niveau saisi →
+        # ticket refusé comme borne, on passe à la donnée suivante (avant le 23/12 : 0 + 200 = 200 L retenus)
         from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
 
         EQ.objects.filter(enoc_reference__in=["FUEL-FM2", "FUEL-FM3"]).delete()
         self._ticket(5, datetime(2026, 11, 28, 8), avant=0, appr=200)
-        f = self._nov_final()["stock_final_sources"]
-        self.assertEqual((f["date"], f["retenue_l"]), ("2026-11-28", 200.0))
+        r = self._nov_final(guard_days=[(date(2026, 11, 30), 510)])
+        f = r["stock_final_sources"]
+        self.assertEqual((f["date"], f["retenue_l"]), ("2026-11-30", 510.0))
+        self.assertIn("ni niveau avant ni niveau après", r["stock"]["ticket_fm_refuse"])
+        # niveau après égal à la quantité livrée, niveau avant vide : refusé (cas des 200 sites du constat du 22/12)
+        EQ.objects.filter(enoc_reference="FUEL-FM5").delete()
+        self._ticket(7, datetime(2026, 11, 28, 8), appr=200, apres=200)
+        r = self._nov_final(guard_days=[(date(2026, 11, 30), 510)])
+        self.assertEqual(r["stock_final_sources"]["retenue_l"], 510.0)
+        self.assertIn("égal à la quantité livrée", r["stock"]["ticket_fm_refuse"])
+        EQ.objects.filter(enoc_reference="FUEL-FM7").delete()
         # niveau après mesuré : retenu ; livraison du jour (Carte Total, non comptée) ajoutée pour sa quantité réelle
         self._ticket(6, datetime(2026, 11, 29, 8), avant=100, appr=300, apres=390, done=True, qte=290)
         r = self._nov_final()
