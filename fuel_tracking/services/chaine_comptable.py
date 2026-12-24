@@ -359,7 +359,7 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
             obj.confiance = x.get("confiance") or ""
             obj.detail = {k: x.get(k) for k in ("phrase", "motif_regularisation", "stock_recalcule_prec_l", "jours_report",
                                                  "methode_estimation", "alertes", "verdicts", "commentaire_obligatoire",
-                                                 "certification", "pertes_ids")}
+                                                 "certification", "pertes_ids", "passage")}
             obj.save()
 
 
@@ -391,6 +391,7 @@ def resume(mois: str, lignes: list[dict] | None = None) -> dict:
                   and abs(x["stock_debut_l"] - figes[x["site_id"]]) > 0.5]
     non_calc = [x["site_id"] for x in lignes if x.get("conso_declaree_l") is None and x.get("statut_stock") != cs.PAS_DE_BILAN]
     sans_commentaire = [x["site_id"] for x in lignes if x.get("commentaire_obligatoire") and not (x.get("commentaire_regularisation") or "").strip()]
+    cumul = cumul_depuis_demarrage(mois, lignes)
     cumul_ecart = round(sum((x.get("stock_debut_l") or 0) + (x.get("livraisons_l") or 0) + (x.get("rajouts_retraits_l") or 0)
                             - (x.get("pertes_l") or 0) - (x.get("pertes_regularisees_l") or 0) - (x.get("conso_declaree_l") or 0)
                             - (x.get("stock_fin_l") or 0) for x in lignes if x.get("conso_declaree_l") is not None), 1)
@@ -407,13 +408,34 @@ def resume(mois: str, lignes: list[dict] | None = None) -> dict:
         "controles": {
             "bouclage_ligne": {"ok": not bouclage, "sites": bouclage[:50], "nb": len(bouclage)},
             "continuite": {"ok": not continuite, "sites": continuite[:50], "nb": len(continuite)},
-            "cumul": {"ok": abs(cumul_ecart) <= 0.5, "ecart_l": cumul_ecart},
+            "cumul": {"ok": abs(cumul_ecart) <= 0.5 and abs(cumul["ecart_l"]) <= 0.5, "ecart_l": cumul_ecart, **cumul},
             "non_calculables": {"nb": len(non_calc), "sites": non_calc[:50]},
             "commentaires_manquants": {"ok": not sans_commentaire, "sites": sans_commentaire[:50], "nb": len(sans_commentaire)},
         },
-        "bloquant": bool(bouclage or continuite or sans_commentaire or abs(cumul_ecart) > 0.5),
+        "bloquant": bool(bouclage or continuite or sans_commentaire or abs(cumul_ecart) > 0.5 or abs(cumul["ecart_l"]) > 0.5),
         "lignes": lignes,
     }
+
+
+def cumul_depuis_demarrage(mois: str, lignes: list[dict]) -> dict:
+    """§ 8.3-3 : depuis le démarrage, Σ conso déclarée = SF_c(démarrage) + Σ entrées − Σ pertes − SF_c(N), sur les sites
+    calculés ce mois-ci. L'écart avec la part mesurée (bilans fermés) vient des bornes encore estimées : affiché."""
+    from fuel_tracking.models import LigneFinanceSite as L, StockComptableFige as Fig
+
+    sites = {x["site_id"] for x in lignes if x.get("conso_declaree_l") is not None and x.get("statut_stock") != cs.PAS_DE_BILAN}
+    dem = mois_demarrage()
+    if not sites or not dem:
+        return {"declare_l": 0.0, "attendu_l": 0.0, "ecart_l": 0.0, "mesure_l": 0.0, "estime_l": 0.0}
+    sf0 = sum(float(v) for v in Fig.objects.filter(mois=dem, site_id__in=sites).values_list("stock_fin_l", flat=True))
+    hist = [_ligne_db(o) for o in L.objects.filter(mois__lt=mois, mois__gt=dem, site_id__in=sites)]
+    tout = hist + [x for x in lignes if x["site_id"] in sites]
+    g = lambda x, k: x.get(k) or 0  # noqa: E731
+    decl = sum(g(x, "conso_declaree_l") for x in tout)
+    att = sf0 + sum(g(x, "livraisons_l") + g(x, "rajouts_retraits_l") - g(x, "pertes_l") - g(x, "pertes_regularisees_l") for x in tout) \
+        - sum(g(x, "stock_fin_l") for x in lignes if x["site_id"] in sites)
+    mes = sum(((x.get("passage") or {}).get("mesure_l") or 0) for x in tout)
+    return {"declare_l": round(decl, 1), "attendu_l": round(att, 1), "ecart_l": round(decl - att, 1), "mesure_l": round(mes, 1),
+            "estime_l": round(decl - mes, 1)}
 
 
 def figer(mois: str, user=None) -> None:

@@ -168,14 +168,18 @@ def envoyer(mois: str, user, justification: str = "") -> dict:
                              f"{gel + timedelta(days=1):%d/%m/%Y} (relevés jusqu'au {gel:%d/%m/%Y} attendus).")
     if C.objects.filter(mois=mois).exists():
         raise ClotureRefusee("Ce mois a déjà été envoyé à la Finance : il est gelé.", 409)
+    chaine = _chaine_finale(mois)
     d = donnees_ecran(d0, d1)
-    ecarts = ecarts_m1(mois, d["chiffres"])
+    if chaine is not None:
+        _chiffres_chaine(d["chiffres"], chaine)
+        ecarts = []   # continuité garantie par la chaîne comptable (SF_c figé, contrôle bloquant de continuité)
+    else:
+        ecarts = ecarts_m1(mois, d["chiffres"])
     justification = (justification or "").strip()
     if ecarts and not justification:
         raise ClotureRefusee("Les chiffres du mois précédent ont changé depuis leur envoi : justifiez l'écart avant d'envoyer.", 409,
                              ecarts_m1=ecarts)
     prix = prix_litre()
-    chaine = _chaine_finale(mois)
     with transaction.atomic():
         c = C.objects.create(mois=mois, envoye_par=user, chiffres=d["chiffres"], sites=d["sites"], sites_non_traites=d["sites_non_traites"],
                              justification=justification, ecarts_m1=ecarts, prix_litre=prix)
@@ -207,6 +211,27 @@ def _chaine_finale(mois: str) -> dict | None:
             f"cumul {k['cumul']['ecart_l']} L, commentaires de régularisation manquants {k['commentaires_manquants']['nb']} site(s).",
             409, controles=k)
     return r
+
+
+def _chiffres_chaine(chiffres: dict, r: dict) -> None:
+    """E4 : pour un mois de la chaîne comptable, la conso et le stock envoyés à la Finance sont ceux de la chaîne (somme des
+    lignes par site), plus le taux × jours de l'écran."""
+    from fuel_tracking.models import LigneFinanceSite as L
+
+    t = r["totaux"]
+    lib = lambda k: (chiffres.get(k) or {}).get("libelle") or dict(LIGNES_FINANCE).get(k)  # noqa: E731
+    for k, v, src in (("estimation_conso_mois_l", t["conso_declaree_l"], "chaîne comptable (addendum v1.2.1)"),
+                      ("estimation_stock_fin_l", t["stock_fin_l"], "SF_c(N)"),
+                      ("estimation_stock_fin_prec_l", t["stock_debut_l"], "SF_c(N−1) figé"),
+                      ("estimation_livraison_l", t["livraisons_l"], "livraisons datées du mois (R2)")):
+        chiffres[k] = {"libelle": lib(k), "valeur": v, "source": src}
+    prec = L.objects.filter(mois=mois_precedent(r["mois"]))
+    if prec.exists():
+        chiffres["estimation_conso_prec_l"] = {"libelle": lib("estimation_conso_prec_l"), "source": "chaîne comptable N−1",
+                                               "valeur": round(sum(float(v or 0) for v in prec.values_list("conso_declaree_l", flat=True)), 1)}
+    chiffres["chaine_comptable"] = {"libelle": "Chaîne comptable", "valeur": None, "totaux": t,
+                                    "controles": {k: {"ok": v.get("ok"), "nb": v.get("nb")} for k, v in r["controles"].items()},
+                                    "certification": r.get("certification"), "periodes_ouvertes": r.get("periodes_ouvertes")}
 
 
 def _envoyer_mail(c) -> None:
@@ -282,7 +307,60 @@ def fichier_finance(c) -> tuple[str, bytes]:
              ["Site", "Nom", "Zone", "Stock fin (L)", "Variation de stock (L)", "Certification", "Valeur certifiée (L)"],
              [[s.get("site_id"), s.get("site_name"), s.get("zone"), s.get("stock_fin_l"), s.get("variation_l"), s.get("certification"),
                s.get("valeur_certifiee_l")] for s in c.sites])
+    _feuilles_chaine(wb, entete, c.mois)
     return f"cloture_carburant_{c.mois}_finance.xlsx", _octets(wb)
+
+
+COLONNES_FINANCE = [  # § 8.1 : une ligne par site et par mois
+    ("site_id", "Site"), ("site_name", "Nom"), ("region", "Région"), ("stock_debut_l", "Stock au 1er jour (L)"),
+    ("livraisons_l", "Livraisons du mois civil (L)"), ("rajouts_retraits_l", "Rajouts / retraits (L)"),
+    ("pertes_l", "Vols / vidanges qualifiés (L)"), ("conso_courante_l", "Conso courante (L)"),
+    ("regularisation_cloture_l", "Régularisation clôture N−1 (L)"), ("pertes_regularisees_l", "Pertes régularisées N−1 (L)"),
+    ("reclassement_l", "Reclassement (L)"), ("conso_declaree_l", "Conso déclarée (L)"), ("stock_fin_l", "Stock au dernier jour (L)"),
+    ("libelle_statut", "Statut du stock au dernier jour"), ("confiance", "Confiance"), ("verdicts", "Verdict des bilans mesurés"),
+    ("pertes_sites_solaires_l", "Pertes sites pur solaire (L)"), ("bouclage_l", "Bouclage (L)"),
+    ("commentaire_regularisation", "Commentaire de régularisation"), ("phrase", "Calcul du stock au dernier jour"),
+]
+
+
+def _cellule(x: dict, k: str):
+    v = x.get(k)
+    if k == "verdicts":
+        return " ; ".join(f"{b['debut']} → {b['fin'] or 'ouvert'} : {b['statut']}" for b in (v or [])) or None
+    return v
+
+
+def _feuilles_chaine(wb, entete, mois: str) -> None:
+    """Export Finance par site (§ 8.1) et tableau de passage (§ 8.2), si le mois est dans la chaîne comptable."""
+    from fuel_tracking.services import chaine_comptable as CC
+
+    r = CC.resume(mois)
+    if not r["lignes"]:
+        return
+    lignes = sorted(r["lignes"], key=lambda x: x["site_id"])
+    _feuille(wb.create_sheet("Export Finance par site"), entete, [lib for _, lib in COLONNES_FINANCE],
+             [[_cellule(x, k) for k, _ in COLONNES_FINANCE] for x in lignes]
+             + [["Total", None, None] + [r["totaux"].get(k) if k in r["totaux"] else None for k, _ in COLONNES_FINANCE[3:]]])
+    _feuille(wb.create_sheet("Tableau de passage"), entete,
+             ["Site", "Part mesurée (bilans, R5) (L)", "Part estimée (projection, reprise N−1) (L)", "Régularisation N−1 (L)",
+              "Reclassement (L)", "Conso déclarée (L)", "Bilans mesurés concernés"],
+             [[x["site_id"], p.get("mesure_l"), p.get("estime_l"), p.get("regularisation_l"), p.get("reclassement_l"),
+               p.get("conso_declaree_l"), " ; ".join(f"{b['debut']} → {b['fin']} ({b['statut']}) : {b['part_l']} L" for b in p.get("bilans", []))]
+              for x in lignes for p in [x.get("passage") or {}]])
+    k = r["controles"]
+    ws = wb.create_sheet("Contrôles")
+    _feuille(ws, entete, ["Contrôle (§ 8.3)", "Résultat", "Détail"], [
+        ["Bouclage de chaque ligne", "OK" if k["bouclage_ligne"]["ok"] else "KO", f"{k['bouclage_ligne']['nb']} site(s) en écart"],
+        ["Continuité avec le stock figé N−1", "OK" if k["continuite"]["ok"] else "KO", f"{k['continuite']['nb']} site(s) en écart"],
+        ["Cumul depuis le démarrage", "OK" if k["cumul"]["ok"] else "KO",
+         f"déclaré {k['cumul'].get('declare_l')} L, attendu {k['cumul'].get('attendu_l')} L ; dont mesuré {k['cumul'].get('mesure_l')} L, "
+         f"estimé {k['cumul'].get('estime_l')} L"],
+        ["Commentaires de régularisation (> 50 L)", "OK" if k["commentaires_manquants"]["ok"] else "KO",
+         f"{k['commentaires_manquants']['nb']} manquant(s)"],
+        ["Sites non calculables", None, f"{k['non_calculables']['nb']} site(s)"],
+        ["Périodes ouvertes (estimé, non certifié)", None,
+         f"{r['periodes_ouvertes']['sites']} site(s), {r['periodes_ouvertes']['conso_estimee_non_certifiee_l']} L"],
+    ])
 
 
 def export_erp(mois: str, user) -> tuple[str, bytes]:
@@ -299,8 +377,16 @@ def export_erp(mois: str, user) -> tuple[str, bytes]:
     wb, entete = _classeur()
     ws = wb.active
     ws.title = "Stock valorisé"
+    from fuel_tracking.models import LigneFinanceSite as L
+
+    lf = list(L.objects.filter(mois=mois, fige=True).order_by("site_id"))
+    if lf:   # chaîne comptable : stock au dernier jour = SF_c(N) figé (addendum v1.2.1)
+        sites = [{"site_id": o.site_id, "site_name": o.site_name, "zone": o.region,
+                  "stock_fin_l": None if o.stock_fin_l is None else float(o.stock_fin_l), "certification": o.libelle_statut} for o in lf]
+    else:
+        sites = c.sites
     lignes = []
-    for s in c.sites:
+    for s in sites:
         st = s.get("stock_fin_l")
         lignes.append([mois, s.get("site_id"), s.get("site_name"), s.get("zone"), st, prix,
                        None if st is None or prix is None else round(float(st) * prix), s.get("certification")])

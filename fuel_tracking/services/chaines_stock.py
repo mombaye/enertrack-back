@@ -501,6 +501,20 @@ def stock_recalcule(j: date, bilans: Sequence[Bilan], ctx: Contexte, au: date | 
     return {"valeur_l": sf["valeur_l"], "motif": motif}
 
 
+def passage(j0: date, j: date, bilans: Sequence[Bilan], ctx: Contexte, courante: float | None, regul: float, preg: float) -> dict:
+    """§ 8.2 : d'où vient chaque litre déclaré. Part mesurée = Σ part_conso (R5) des bilans fermés sur ]J(N−1) ; J] ;
+    le reste de la conso courante est estimé (projection jusqu'à J, moins la projection de N−1 reprise)."""
+    parts = []
+    for b in bilans:
+        if b.ferme and b.variation_retenue_l is not None and b.debut.jour < j and b.fin.jour > j0:
+            parts.append({"debut": b.debut.jour.isoformat(), "fin": b.fin.jour.isoformat(), "statut": b.statut,
+                          "part_l": _r(b.part_conso(j0, j, ctx))})
+    mesure = sum(x["part_l"] for x in parts)
+    return {"bilans": parts, "mesure_l": _r(mesure), "estime_l": None if courante is None else _r(courante - mesure),
+            "regularisation_l": _r(regul), "reclassement_l": _r(-preg),
+            "conso_declaree_l": None if courante is None else _r(courante + regul - preg)}
+
+
 def ligne_finance(annee: int, mois: int, sf_prec: float, bilans: Sequence[Bilan], ctx: Contexte, au: date,
                   gel_prec: date | None = None, base_regul_prec: float | None = None,
                   transition: Transition | None = None, depart: Borne | None = None) -> dict:
@@ -545,7 +559,7 @@ def ligne_finance(annee: int, mois: int, sf_prec: float, bilans: Sequence[Bilan]
         "conso_declaree_l": _r(declaree), "stock_fin_l": _r(sfv), "statut_stock": sf["statut"],
         "libelle_statut": libelle_statut(sf), "jours_report": sf["jours"], "confiance": sf["confiance"],
         "methode_estimation": sf["methode"], "phrase": sf["phrase"], "alertes": sf["alertes"],
-        "bouclage_l": _r(bouclage), "verdicts": verdicts,
+        "bouclage_l": _r(bouclage), "verdicts": verdicts, "passage": passage(j0, j, bilans, ctx, courante, regul, preg),
         "commentaire_obligatoire": abs(regul) > SEUIL_COMMENTAIRE_REGUL_L or preg > SEUIL_COMMENTAIRE_REGUL_L,
     }
 

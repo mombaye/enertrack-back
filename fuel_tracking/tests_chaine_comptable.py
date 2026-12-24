@@ -236,3 +236,50 @@ class CertificationUniqueTests(TestCase):
         fin = cs.Borne(D(2026, 12, 31), 380, cs.GARDIENNAGE, conversion_incertaine=True)
         b = cs.bilan_mesure(debut, fin, cs.Contexte(mouvements=[cs.Mouvement(D(2026, 12, 10), 400)], th=lambda _d: 20.0))
         self.assertEqual(b.statut, cs.A_VALIDER_RESERVE)
+
+
+@override_settings(FUEL_FINANCE_DESTINATAIRES=["fin@ex.sn"], EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+class ExportFinanceTests(TestCase):
+    def test_export_par_site_passage_et_chiffres_de_la_chaine(self):
+        import io
+
+        from openpyxl import load_workbook
+
+        demarrage()
+        _, u = admin()
+        with Sources({"SIM_01": [rel(D(2026, 12, 31), 380)]}, {"SIM_01": [liv(D(2026, 12, 10))]}):
+            envoyer("2026-12", u, D(2027, 1, 6))
+        c = C.objects.get(mois="2026-12")
+        self.assertEqual(c.chiffres["estimation_conso_mois_l"]["valeur"], 620)          # E4 : conso de la chaîne
+        self.assertEqual(c.chiffres["estimation_stock_fin_l"]["valeur"], 380)
+        self.assertTrue(c.chiffres["chaine_comptable"]["controles"]["cumul"]["ok"])
+        wb = load_workbook(io.BytesIO(CL.fichier_finance(c)[1]))
+        self.assertIn("Export Finance par site", wb.sheetnames)
+        ws = wb["Export Finance par site"]
+        vals = [[x.value for x in r] for r in ws.iter_rows()]
+        i = next(n for n, r in enumerate(vals) if r and r[0] == "SIM_01")
+        hdr = vals[i - 1]
+        self.assertEqual(vals[i][hdr.index("Conso déclarée (L)")], 620)
+        self.assertEqual(vals[i][hdr.index("Bouclage (L)")], 0)
+        p = [[x.value for x in r] for r in wb["Tableau de passage"].iter_rows()]
+        ligne = next(r for r in p if r and r[0] == "SIM_01")
+        self.assertEqual(ligne[1:3], [620, 0])                                           # tout mesuré, rien d'estimé
+        self.assertIn("Contrôles", wb.sheetnames)
+        erp = load_workbook(io.BytesIO(CL.export_erp("2026-12", u)[1])).active
+        self.assertIn(380, [r[4].value for r in erp.iter_rows()])
+
+
+class CommandeTests(TestCase):
+    def test_commande_a_blanc(self):
+        import io
+
+        from django.core.management import call_command
+
+        demarrage()
+        out = io.StringIO()
+        with Sources({"SIM_01": [rel(D(2026, 12, 31), 380)]}, {"SIM_01": [liv(D(2026, 12, 10))]}), \
+                mock.patch("fuel_tracking.services.chaine_comptable.timezone.localdate", return_value=D(2027, 1, 5)):
+            call_command("calculer_chaine_comptable", "--mois", "2026-12", "--dry-run", "--detail", "3", stdout=out)
+        self.assertIn("620,0 L", out.getvalue())
+        self.assertIn("possible (contrôles OK)", out.getvalue())
+        self.assertFalse(L.objects.exists())
