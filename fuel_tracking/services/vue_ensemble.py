@@ -117,6 +117,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
         "mesure_theorique_pct": meme.get("variation_pct_theorique"), "vol_probable_l": val("vol_probable_l"),
         "livraisons_l": liv, "stock_fin_l": val("estimation_stock_fin_l"),
     }
+    chaine_fin = (synth.get("estimation_stock_fin_l") or {}).get("chaine")
     mois = d_to.strftime("%Y-%m")
     hist = _historique(mois, courant, enregistrer)
     prec = lambda k: hist[k][-2]["valeur"]  # noqa: E731
@@ -126,7 +127,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
          "sites": tot.get("sites_theorique"), "ecart_mois_precedent": diff("conso_theorique_l"),
          "definition": "Σ CPH × temps de marche GE retenu, sites avec une conso théorique."},
         {"cle": "conso_variation_l", "libelle": "Conso par variation de stock", "valeur": courant["conso_variation_l"], "unite": "L",
-         "sites": tot.get("sites_variation"), "ecart_mois_precedent": diff("conso_variation_l"),
+         "sites": tot.get("sites_variation"), "ecart_mois_precedent": diff("conso_variation_l"), "chaine": "terrain",
          "definition": "Σ (stock début + livré + autres mouvements − pertes − stock fin) entre les dates de relevés."},
         {"cle": "mesure_theorique_pct", "libelle": "Mesuré / théorique, même périmètre", "valeur": courant["mesure_theorique_pct"], "unite": "%",
          "sites": meme.get("sites"), "ecart_l": (None if meme.get("delta_l") is None else meme.get("delta_l")),
@@ -136,9 +137,10 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
          "definition": "Σ quantités volées déclarées dans ENOC (avant qualification par le validateur : addendum v1.1, lot P à venir)."},
         {"cle": "livraisons_l", "libelle": "Livraisons de la période", "valeur": courant["livraisons_l"], "unite": "L",
          "sites": sites_liv, "definition": "EYDON + cartes TOTAL + ajouts (ponctions reçues), ENOC."},
-        {"cle": "stock_fin_l", "libelle": f"Stock estimé fin de mois", "valeur": courant["stock_fin_l"], "unite": "L",
-         "precedent": val("estimation_stock_fin_prec_l"),
-         "definition": "Σ « Estimation Qté laissée au dernier jour du mois » (bloc ESTIMATION STOCK FUEL)."},
+        {"cle": "stock_fin_l", "libelle": "Stock comptable fin de mois" if chaine_fin == "comptable" else "Stock estimé fin de mois",
+         "valeur": courant["stock_fin_l"], "unite": "L", "precedent": val("estimation_stock_fin_prec_l"), "chaine": chaine_fin,
+         "definition": ("Σ stock comptable au dernier jour du mois (chaîne comptable, même chiffre que l'export Finance)."
+                        if chaine_fin == "comptable" else "Σ « Estimation Qté laissée au dernier jour du mois » (bloc ESTIMATION STOCK FUEL).")},
     ]
     for i in indicateurs:
         i["historique"] = hist[i["cle"]]
@@ -159,7 +161,9 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
             {"cle": "conso_releves_l", "libelle": "Consommé (variation, sites complets)", "signe": "=", "valeur": val("conso_releves_l"), "total": True},
             {"cle": "check_l", "libelle": "Écart résiduel (CHECK)", "signe": "", "valeur": val("check_l"), "controle": True},
         ],
-        "note": ("Commandes Aktivco du mois suivant (et non livrées) : non disponibles. Les vols et vidanges ENOC sont encore déduits "
+        "chaine": "terrain",
+        "note": ("Chaîne terrain : stocks aux dates des relevés, pas au 1er ni au dernier jour du mois (ceux-là sont dans les lignes "
+                 "Finance, chaîne comptable). Commandes Aktivco du mois suivant (et non livrées) : non disponibles. Les vols et vidanges ENOC sont encore déduits "
                  "tels quels : l'addendum v1.1 les remplacera par les pertes qualifiées par le validateur et l'écart non expliqué (lot P)."),
     }
 

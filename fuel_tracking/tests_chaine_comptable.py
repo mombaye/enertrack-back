@@ -296,3 +296,40 @@ class SansCuveAvecStockTests(TestCase):
         self.assertEqual((ls["DBL_1480"]["stock_debut_l"], ls["DBL_1480"]["conso_declaree_l"]), (200, 50))
         self.assertEqual(ls["SOL_02"]["statut_stock"], cs.PAS_DE_BILAN)
         self.assertTrue(r["controles"]["continuite"]["ok"])
+
+
+class ChiffreUniqueTests(TestCase):
+    """§ 15.5 / T20 : stock et conso de l'écran = chaîne comptable (même chiffre que l'export Finance)."""
+
+    def kp(self):
+        v = lambda x: {"libelle": "l", "valeur": x, "detail": {"source": "écran"}}  # noqa: E731
+        return {"estimation_stock_fin_l": v(220658), "estimation_stock_fin_prec_l": v(191549), "estimation_conso_mois_l": v(103584),
+                "estimation_conso_prec_l": v(99000), "estimation_livraison_l": v(50000), "savings_l": v(-4584), "nb_jours": v(30)}
+
+    def test_novembre_stock_fige_215457(self):
+        demarrage(site="A", ck=600, cm=215000)
+        demarrage(site="B", ck=500, cm=457)
+        kp = CC.aligner_lignes_finance(self.kp(), D(2026, 11, 1), D(2026, 11, 30))
+        self.assertEqual((kp["estimation_stock_fin_l"]["valeur"], kp["estimation_stock_fin_l"]["chaine"]), (215457.0, "comptable"))
+        self.assertEqual(kp["estimation_conso_mois_l"]["valeur"], 103584)          # conso de novembre : inchangée (non importée)
+        self.assertEqual(kp["estimation_stock_fin_l"]["detail"]["composantes"][1]["valeur"], 220658)
+        # période qui n'est pas un mois entier : rien ne change
+        self.assertEqual(CC.aligner_lignes_finance(self.kp(), D(2026, 11, 3), D(2026, 11, 30))["estimation_stock_fin_l"]["valeur"], 220658)
+
+    def test_decembre_lignes_finance_et_total_nd_si_site_manquant(self):
+        demarrage()
+        demarrage(site="SIM_02")
+        with Sources({"SIM_01": [rel(D(2026, 12, 31), 380)]}, {"SIM_01": [liv(D(2026, 12, 10))], "SIM_02": [liv(D(2026, 12, 12), 100)]},
+                     th={}):   # pas de conso théorique : SIM_02 (sans relevé) n'a pas de stock au dernier jour
+            CC.calculer_mois("2026-12", au=D(2027, 1, 5))
+        kp = CC.aligner_lignes_finance(self.kp(), D(2026, 12, 1), D(2026, 12, 31))
+        self.assertEqual(kp["estimation_stock_fin_prec_l"]["valeur"], 1200)        # 2 × 600 figés au 30/11
+        self.assertEqual(kp["estimation_livraison_l"]["valeur"], 500)
+        self.assertIsNone(kp["estimation_conso_mois_l"]["valeur"])                 # SIM_02 sans stock de fin : n.d., jamais partiel
+        self.assertIn("1 site(s) sans stock", kp["estimation_conso_mois_l"]["detail"]["source"])
+        self.assertIsNone(kp["savings_l"]["valeur"])
+        kp1 = CC.aligner_lignes_finance(self.kp(), D(2026, 12, 1), D(2026, 12, 31), {"SIM_01"})   # filtre de l'écran
+        self.assertEqual((kp1["estimation_conso_mois_l"]["valeur"], kp1["estimation_stock_fin_l"]["valeur"]), (620, 380))
+
+    def test_sans_demarrage_rien_ne_change(self):
+        self.assertEqual(CC.aligner_lignes_finance(self.kp(), D(2026, 12, 1), D(2026, 12, 31))["estimation_conso_mois_l"]["valeur"], 103584)

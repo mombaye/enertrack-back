@@ -482,3 +482,99 @@ def mois_ouvert() -> str | None:
     while C.objects.filter(mois=m).exists():
         m = _mois(*cs.mois_suivant(*_am(m)))
     return m
+
+
+# ─── Chiffre unique sur les écrans (addendum v1.2.1 § 15.5, T20) ──────────────────────────────────────────────────────
+
+def chiffres_ecran(mois: str, site_ids: set[str] | None = None) -> dict | None:
+    """Stock au 1er, livraisons, conso déclarée et stock au dernier jour du mois selon la chaîne comptable, pour remplacer
+    sur les écrans les estimations « taux × jours ». None si le mois est hors chaîne.
+
+    * mois de démarrage (novembre 2026) : seul le stock au dernier jour est connu (CM figé, 215 457 L) ;
+    * mois suivants : sommes des lignes Finance (provisoires, puis figées). Un total dont un site calculable n'a pas de valeur
+      est n.d. (jamais une somme partielle présentée comme complète) ; le nombre de sites manquants est donné.
+    `site_ids` : sites de l'écran quand un filtre est appliqué (None = tout le parc, comme l'export Finance)."""
+    from fuel_tracking.models import LigneFinanceSite as L, StockComptableFige as Fig
+
+    dem = mois_demarrage()
+    if not dem or mois < dem:
+        return None
+    filtre = (lambda qs: qs.filter(site_id__in=site_ids)) if site_ids is not None else (lambda qs: qs)  # noqa: E731
+    if mois == dem:
+        vals = list(filtre(Fig.objects.filter(mois=mois)).values_list("stock_fin_l", flat=True))
+        if not vals:
+            return None
+        return {"mois": mois, "demarrage": True, "sites": len(vals), "stock_fin_l": round(sum(float(v) for v in vals), 1),
+                "stock_debut_l": None, "livraisons_l": None, "conso_declaree_l": None, "conso_prec_l": None, "manquants": 0,
+                "gele": True, "source": f"clôture de {mois} importée (stock figé envoyé à la Finance)"}
+    lignes = list(filtre(L.objects.filter(mois=mois)).values_list("stock_debut_l", "livraisons_l", "conso_declaree_l", "stock_fin_l",
+                                                                  "statut_stock", "fige"))
+    if not lignes:
+        return None
+    calc = [x for x in lignes if x[4] != cs.PAS_DE_BILAN]
+    manquants = sum(1 for x in calc if x[2] is None or x[3] is None)
+    s = lambda i: round(sum(float(x[i] or 0) for x in lignes), 1)  # noqa: E731
+    prec = _mois(*cs.mois_precedent(*_am(mois)))
+    lp = list(filtre(L.objects.filter(mois=prec)).values_list("conso_declaree_l", flat=True))
+    return {"mois": mois, "demarrage": False, "sites": len(lignes), "manquants": manquants,
+            "stock_debut_l": s(0), "livraisons_l": s(1),
+            "conso_declaree_l": None if manquants else s(2), "stock_fin_l": None if manquants else s(3),
+            "conso_prec_l": round(sum(float(v) for v in lp), 1) if lp and all(v is not None for v in lp) else None,
+            "gele": all(x[5] for x in lignes),
+            "source": "chaîne comptable : lignes Finance du mois" + (" (figées, envoyées à la Finance)" if all(x[5] for x in lignes) else " (provisoires)")}
+
+
+def version_ecran() -> str:
+    """Change dès qu'une ligne Finance ou un stock figé change (clé du cache des totaux de l'écran)."""
+    from django.db.models import Count, Max
+
+    from fuel_tracking.models import LigneFinanceSite as L, StockComptableFige as Fig
+
+    a = L.objects.aggregate(n=Count("id"), m=Max("calcule_le"))
+    b = Fig.objects.aggregate(n=Count("id"), m=Max("fige_le"))
+    return f"{a['n']}-{a['m']}-{b['n']}-{b['m']}"
+
+
+def aligner_lignes_finance(kp: dict, d_from: date, d_to: date, site_ids: set[str] | None = None) -> dict:
+    """§ 15.5 : sur un mois entier de la chaîne, les lignes « Estimation » de l'écran (stock fin, stock fin N−1, conso,
+    livraisons) prennent la valeur de la chaîne comptable : un seul chiffre par grandeur, le même que l'export Finance.
+    Chaque ligne porte le nom de sa chaîne (`chaine`). Les autres lignes ne changent pas."""
+    mois_plein = d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month
+    if not mois_plein:
+        return kp
+    try:
+        c = chiffres_ecran(d_to.strftime("%Y-%m"), site_ids)
+    except Exception:  # noqa: BLE001 — chaîne indisponible : l'écran garde ses estimations
+        logger.exception("Chiffres de la chaîne comptable indisponibles pour l'écran")
+        return kp
+    if c is None:
+        return kp
+    note = (f" ; {c['manquants']} site(s) sans stock au dernier jour (mois en cours ou donnée manquante) : total n.d."
+            if c.get("manquants") else "")
+
+    def poser(cle: str, valeur, operation: str):
+        ligne = dict(kp.get(cle) or {})
+        ancien = ligne.get("valeur")
+        ligne.update(valeur=valeur, chaine="comptable")
+        ligne["detail"] = {**(ligne.get("detail") or {}), "source": c["source"] + note, "operation": operation,
+                           "composantes": [{"libelle": "Chaîne comptable (L)", "valeur": valeur},
+                                           {"libelle": "Ancienne estimation de l'écran, non retenue (L)", "valeur": ancien},
+                                           {"libelle": "Sites", "valeur": c["sites"]}]}
+        kp[cle] = ligne
+
+    poser("estimation_stock_fin_l", c["stock_fin_l"], "Σ stock comptable au dernier jour du mois, SF_c(N) (R4).")
+    if not c["demarrage"]:
+        poser("estimation_stock_fin_prec_l", c["stock_debut_l"], "Σ stock au 1er jour = SF_c(N−1) figé à l'envoi du mois précédent (R1).")
+        poser("estimation_conso_mois_l", c["conso_declaree_l"], "Σ conso déclarée = stock au 1er + entrées − pertes − stock au dernier jour (R3).")
+        poser("estimation_livraison_l", c["livraisons_l"], "Σ livraisons datées du mois civil (R2).")
+        if c["conso_prec_l"] is not None:
+            poser("estimation_conso_prec_l", c["conso_prec_l"], "Σ conso déclarée du mois précédent (chaîne comptable).")
+        else:
+            kp.setdefault("estimation_conso_prec_l", {})["chaine"] = "ecran"
+        sav = kp.get("savings_l")
+        if sav is not None:
+            a, b = (kp.get("estimation_conso_prec_l") or {}), (kp.get("estimation_conso_mois_l") or {})
+            ok = a.get("chaine") == "comptable" and a.get("valeur") is not None and b.get("valeur") is not None
+            kp["savings_l"] = {**sav, "valeur": round(a["valeur"] - b["valeur"], 1) if ok else None,
+                               "chaine": "comptable" if ok else "ecran"}
+    return kp

@@ -224,8 +224,15 @@ def _cached_totals(d_from, d_to, p, rows):
 
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
-    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-totaux-v34:" + hashlib.sha1(raw.encode()).hexdigest()
+    from fuel_tracking.services.chaine_comptable import version_ecran
+
+    try:
+        vchaine = version_ecran()
+    except Exception:  # noqa: BLE001
+        vchaine = None
+    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), vchaine],
+                     default=str)
+    key = "fuel-conso-totaux-v35:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -243,11 +250,14 @@ def _cached_totals(d_from, d_to, p, rows):
         # « Nbre de site » de l'en-tête = toujours le nombre de sites du fichier Base GE en vigueur (08/12/2026) ; le tableau ne change pas
         ref = latest_site_count()
         kp, an = table_kpis(full, d_from, d_to, ref), analyse_synthese(full)
+        from fuel_tracking.services.chaine_comptable import aligner_lignes_finance
         from fuel_tracking.services.vue_ensemble import vue_ensemble
 
         # historique des 6 indicateurs : mémorisé seulement pour un mois entier affiché SANS filtre
         sans_filtre = not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end",
                                                                                               CF.PARAM, "colonne", "tri")}
+        # addendum v1.2.1 § 15.5 : un seul chiffre de stock et de conso, celui de la chaîne comptable (même que l'export Finance)
+        kp = aligner_lignes_finance(kp, d_from, d_to, None if sans_filtre else {str(r.get("site_id") or "").upper() for r in full})
         mois_entier = d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month
         out = (S.totals(full, enriched=True), {**kp, "_analyse": an,
                                                "_vue": vue_ensemble(full, kp, an, d_from, d_to, enregistrer=sans_filtre and mois_entier)})
