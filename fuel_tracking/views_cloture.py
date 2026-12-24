@@ -130,3 +130,39 @@ class ChaineComptableCommentaireView(APIView):
         except CC.ChaineIndisponible as e:
             return Response({"detail": str(e)}, status=409)
         return Response({"ok": True})
+
+
+#   GET  /api/fuel-tracking/bilans-terrain/?mois=AAAA-MM[&site=][&statut=]   bilans terrain qui touchent le mois + compteur unique
+#   POST /api/fuel-tracking/bilans-terrain/<id>/decision/ {action, motif}     CERTIFIER_RESERVE | REFUSER | CONTESTER | ANNULER
+
+class BilansTerrainView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services import certification_terrain as CT
+        from fuel_tracking.services import chaine_comptable as CC
+
+        mois = request.query_params.get("mois") or CC.mois_ouvert() or ""
+        try:
+            qs = CT.bilans_du_mois(mois, request.query_params.get("site") or None)
+        except CC.ChaineIndisponible as e:
+            return Response({"detail": str(e)}, status=400)
+        st = request.query_params.get("statut")
+        lignes = [CT.ligne(b, request.user) for b in qs]
+        if st:
+            lignes = [x for x in lignes if x["statut"] == st]
+        return Response({"mois": mois, "compteurs": CT.compteurs(mois), "peut_valider": CT.peut_valider(request.user),
+                         "libelles": CT.LIBELLES, "bilans": lignes})
+
+
+class BilanTerrainDecisionView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser]
+
+    def post(self, request, pk: int):
+        from fuel_tracking.services import certification_terrain as CT
+
+        try:
+            return Response(CT.decider(pk, str(request.data.get("action") or ""), str(request.data.get("motif") or ""), request.user))
+        except CT.DecisionRefusee as e:
+            return Response({"detail": str(e)}, status=e.status)

@@ -281,6 +281,12 @@ class StockBalanceCertifyView(APIView):
         from fuel_tracking.services.cloture_mois import mois_gele
 
         mois = timezone.localtime(b.observation_end).strftime("%Y-%m") if timezone.is_aware(b.observation_end) else b.observation_end.strftime("%Y-%m")
+        from fuel_tracking.services import chaine_comptable as CC
+
+        pm = CC.premier_mois()
+        if pm and mois >= pm:   # addendum v1.2.1 § 15.3 (E6) : une seule certification, sur les bilans terrain
+            return Response({"detail": f"À partir de {pm}, la certification se fait sur les bilans terrain (règle unique : "
+                                       "automatique sous le seuil, validateur pour les écarts et les réserves)."}, status=409)
         if mois_gele(mois):   # mois envoyé à la Finance : litres et statuts de certification gelés (23/12/2026)
             return Response({"detail": f"Le mois {mois} a été envoyé à la Finance : la certification de ses bilans est gelée."}, status=409)
         try:

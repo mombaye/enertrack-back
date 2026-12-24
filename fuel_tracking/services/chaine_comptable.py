@@ -394,14 +394,13 @@ def resume(mois: str, lignes: list[dict] | None = None) -> dict:
     cumul_ecart = round(sum((x.get("stock_debut_l") or 0) + (x.get("livraisons_l") or 0) + (x.get("rajouts_retraits_l") or 0)
                             - (x.get("pertes_l") or 0) - (x.get("pertes_regularisees_l") or 0) - (x.get("conso_declaree_l") or 0)
                             - (x.get("stock_fin_l") or 0) for x in lignes if x.get("conso_declaree_l") is not None), 1)
-    certifs = {}
-    for x in lignes:
-        for v in x.get("verdicts") or []:
-            certifs[v["statut"]] = certifs.get(v["statut"], 0) + 1
+    from fuel_tracking.services.certification_terrain import compteurs
+
+    certifs = compteurs(mois)   # compteur unique (§ 15.3, T21)
     ouvertes = [x for x in lignes if (x.get("certification") or {}).get("statut") == cs.PERIODE_OUVERTE]
     return {
         "mois": mois, "sites": len(lignes), "totaux": tot,
-        "statuts_stock": compte("statut_stock"), "confiance": compte("confiance"), "verdicts": certifs,
+        "statuts_stock": compte("statut_stock"), "confiance": compte("confiance"), "certification": certifs,
         "periodes_ouvertes": {"sites": len(ouvertes), "conso_estimee_non_certifiee_l": round(sum(
             (x["certification"].get("conso_estimee_l") or 0) for x in ouvertes), 1),
             "alertes_45j": sum(1 for x in ouvertes if x["certification"].get("alerte"))},

@@ -37,6 +37,7 @@ PERTES = (VOL, VIDANGE)
 CERTIFIE = "CERTIFIE"
 CERTIFIE_ECART_QUALIFIE = "CERTIFIE_ECART_QUALIFIE"
 A_QUALIFIER = "A_QUALIFIER"
+A_VALIDER_RESERVE = "A_VALIDER_RESERVE"
 NON_CALCULABLE = "NON_CALCULABLE"
 PERIODE_OUVERTE = "PERIODE_OUVERTE"
 PAS_DE_BILAN = "PAS_DE_BILAN"
@@ -236,10 +237,12 @@ def verdict(variation_retenue: float | None, theo: float | None, pertes_l: float
     ecart = variation_retenue - theo
     seuil = max(ctx.seuil_fixe_l, ctx.seuil_pct / 100 * abs(theo))
     reserve = debut.conversion_incertaine or fin.conversion_incertaine
-    if abs(ecart) <= seuil:
-        st = CERTIFIE_ECART_QUALIFIE if pertes_l else CERTIFIE
-    else:
+    if abs(ecart) > seuil:
         st = A_QUALIFIER
+    elif reserve:
+        st = A_VALIDER_RESERVE     # § 15.3 : conversion incertaine → au mieux « certifié avec réserve », par le validateur
+    else:
+        st = CERTIFIE_ECART_QUALIFIE if pertes_l else CERTIFIE
     return {"statut": st, "ecart_l": _r(ecart), "seuil_l": _r(seuil), "reserve": reserve}
 
 

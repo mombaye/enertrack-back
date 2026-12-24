@@ -187,3 +187,52 @@ class LectureSourcesTests(TestCase):
         self.assertEqual(vals, [("R0", None), ("R1", None), ("R2", 640.0)])
         mv = CC._mouvements({"SIM_01"}, D(2026, 12, 1), D(2027, 1, 5))["SIM_01"]
         self.assertEqual(sorted(m.litres for m, _, _ in mv), [400.0, 400.0, 400.0])
+
+
+class CertificationUniqueTests(TestCase):
+    """§ 15.3 : T21 (un seul compteur), T23 (à qualifier : Certifier inactif), T24 (borne projetée : aucune action), réserve,
+    contestation, A_RECERTIFIER."""
+
+    def bilan(self, statut, site="S1", debut=D(2026, 11, 30), fin=D(2026, 12, 31), **kw):
+        return BilanTerrain.objects.create(site_id=site, mois="2026-12", debut_jour=debut, debut_stock_l=600, debut_source="X",
+                                           fin_jour=fin, fin_stock_l=None if fin is None else 300, statut=statut,
+                                           variation_retenue_l=700 if fin else None, conso_theorique_l=620 if fin else None, **kw)
+
+    def test_regles(self):
+        from fuel_tracking.services import certification_terrain as CT
+
+        c, u = admin()
+        aq = self.bilan(cs.A_QUALIFIER, "S1")
+        self.assertEqual(CT.actions(aq, u), ["REFUSER"])                       # T23 : pas de « Certifier »
+        with self.assertRaisesMessage(CT.DecisionRefusee, "qualifier l'écart"):
+            CT.decider(aq.pk, "CERTIFIER", "x", u)
+        ouv = self.bilan(cs.PERIODE_OUVERTE, "S2", fin=None)
+        self.assertEqual(CT.actions(ouv, u), [])                               # T24 : même pour un administrateur
+        r = c.post(f"/api/fuel-tracking/bilans-terrain/{ouv.pk}/decision/", {"action": "CERTIFIER_RESERVE", "motif": "x"}, format="json")
+        self.assertEqual(r.status_code, 409)
+        res = self.bilan(cs.A_VALIDER_RESERVE, "S3", reserve_conversion=True)
+        with self.assertRaisesMessage(CT.DecisionRefusee, "obligatoire"):
+            CT.decider(res.pk, "CERTIFIER_RESERVE", "", u)
+        self.assertEqual(CT.decider(res.pk, "CERTIFIER_RESERVE", "cuve sans plaque, jauge cohérente", u)["statut"], CT.CERTIFIE_AVEC_RESERVE)
+        auto = self.bilan(cs.CERTIFIE, "S4")
+        self.assertEqual(CT.decider(auto.pk, "CONTESTER", "relevé douteux", u)["statut"], CT.NON_CERTIFIE)
+        # A_RECERTIFIER : les chiffres changent après la décision
+        res.refresh_from_db()
+        res.fin_stock_l = Decimal(250)
+        res.save()
+        self.assertEqual(CT.statut_effectif(res), CT.A_RECERTIFIER)
+        # T21 : un seul compteur (API bilans terrain = vue d'ensemble = chaîne comptable)
+        k = CT.compteurs("2026-12")
+        self.assertEqual((k["sites"], k["sites_certifies"]), (4, 0))
+        d = c.get("/api/fuel-tracking/bilans-terrain/?mois=2026-12").json()
+        self.assertEqual(d["compteurs"], k)
+        an = APIClient()
+        an.force_authenticate(get_user_model().objects.create_user(username="an", email="an@ex.sn", password="x", role="analyst"))
+        self.assertEqual(an.post(f"/api/fuel-tracking/bilans-terrain/{aq.pk}/decision/", {"action": "REFUSER", "motif": "x"},
+                                 format="json").status_code, 403)
+
+    def test_reserve_jamais_certifiee_automatiquement(self):
+        debut = cs.Borne(D(2026, 11, 30), 600, cs.RELEVE_ENOC)
+        fin = cs.Borne(D(2026, 12, 31), 380, cs.GARDIENNAGE, conversion_incertaine=True)
+        b = cs.bilan_mesure(debut, fin, cs.Contexte(mouvements=[cs.Mouvement(D(2026, 12, 10), 400)], th=lambda _d: 20.0))
+        self.assertEqual(b.statut, cs.A_VALIDER_RESERVE)

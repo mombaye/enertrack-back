@@ -2379,6 +2379,13 @@ class BilanTerrain(models.Model):
     donnees_refusees = models.JSONField(default=list, blank=True)
     bornes_figees = models.BooleanField(default=False)
     calcule_le = models.DateTimeField(auto_now=True)
+    # Action du validateur (règle de certification unique, § 15.3) : seulement sur « à qualifier » et « avec réserve »
+    decision = models.CharField(max_length=24, blank=True, default="",
+                                help_text="CERTIFIE_AVEC_RESERVE, REFUSE (non certifié, motif), CONTESTE (certification auto contestée)")
+    decision_motif = models.TextField(blank=True, default="")
+    decision_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    decision_le = models.DateTimeField(null=True, blank=True)
+    decision_empreinte = models.JSONField(default=dict, blank=True, help_text="Chiffres au moment de la décision (A_RECERTIFIER s'ils changent).")
 
     class Meta:
         ordering = ["site_id", "debut_jour"]

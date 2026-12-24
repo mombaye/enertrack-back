@@ -1,0 +1,144 @@
+"""Règle de certification unique (addendum v1.2.1 § 15.3, décision de l'Energy Desk du 23/12/2026), sur les bilans terrain.
+
+1. Qualité des données : seul un bilan de relevé réel à relevé réel est certifiable ; période ouverte ou borne projetée :
+   jamais certifiable, même pour un administrateur (T24). Relevé réel mais conversion en litres incertaine : au mieux
+   « certifié avec réserve », par le validateur, avec un commentaire.
+2. Verdict automatique : |écart| ≤ max(50 L ; 5 %) → certifié sans clic ; au-delà → « à qualifier ».
+3. Validateur (Fuel Manager ou Energy Desk Manager local ; admin) : seulement sur « à qualifier » et « avec réserve » :
+   - « à qualifier » : le bouton Certifier reste inactif tant que l'écart n'est pas qualifié (vol / vidange validés dans
+     ENOC, comptés en pertes qualifiées) ; il peut refuser avec un motif (reste non certifié) ;
+   - « avec réserve » : certifier avec réserve (commentaire obligatoire) ou refuser ;
+   - un bilan certifié automatiquement peut être contesté, motif obligatoire.
+4. A_RECERTIFIER : une décision prise sur des chiffres qui ont changé depuis (livraison saisie en retard, relevé corrigé)
+   ne vaut plus ; le bilan repasse « à recertifier ». Si le mois est gelé, l'effet Finance passe en régularisation (R6).
+5. Un seul compteur : les mêmes statuts servent à tous les écrans (T21)."""
+from __future__ import annotations
+
+from django.utils import timezone
+
+from fuel_tracking.services import chaines_stock as cs
+
+CERTIFIE_AVEC_RESERVE = "CERTIFIE_AVEC_RESERVE"
+NON_CERTIFIE = "NON_CERTIFIE"
+A_RECERTIFIER = "A_RECERTIFIER"
+REFUSE, CONTESTE = "REFUSE", "CONTESTE"
+CERTIFIES = (cs.CERTIFIE, cs.CERTIFIE_ECART_QUALIFIE, CERTIFIE_AVEC_RESERVE)
+LIBELLES = {
+    cs.CERTIFIE: "Certifié", cs.CERTIFIE_ECART_QUALIFIE: "Certifié, écart qualifié", CERTIFIE_AVEC_RESERVE: "Certifié avec réserve",
+    cs.A_QUALIFIER: "À qualifier", cs.A_VALIDER_RESERVE: "Avec réserve, à valider", NON_CERTIFIE: "Non certifié",
+    A_RECERTIFIER: "À recertifier", cs.PERIODE_OUVERTE: "Période ouverte", cs.NON_CALCULABLE: "Non calculable",
+}
+
+
+class DecisionRefusee(Exception):
+    def __init__(self, message: str, status: int = 409):
+        super().__init__(message)
+        self.status = status
+
+
+def empreinte(b) -> dict:
+    f = lambda v: None if v is None else round(float(v), 1)  # noqa: E731
+    return {"fin_jour": b.fin_jour.isoformat() if b.fin_jour else None, "fin_stock_l": f(b.fin_stock_l),
+            "variation_retenue_l": f(b.variation_retenue_l), "conso_theorique_l": f(b.conso_theorique_l), "statut_auto": b.statut}
+
+
+def statut_effectif(b) -> str:
+    if b.statut in (cs.PERIODE_OUVERTE, cs.NON_CALCULABLE):
+        return b.statut
+    if b.decision:
+        if (b.decision_empreinte or {}) != empreinte(b):
+            return A_RECERTIFIER
+        return CERTIFIE_AVEC_RESERVE if b.decision == CERTIFIE_AVEC_RESERVE else NON_CERTIFIE
+    return b.statut
+
+
+def peut_valider(user) -> bool:
+    from fuel_tracking import droits_fuel as DF
+
+    return DF.peut(user, DF.CERTIFIER) or getattr(user, "role_fuel", "") == DF.FUEL_MANAGER
+
+
+def actions(b, user=None) -> list[str]:
+    """Actions possibles du validateur sur ce bilan (le front n'affiche que celles-ci)."""
+    if user is not None and not peut_valider(user):
+        return []
+    st, auto = statut_effectif(b), b.statut
+    if auto in (cs.PERIODE_OUVERTE, cs.NON_CALCULABLE):
+        return []
+    out = []
+    if b.decision:
+        out.append("ANNULER")
+    if auto == cs.A_VALIDER_RESERVE and st != CERTIFIE_AVEC_RESERVE:
+        out.append("CERTIFIER_RESERVE")
+    if auto in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE) and b.decision != REFUSE:
+        out.append("REFUSER")
+    if auto in (cs.CERTIFIE, cs.CERTIFIE_ECART_QUALIFIE) and b.decision != CONTESTE:
+        out.append("CONTESTER")
+    return out
+
+
+def decider(bilan_id: int, action: str, motif: str, user) -> dict:
+    from fuel_tracking.models import BilanTerrain
+
+    if not peut_valider(user):
+        raise DecisionRefusee("Réservé au Fuel Manager, à l'Energy Desk Manager local et aux administrateurs.", 403)
+    b = BilanTerrain.objects.filter(pk=bilan_id).first()
+    if b is None:
+        raise DecisionRefusee("Bilan introuvable.", 404)
+    action, motif = (action or "").upper(), (motif or "").strip()
+    if b.statut in (cs.PERIODE_OUVERTE, cs.NON_CALCULABLE):
+        raise DecisionRefusee("Bilan non certifiable : une borne n'est pas un relevé réel (période ouverte).")
+    if action == "CERTIFIER" and b.statut == cs.A_QUALIFIER:
+        raise DecisionRefusee("Écart au-delà du seuil : qualifier l'écart (vol, vidange, fuite, erreur de relevé) avant de certifier.")
+    if action not in actions(b):
+        raise DecisionRefusee(f"Action « {action} » impossible sur un bilan « {LIBELLES.get(statut_effectif(b), b.statut)} ».")
+    if action != "ANNULER" and not motif:
+        raise DecisionRefusee("Motif / commentaire obligatoire.", 400)
+    if action == "ANNULER":
+        b.decision, b.decision_motif, b.decision_par, b.decision_le, b.decision_empreinte = "", "", None, None, {}
+    else:
+        b.decision = {"CERTIFIER_RESERVE": CERTIFIE_AVEC_RESERVE, "REFUSER": REFUSE, "CONTESTER": CONTESTE}[action]
+        b.decision_motif, b.decision_par, b.decision_le, b.decision_empreinte = motif, user, timezone.now(), empreinte(b)
+    b.save(update_fields=["decision", "decision_motif", "decision_par", "decision_le", "decision_empreinte"])
+    return ligne(b, user)
+
+
+def ligne(b, user=None) -> dict:
+    st = statut_effectif(b)
+    f = lambda v: None if v is None else float(v)  # noqa: E731
+    return {"id": b.pk, "site_id": b.site_id, "mois": b.mois,
+            "debut": {"jour": b.debut_jour.isoformat(), "stock_l": f(b.debut_stock_l), "source": b.debut_source},
+            "fin": ({"jour": b.fin_jour.isoformat(), "stock_l": f(b.fin_stock_l), "source": b.fin_source} if b.fin_jour else None),
+            "entrees_l": f(b.entrees_l), "pertes_qualifiees_l": f(b.pertes_qualifiees_l), "variation_brute_l": f(b.variation_brute_l),
+            "variation_retenue_l": f(b.variation_retenue_l), "conso_theorique_l": f(b.conso_theorique_l), "ecart_l": f(b.ecart_l),
+            "seuil_l": f(b.seuil_l), "statut_auto": b.statut, "statut": st, "libelle": LIBELLES.get(st, st),
+            "certifie": st in CERTIFIES, "reserve_conversion": b.reserve_conversion, "bornes_figees": b.bornes_figees,
+            "donnees_refusees": b.donnees_refusees, "decision": b.decision or None, "decision_motif": b.decision_motif or None,
+            "decision_par": (b.decision_par.get_full_name() or b.decision_par.username) if b.decision_par else None,
+            "decision_le": b.decision_le, "actions": actions(b, user)}
+
+
+def bilans_du_mois(mois: str, site_id: str | None = None):
+    """Bilans qui touchent le mois : début avant la fin du mois et fin après le début du mois (ou ouverts)."""
+    from django.db.models import Q
+
+    from fuel_tracking.models import BilanTerrain
+    from fuel_tracking.services.chaine_comptable import _am
+
+    a, m = _am(mois)
+    j0, j = cs.dernier_jour(*cs.mois_precedent(a, m)), cs.dernier_jour(a, m)
+    qs = BilanTerrain.objects.select_related("decision_par").filter(debut_jour__lt=j).filter(Q(fin_jour__gt=j0) | Q(fin_jour__isnull=True))
+    if site_id:
+        qs = qs.filter(site_id=site_id.upper())
+    return qs.order_by("site_id", "debut_jour")
+
+
+def compteurs(mois: str) -> dict:
+    """Le compteur unique (T21) : statuts effectifs des bilans qui touchent le mois, et sites certifiés."""
+    par: dict[str, int] = {}
+    sites: dict[str, bool] = {}
+    for b in bilans_du_mois(mois):
+        st = statut_effectif(b)
+        par[st] = par.get(st, 0) + 1
+        sites[b.site_id] = sites.get(b.site_id, True) and st in CERTIFIES   # certifié si TOUS ses bilans du mois le sont
+    return {"bilans": par, "sites": len(sites), "sites_certifies": sum(sites.values())}

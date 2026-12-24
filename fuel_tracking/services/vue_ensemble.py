@@ -10,7 +10,7 @@ tableau (mêmes chiffres que la synthèse et le tableau : aucune nouvelle règle
 Sites sans GE fixe boostés (addendum v1.1 § 2.2) : hors de tous ces compteurs. Valeur absente → None (jamais 0)."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 HIST_KEY = "fuel-vue-ensemble-hist-v1:"
 INDICATEURS = ("conso_theorique_l", "conso_variation_l", "mesure_theorique_pct", "vol_probable_l", "livraisons_l", "stock_fin_l")
@@ -90,6 +90,22 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
                           "non_certifies": sum(1 for r in ge if ancien(r) == "NON_CERTIFIE"),
                           "changent_de_statut": len(change), "sites_qui_changent": sorted(str(r.get("site_id") or "") for r in change)[:200]},
     }
+
+    # ── Addendum v1.2.1 § 15.3 (T21) : à partir du démarrage de la chaîne, un seul compteur — celui des bilans terrain ──
+    try:
+        from fuel_tracking.services import certification_terrain as CT
+        from fuel_tracking.services import chaine_comptable as CC
+
+        pm = CC.premier_mois()
+        m_plein = d_from.strftime("%Y-%m") if d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month else None
+        if pm and m_plein and m_plein >= pm:
+            k = CT.compteurs(m_plein)
+            if k["sites"]:
+                certification.update(certifies=k["sites_certifies"], sites_bilans_terrain=k["sites"],
+                                     pct_certifies=round(100 * k["sites_certifies"] / k["sites"]) if k["sites"] else None,
+                                     bilans_terrain=k["bilans"], source="bilans terrain (règle unique, addendum v1.2.1)")
+    except Exception:  # noqa: BLE001 — compteur indisponible : l'ancien reste affiché
+        pass
 
     # ── 6 indicateurs ──
     tot, meme = analyse.get("total") or {}, analyse.get("meme_perimetre") or {}
