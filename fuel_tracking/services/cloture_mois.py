@@ -175,11 +175,38 @@ def envoyer(mois: str, user, justification: str = "") -> dict:
         raise ClotureRefusee("Les chiffres du mois précédent ont changé depuis leur envoi : justifiez l'écart avant d'envoyer.", 409,
                              ecarts_m1=ecarts)
     prix = prix_litre()
+    chaine = _chaine_finale(mois)
     with transaction.atomic():
         c = C.objects.create(mois=mois, envoye_par=user, chiffres=d["chiffres"], sites=d["sites"], sites_non_traites=d["sites_non_traites"],
                              justification=justification, ecarts_m1=ecarts, prix_litre=prix)
+        if chaine is not None:
+            from fuel_tracking.services import chaine_comptable as CC
+
+            CC.figer(mois, user)   # R1 : SF_c(N) figé, lignes et bornes des bilans figées
     _envoyer_mail(c)
     return etat(mois, user)
+
+
+def _chaine_finale(mois: str) -> dict | None:
+    """Chaîne comptable (addendum v1.2.1) : calcul final du mois avant l'envoi et contrôles bloquants (§ 8.3) : bouclage de
+    chaque ligne, continuité avec le stock figé, cumul, commentaire sur toute régularisation au-delà de 50 L. Mois hors
+    chaîne (avant le démarrage S5) : None, l'envoi garde son ancien fonctionnement."""
+    from fuel_tracking.services import chaine_comptable as CC
+
+    ok, _motif = CC.mois_calculable(mois)
+    if not ok:
+        if CC.premier_mois() and mois > CC.premier_mois():
+            raise ClotureRefusee(f"Chaîne comptable : {_motif}.", 409)
+        return None
+    r = CC.calculer_mois(mois, persister=True)
+    if r["bloquant"]:
+        k = r["controles"]
+        raise ClotureRefusee(
+            "Contrôles bloquants de l'envoi Finance non respectés : "
+            f"bouclage {k['bouclage_ligne']['nb']} site(s), continuité {k['continuite']['nb']} site(s), "
+            f"cumul {k['cumul']['ecart_l']} L, commentaires de régularisation manquants {k['commentaires_manquants']['nb']} site(s).",
+            409, controles=k)
+    return r
 
 
 def _envoyer_mail(c) -> None:

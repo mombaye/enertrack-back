@@ -300,6 +300,26 @@ def recompute_after_guard_import(self, batch_id: int):
         raise
 
 
+@shared_task(bind=True, name="fuel_tracking.chaine_comptable_quotidienne", soft_time_limit=50 * 60, time_limit=55 * 60)
+@_exclusive("chaine_comptable_quotidienne", 3600)
+def chaine_comptable_quotidienne(self):
+    """Addendum v1.2.1 : calcul provisoire des deux chaînes (bilans terrain, lignes Finance) du premier mois non envoyé à la
+    Finance. Rien à faire tant que l'import de démarrage (S5) n'est pas fait. Un mois envoyé n'est jamais recalculé."""
+    from fuel_tracking.services import chaine_comptable as CC
+
+    mois = CC.mois_ouvert()
+    if mois is None:
+        return {"statut": "sans_demarrage"}
+    try:
+        r = CC.calculer_mois(mois, persister=True)
+    except CC.ChaineIndisponible as e:
+        return {"statut": "indisponible", "mois": mois, "motif": str(e)}
+    except Exception:
+        logger.exception("[fuel_tracking] Échec du calcul de la chaîne comptable %s", mois)
+        return None
+    return {"statut": "ok", "mois": mois, "sites": r["sites"], "bloquant": r["bloquant"]}
+
+
 @shared_task(bind=True, name="fuel_tracking.auto_compute_stock_balances", soft_time_limit=170 * 60, time_limit=180 * 60)
 @_exclusive("auto_compute_stock_balances", 3 * 3600)
 def auto_compute_stock_balances(self):

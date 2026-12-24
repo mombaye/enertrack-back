@@ -1,0 +1,189 @@
+"""Calcul mensuel des deux chaînes en base (addendum v1.2.1, étape 4) : décembre puis janvier, gel à l'envoi Finance,
+continuité, régularisation, reclassement d'un vol qualifié en retard, chaînage obligatoire (T22), lecture des tickets (E7)."""
+from datetime import date, datetime
+from decimal import Decimal
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.test import TestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from fuel_tracking.models import (BilanTerrain, ClotureCarburantMois as C, DemarrageChaineStock as Dem, LigneFinanceSite as L,
+                                  StockComptableFige as Fig)
+from fuel_tracking.services import chaine_comptable as CC
+from fuel_tracking.services import chaines_stock as cs
+from fuel_tracking.services import cloture_mois as CL
+
+D = date
+VINGT = {D(2026, 11, 1).fromordinal(D(2026, 11, 1).toordinal() + i): 20.0 for i in range(120)}
+
+
+def demarrage(site="SIM_01", ce=D(2026, 11, 30), ck=600, cm=600, posterieur=False, sans_cuve=False):
+    Dem.objects.create(site_id=site, mois_cloture="2026-11", date_releve=ce, stock_releve_l=Decimal(ck), stock_fige_l=Decimal(cm),
+                       releve_posterieur=posterieur, sans_cuve=sans_cuve)
+    Fig.objects.create(site_id=site, mois="2026-11", stock_fin_l=Decimal(cm), origine=Fig.Origine.IMPORT_CLOTURE)
+
+
+class Sources:
+    """Remplace la lecture des sources par des données fixes (le moteur pur est testé à part)."""
+
+    def __init__(self, donnees=None, mouvements=None, th=VINGT, cap=1000.0):
+        self.donnees, self.mouvements, self.th, self.cap = donnees or {}, mouvements or {}, th, cap
+
+    def __enter__(self):
+        self.ps = [mock.patch.object(CC, "_donnees_terrain", side_effect=lambda s, d0, d1: {k: [x for x in self.donnees.get(k, []) if x.jour <= d1] for k in s}),
+                   mock.patch.object(CC, "_mouvements", side_effect=lambda s, d0, d1: {k: self.mouvements.get(k, []) for k in s}),
+                   mock.patch.object(CC, "_th", side_effect=lambda s, d0, d1: {k: self.th for k in s}),
+                   mock.patch.object(CC, "_capacites", side_effect=lambda s: {k: self.cap for k in s})]
+        for p in self.ps:
+            p.start()
+        return self
+
+    def __exit__(self, *a):
+        for p in self.ps:
+            p.stop()
+
+
+def liv(j, l=400.0):
+    return (cs.Mouvement(j, l, cs.LIVRAISON), None, False)
+
+
+def rel(j, l, src=cs.RELEVE_ENOC):
+    return cs.Donnee(j, src, stock_l=l)
+
+
+def admin():
+    u = get_user_model().objects.create_user(username="ad", email="ad@ex.sn", password="x", role="admin")
+    c = APIClient()
+    c.force_authenticate(u)
+    return c, u
+
+
+def envoyer(mois, user, jour):
+    with mock.patch.object(CL, "donnees_ecran", return_value={"chiffres": {}, "sites": [], "sites_non_traites": 0}), \
+            mock.patch("django.utils.timezone.localdate", return_value=jour):
+        return CL.envoyer(mois, user)
+
+
+@override_settings(FUEL_FINANCE_DESTINATAIRES=[], EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+class ChaineComptableTests(TestCase):
+    def test_sans_demarrage_rien_a_calculer(self):
+        self.assertEqual(CC.mois_calculable("2026-12"), (False, "import de démarrage (clôture de novembre, lot S5) non fait"))
+        self.assertIsNone(CC.mois_ouvert())
+
+    def test_t30_transition_puis_janvier_avec_gel(self):
+        demarrage(ce=D(2026, 12, 4), ck=300, cm=300, posterieur=True)
+        src = Sources({"SIM_01": [rel(D(2026, 12, 31), 160), rel(D(2027, 1, 31), 40)]},
+                      {"SIM_01": [liv(D(2026, 12, 4), 200), liv(D(2026, 12, 10)), liv(D(2027, 1, 15), 500)]})
+        with src:
+            r = CC.calculer_mois("2026-12", au=D(2027, 1, 5))
+        x = r["lignes"][0]
+        self.assertEqual((x["livraisons_l"], x["regularisation_cloture_l"], x["conso_declaree_l"], x["stock_fin_l"]), (400, -80, 540, 160))
+        self.assertTrue(r["bloquant"])   # seule raison : commentaire obligatoire sur la régularisation de −80 L
+        k = r["controles"]
+        self.assertEqual((k["bouclage_ligne"]["ok"], k["continuite"]["ok"], k["cumul"]["ok"], k["commentaires_manquants"]["nb"]),
+                         (True, True, True, 1))
+        b = BilanTerrain.objects.get(site_id="SIM_01")
+        self.assertEqual((b.debut_jour, b.fin_jour, b.statut), (D(2026, 12, 4), D(2026, 12, 31), cs.CERTIFIE))
+        # janvier impossible tant que décembre n'est pas envoyé
+        self.assertFalse(CC.mois_calculable("2027-01")[0])
+        # régularisation de −80 L : commentaire obligatoire (> 50 L) avant l'envoi
+        _, u = admin()
+        with src, self.assertRaisesMessage(CL.ClotureRefusee, "commentaires de régularisation manquants 1"):
+            envoyer("2026-12", u, D(2027, 1, 6))
+        CC.commenter("2026-12", "SIM_01", "conso du 01/12 au 04/12 non déclarée en novembre (transition)")
+        with src:
+            envoyer("2026-12", u, D(2027, 1, 6))
+        self.assertEqual(Fig.objects.get(site_id="SIM_01", mois="2026-12").stock_fin_l, Decimal("160.000"))
+        self.assertTrue(L.objects.get(mois="2026-12").fige)
+        self.assertTrue(BilanTerrain.objects.get(site_id="SIM_01").bornes_figees)
+        with src:
+            r = CC.calculer_mois("2027-01", au=D(2027, 2, 5))
+        x = r["lignes"][0]
+        self.assertEqual((x["stock_debut_l"], x["livraisons_l"], x["conso_declaree_l"], x["stock_fin_l"]), (160, 500, 620, 40))
+        self.assertTrue(r["controles"]["continuite"]["ok"])
+        # un mois envoyé n'est jamais recalculé
+        self.assertEqual(CC.calculer_mois("2026-12")["lignes"][0]["conso_declaree_l"], 540)
+
+    def test_t4_t6_bornes_figees_et_regularisation_en_janvier(self):
+        demarrage(ce=D(2026, 11, 25), ck=640, cm=540)
+        g18, t02 = rel(D(2026, 12, 18), 570, cs.GARDIENNAGE), cs.Donnee(D(2027, 1, 2), cs.REFUELING, quantite_l=400, niveau_apres_l=640)
+        mv = {"SIM_01": [liv(D(2026, 12, 5)), liv(D(2027, 1, 2)), liv(D(2027, 1, 15), 500)]}
+        _, u = admin()
+        with Sources({"SIM_01": [g18]}, mv):
+            r = CC.calculer_mois("2026-12", au=D(2027, 1, 5))
+            self.assertEqual(r["lignes"][0]["stock_fin_l"], 310)
+            envoyer("2026-12", u, D(2027, 1, 6))
+        with Sources({"SIM_01": [g18, t02, rel(D(2027, 1, 30), 520, cs.GARDIENNAGE)]}, mv):
+            r = CC.calculer_mois("2027-01", au=D(2027, 2, 5))
+        x = r["lignes"][0]
+        self.assertAlmostEqual(x["regularisation_cloture_l"], 27.2, delta=0.1)
+        self.assertAlmostEqual(x["conso_declaree_l"], 710, delta=0.1)
+        bl = list(BilanTerrain.objects.filter(site_id="SIM_01").order_by("debut_jour").values_list("debut_jour", "fin_jour", "statut"))
+        self.assertEqual(bl, [(D(2026, 11, 25), D(2026, 12, 18), cs.CERTIFIE), (D(2026, 12, 18), D(2027, 1, 30), cs.A_QUALIFIER)])
+
+    def test_t29_vol_qualifie_apres_le_gel_reclasse_en_janvier(self):
+        demarrage()
+        _, u = admin()
+        donnees = {"SIM_01": [rel(D(2026, 12, 31), 280), rel(D(2027, 1, 31), 160)]}
+        vol = (cs.Mouvement(D(2026, 12, 28), 100, cs.VOL), 77, True)
+        with Sources(donnees, {"SIM_01": [liv(D(2026, 12, 10)), liv(D(2027, 1, 15), 500)]}):
+            self.assertEqual(CC.calculer_mois("2026-12", au=D(2027, 1, 5))["lignes"][0]["conso_declaree_l"], 720)
+            envoyer("2026-12", u, D(2027, 1, 6))
+        with Sources(donnees, {"SIM_01": [liv(D(2026, 12, 10)), liv(D(2027, 1, 15), 500), vol]}):
+            x = CC.calculer_mois("2027-01", au=D(2027, 2, 5))["lignes"][0]
+        self.assertEqual((x["pertes_regularisees_l"], x["reclassement_l"], x["conso_courante_l"], x["conso_declaree_l"]), (100, -100, 620, 520))
+        self.assertEqual(x["pertes_ids"], [77])
+
+    def test_site_sans_cuve_et_stock_fige_absent(self):
+        demarrage(site="SOL_01", ck=0, cm=0, sans_cuve=True)
+        Dem.objects.create(site_id="NEW_01", mois_cloture="2026-11", date_releve=D(2026, 11, 30), stock_releve_l=0, stock_fige_l=0)
+        with Sources({}, {"SOL_01": [liv(D(2026, 12, 15), 200)]}):
+            r = CC.calculer_mois("2026-12", au=D(2027, 1, 5))
+        ls = {x["site_id"]: x for x in r["lignes"]}
+        self.assertEqual((ls["SOL_01"]["conso_declaree_l"], ls["SOL_01"]["pertes_sites_solaires_l"]), (0, 200))
+        self.assertEqual(ls["NEW_01"]["statut_stock"], cs.NON_CALCULABLE)
+        self.assertEqual(r["controles"]["non_calculables"]["nb"], 1)
+
+    def test_t22_rupture_de_chainage_refusee(self):
+        BilanTerrain.objects.create(site_id="S", mois="2026-12", debut_jour=D(2026, 11, 30), debut_stock_l=600, debut_source="X",
+                                    fin_jour=D(2026, 12, 31), fin_stock_l=380, statut=cs.CERTIFIE)
+        with self.assertRaisesMessage(ValueError, "Rupture de chaînage"):
+            BilanTerrain.objects.create(site_id="S", mois="2027-01", debut_jour=D(2026, 12, 31), debut_stock_l=400, debut_source="X",
+                                        statut=cs.PERIODE_OUVERTE)
+        BilanTerrain.objects.create(site_id="S", mois="2027-01", debut_jour=D(2026, 12, 31), debut_stock_l=380, debut_source="X",
+                                    statut=cs.PERIODE_OUVERTE)
+
+    def test_api(self):
+        demarrage()
+        c, _ = admin()
+        with Sources({"SIM_01": [rel(D(2026, 12, 20), 600, cs.GARDIENNAGE)]}, {"SIM_01": [liv(D(2026, 12, 10))]}), \
+                mock.patch("fuel_tracking.services.chaine_comptable.timezone.localdate", return_value=D(2027, 1, 5)):
+            r = c.post("/api/fuel-tracking/chaine-comptable/recalculer/", {"mois": "2026-12"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        d = c.get("/api/fuel-tracking/chaine-comptable/?mois=2026-12").json()
+        self.assertEqual((d["totaux"]["conso_declaree_l"], d["calculable"], d["premier_mois"]), (620, True, "2026-12"))
+        self.assertEqual(d["lignes"][0]["certification"], {"statut": None})
+        an = APIClient()
+        an.force_authenticate(get_user_model().objects.create_user(username="an", email="an@ex.sn", password="x", role="analyst"))
+        self.assertEqual(an.post("/api/fuel-tracking/chaine-comptable/recalculer/", {"mois": "2026-12"}, format="json").status_code, 403)
+
+
+class LectureSourcesTests(TestCase):
+    def test_e7_ticket_niveau_avant_vide_jamais_zero(self):
+        from fuel_tracking.models import FuelEnocMovement as EM, FuelEnocQualifiedMovement as EQ
+
+        t = timezone.make_aware(datetime(2027, 1, 2, 10))
+        for i, (av, cm, ap) in enumerate([(None, None, 400), (0, None, None), (240, None, None)]):
+            EQ.objects.create(enoc_movement=EM.objects.create(source_id=f"T{i}"), enoc_reference=f"R{i}", site_id_resolved="SIM_01",
+                              type_family="TRUCK", raw_status="validated", requested_at=t, approved_at=t, actual_operation_at=t,
+                              approved_quantity_l=Decimal(400), tank_level_before_l=None if av is None else Decimal(av),
+                              tank_level_before_cm=cm, tank_level_after_l=None if ap is None else Decimal(ap),
+                              integration_status="INTEGRE", integrated_quantity_l=Decimal(400), accounting_at=t)
+        with mock.patch("fuel_tracking.services.stock_initial_sources._guard_readings", return_value=({}, None)):
+            d = CC._donnees_terrain({"SIM_01"}, D(2026, 12, 1), D(2027, 1, 5))["SIM_01"]
+        vals = sorted((x.ref, cs.valeur_borne(x, 1000)[0]) for x in d)
+        self.assertEqual(vals, [("R0", None), ("R1", None), ("R2", 640.0)])
+        mv = CC._mouvements({"SIM_01"}, D(2026, 12, 1), D(2027, 1, 5))["SIM_01"]
+        self.assertEqual(sorted(m.litres for m, _, _ in mv), [400.0, 400.0, 400.0])

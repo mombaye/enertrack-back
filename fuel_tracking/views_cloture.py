@@ -69,3 +69,64 @@ class ClotureExportErpView(APIView):
             return _fichier(*CL.export_erp(request.query_params.get("mois") or "", request.user))
         except CL.ClotureRefusee as e:
             return _erreur(e)
+
+
+# ─── Chaîne comptable (addendum v1.2.1) ──────────────────────────────────────────────────────────────────────────────
+#   GET  /api/fuel-tracking/chaine-comptable/?mois=AAAA-MM[&lignes=0]   lignes Finance du mois (enregistrées), totaux, contrôles
+#   POST /api/fuel-tracking/chaine-comptable/recalculer/  {mois}        calcul provisoire (Fuel Manager, ESCO Carburant, admin)
+#   POST /api/fuel-tracking/chaine-comptable/commentaire/ {mois, site_id, texte}   commentaire de régularisation (> 50 L)
+
+class ChaineComptableView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services import chaine_comptable as CC
+
+        mois = request.query_params.get("mois") or CC.mois_ouvert() or ""
+        try:
+            CC._am(mois)
+            r = CC.resume(mois)
+        except CC.ChaineIndisponible as e:
+            return Response({"detail": str(e)}, status=400)
+        ok, motif = CC.mois_calculable(mois)
+        r.update(calculable=ok, motif=motif, gele=CL.mois_gele(mois), premier_mois=CC.premier_mois(),
+                 peut_recalculer=CL.peut_envoyer(request.user))
+        if request.query_params.get("lignes") == "0":
+            r.pop("lignes", None)
+        return Response(r)
+
+
+class ChaineComptableRecalculerView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser]
+
+    def post(self, request):
+        from fuel_tracking.services import chaine_comptable as CC
+
+        if not CL.peut_envoyer(request.user):
+            return Response({"detail": "Réservé au Fuel Manager, au rôle ESCO Carburant et aux administrateurs."}, status=403)
+        try:
+            r = CC.calculer_mois(str(request.data.get("mois") or ""), persister=True)
+        except CC.ChaineIndisponible as e:
+            return Response({"detail": str(e)}, status=409)
+        r.pop("lignes", None)
+        return Response(r)
+
+
+class ChaineComptableCommentaireView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser]
+
+    def post(self, request):
+        from fuel_tracking.services import chaine_comptable as CC
+
+        if not CL.peut_envoyer(request.user):
+            return Response({"detail": "Réservé au Fuel Manager, au rôle ESCO Carburant et aux administrateurs."}, status=403)
+        texte = str(request.data.get("texte") or "").strip()
+        if not texte:
+            return Response({"detail": "Commentaire vide."}, status=400)
+        try:
+            CC.commenter(str(request.data.get("mois") or ""), str(request.data.get("site_id") or ""), texte)
+        except CC.ChaineIndisponible as e:
+            return Response({"detail": str(e)}, status=409)
+        return Response({"ok": True})

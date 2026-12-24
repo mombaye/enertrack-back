@@ -70,7 +70,8 @@ from fuel_tracking.views_cph import (
     CphSiteDetailView,
 )
 
-from fuel_tracking.views_cloture import ClotureEnvoyerView, ClotureEtatView, ClotureExportErpView, ClotureExportFinanceView
+from fuel_tracking.views_cloture import (ChaineComptableCommentaireView, ChaineComptableRecalculerView, ChaineComptableView,
+                                         ClotureEnvoyerView, ClotureEtatView, ClotureExportErpView, ClotureExportFinanceView)
 
 urlpatterns = [
     path("bi/conso/", BiConsoView.as_view(), name="fuel-bi-conso"),
@@ -185,4 +186,7 @@ path("cph/file-plaques/", CphFilePlaquesView.as_view(), name="fuel-cph-file-plaq
     path("cloture/envoyer/", ClotureEnvoyerView.as_view(), name="fuel-cloture-envoyer"),
     path("cloture/export-finance/", ClotureExportFinanceView.as_view(), name="fuel-cloture-export-finance"),
     path("cloture/export-erp/", ClotureExportErpView.as_view(), name="fuel-cloture-export-erp"),
+    path("chaine-comptable/", ChaineComptableView.as_view(), name="fuel-chaine-comptable"),
+    path("chaine-comptable/recalculer/", ChaineComptableRecalculerView.as_view(), name="fuel-chaine-comptable-recalculer"),
+    path("chaine-comptable/commentaire/", ChaineComptableCommentaireView.as_view(), name="fuel-chaine-comptable-commentaire"),
 ]

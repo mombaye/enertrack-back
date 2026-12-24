@@ -2347,3 +2347,88 @@ class StockComptableFige(models.Model):
 
     def __str__(self):
         return f"SF_c {self.site_id} {self.mois} = {self.stock_fin_l} L"
+
+
+class BilanTerrain(models.Model):
+    """Bilan mesuré de la chaîne terrain (addendum v1.2.1 § 3) : d'un relevé réel à un relevé réel, à leurs dates réelles.
+
+    Chaînage obligatoire (§ 15.2 E3, T22) : le début d'un bilan est la borne de fin du bilan précédent du même site (même date,
+    même stock) ; sinon l'enregistrement est refusé (« rupture de chaînage »). Seul le premier bilan d'un site part librement
+    (en décembre 2026 : CK à la date CE de la clôture de novembre). `bornes_figees` : bornes fixées par un envoi Finance ;
+    seuls les chiffres et le verdict peuvent encore changer (vol qualifié plus tard), et la fin d'une période ouverte."""
+
+    site_id = models.CharField(max_length=64, db_index=True)
+    mois = models.CharField(max_length=7, db_index=True, help_text="AAAA-MM du mois dont la clôture a fixé la fin (ou l'ouverture).")
+    debut_jour = models.DateField()
+    debut_stock_l = models.DecimalField(max_digits=12, decimal_places=3)
+    debut_source = models.CharField(max_length=24)
+    debut_ref = models.CharField(max_length=128, blank=True, default="")
+    fin_jour = models.DateField(null=True, blank=True)
+    fin_stock_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    fin_source = models.CharField(max_length=24, blank=True, default="")
+    fin_ref = models.CharField(max_length=128, blank=True, default="")
+    reserve_conversion = models.BooleanField(default=False)
+    statut = models.CharField(max_length=24, help_text="CERTIFIE, CERTIFIE_ECART_QUALIFIE, A_QUALIFIER, NON_CALCULABLE, PERIODE_OUVERTE")
+    entrees_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    pertes_qualifiees_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    variation_brute_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    variation_retenue_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    conso_theorique_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    ecart_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    seuil_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    donnees_refusees = models.JSONField(default=list, blank=True)
+    bornes_figees = models.BooleanField(default=False)
+    calcule_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["site_id", "debut_jour"]
+        constraints = [models.UniqueConstraint(fields=["site_id", "debut_jour"], name="uniq_bilan_terrain_site_debut")]
+
+    def save(self, *args, **kwargs):
+        prec = (BilanTerrain.objects.filter(site_id=self.site_id, debut_jour__lt=self.debut_jour).exclude(pk=self.pk)
+                .order_by("-debut_jour").first())
+        if prec is not None and (prec.fin_jour != self.debut_jour or prec.fin_stock_l is None
+                                 or abs(prec.fin_stock_l - self.debut_stock_l) > 0.001):
+            raise ValueError(f"Rupture de chaînage ({self.site_id}) : le bilan du {self.debut_jour} ne part pas de la borne de fin "
+                             f"du bilan précédent ({prec.fin_jour}, {prec.fin_stock_l} L).")
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"Bilan terrain {self.site_id} {self.debut_jour} → {self.fin_jour or 'ouvert'} ({self.statut})"
+
+
+class LigneFinanceSite(models.Model):
+    """Ligne de l'export Finance d'un site pour un mois (addendum v1.2.1 § 8.1), chaîne comptable. Provisoire (recalculée)
+    tant que le mois n'est pas envoyé ; figée à l'envoi. Boucle à 0 L : stock 1er + livraisons ± rajouts − pertes −
+    pertes régularisées − conso déclarée − stock dernier jour."""
+
+    mois = models.CharField(max_length=7, db_index=True)
+    site_id = models.CharField(max_length=64, db_index=True)
+    site_name = models.CharField(max_length=255, blank=True, default="")
+    region = models.CharField(max_length=128, blank=True, default="")
+    stock_debut_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    livraisons_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    rajouts_retraits_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    pertes_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    pertes_regularisees_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    pertes_sites_solaires_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    conso_courante_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    regularisation_cloture_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    reclassement_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    conso_declaree_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    stock_fin_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    statut_stock = models.CharField(max_length=20, blank=True, default="")
+    libelle_statut = models.CharField(max_length=40, blank=True, default="")
+    confiance = models.CharField(max_length=12, blank=True, default="")
+    bouclage_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    detail = models.JSONField(default=dict, blank=True, help_text="Phrase, motif de régularisation, verdicts, alertes, vue certification…")
+    commentaire_regularisation = models.TextField(blank=True, default="")
+    fige = models.BooleanField(default=False)
+    calcule_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["mois", "site_id"]
+        constraints = [models.UniqueConstraint(fields=["mois", "site_id"], name="uniq_ligne_finance_mois_site")]
+
+    def __str__(self):
+        return f"Finance {self.mois} {self.site_id} : {self.conso_declaree_l} L"

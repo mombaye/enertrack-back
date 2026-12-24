@@ -101,6 +101,7 @@ class Donnee:
     niveau_avant_l: float | None = None   # ticket : niveau avant (None = non saisi, jamais 0)
     niveau_apres_l: float | None = None   # ticket : niveau après
     ref: str = ""
+    conversion_incertaine: bool = False   # relevé réel converti en litres avec réserve (cuve sans plaque, proposée)
 
 
 @dataclass(frozen=True)
@@ -220,7 +221,7 @@ def choisir_fin(donnees: Iterable[Donnee], apres: date, j: date, capacite_l: flo
         if v is None:
             refus.append({"jour": d.jour, "source": d.source, "ref": d.ref, "motif": motif})
             continue
-        return Borne(d.jour, v, d.source, d.ref), refus
+        return Borne(d.jour, v, d.source, d.ref, d.conversion_incertaine), refus
     return None, refus
 
 
@@ -320,7 +321,7 @@ def premiere_donnee(donnees: Iterable[Donnee], apres: date, jusqu_au: date, capa
         if v is None:
             refus.append({"jour": d.jour, "source": d.source, "ref": d.ref, "motif": motif})
             continue
-        return Borne(d.jour, v, d.source, d.ref), refus
+        return Borne(d.jour, v, d.source, d.ref, d.conversion_incertaine), refus
     return None, refus
 
 

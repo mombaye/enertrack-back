@@ -356,6 +356,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'billing.watchdog_stalled_imports',
         'schedule': crontab(minute='*/10'),
     },
+    'fuel-chaine-comptable-quotidienne': {
+        # addendum v1.2.1 : bilans terrain et lignes Finance provisoires du premier mois non envoyé à la Finance
+        'task': 'fuel_tracking.chaine_comptable_quotidienne',
+        'schedule': crontab(hour=4, minute=23),
+    },
     'fuel-balances-nightly': {
         'task': 'fuel_tracking.auto_compute_stock_balances',
         'schedule': crontab(hour=3, minute=11),
