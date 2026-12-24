@@ -2277,3 +2277,73 @@ class ClotureCarburantMois(models.Model):
 
     def __str__(self):
         return f"Clôture carburant {self.mois} ({self.get_statut_display()})"
+
+
+class DemarrageChaineStock(models.Model):
+    """Point de départ des deux chaînes de stock (addendum v1.2.1 § 4.7, lot S5) : une ligne par site, lue dans la clôture
+    du mois de démarrage (novembre 2026, envoyée à la Finance depuis l'Excel).
+
+    * borne terrain de départ = stock relevé (CK) à la date du relevé final (CE) ;
+    * stock comptable figé au dernier jour du mois (CM) : recopié dans StockComptableFige ;
+    * livraisons du 1er du mois suivant à CE déjà comptées dans le total livré du mois (BG) : à ne pas recompter."""
+
+    site_id = models.CharField(max_length=64, unique=True)
+    site_name = models.CharField(max_length=255, blank=True, default="")
+    region = models.CharField(max_length=128, blank=True, default="")
+    mois_cloture = models.CharField(max_length=7, help_text="AAAA-MM du mois de démarrage (clôture Excel importée).")
+    date_releve = models.DateField(help_text="CE : date du relevé final = début du premier bilan terrain.")
+    stock_releve_l = models.DecimalField(max_digits=12, decimal_places=3, help_text="CK : stock à la date du relevé.")
+    stock_fige_l = models.DecimalField(max_digits=12, decimal_places=3, help_text="CM : stock au dernier jour envoyé à la Finance.")
+    livraisons_mois_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True, help_text="BG : total livré du mois.")
+    releve_posterieur = models.BooleanField(default=False, help_text="Relevé daté après le dernier jour du mois.")
+    livraisons_declarees_l = models.DecimalField(
+        max_digits=12, decimal_places=3, default=0,
+        help_text="Livraisons du 1er du mois suivant à CE, déjà déclarées dans le mois : à ne pas recompter.")
+    etat_fiabilisation = models.CharField(max_length=64, blank=True, default="")
+    sans_cuve = models.BooleanField(default=False)
+    fichier = models.CharField(max_length=255, blank=True, default="")
+    fichier_sha256 = models.CharField(max_length=64, blank=True, default="")
+    importe_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    importe_le = models.DateTimeField(auto_now_add=True)
+    mis_a_jour_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["site_id"]
+
+    def __str__(self):
+        return f"Démarrage {self.site_id} ({self.mois_cloture}) : {self.stock_releve_l} L le {self.date_releve}"
+
+
+class StockComptableFige(models.Model):
+    """SF_c(N) : stock comptable au dernier jour du mois N, figé à l'envoi Finance (addendum v1.2.1, R1). Il n'est jamais
+    modifié : une correction passe par une régularisation dans le premier mois ouvert (R6). Le stock au 1er de N+1 vaut
+    toujours SF_c(N)."""
+
+    class Origine(models.TextChoices):
+        IMPORT_CLOTURE = "IMPORT_CLOTURE", "Import de la clôture Excel (démarrage)"
+        CLOTURE = "CLOTURE", "Clôture EnerTrack"
+
+    site_id = models.CharField(max_length=64, db_index=True)
+    mois = models.CharField(max_length=7, db_index=True, help_text="AAAA-MM")
+    stock_fin_l = models.DecimalField(max_digits=12, decimal_places=3)
+    statut = models.CharField(max_length=20, blank=True, default="", help_text="RELEVE, RELEVE_REPORTE, ESTIME_PROJETE…")
+    confiance = models.CharField(max_length=12, blank=True, default="")
+    phrase = models.TextField(blank=True, default="")
+    origine = models.CharField(max_length=16, choices=Origine.choices)
+    fige_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    fige_le = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["mois", "site_id"]
+        constraints = [models.UniqueConstraint(fields=["site_id", "mois"], name="uniq_stock_comptable_fige_site_mois")]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            ancien = StockComptableFige.objects.filter(pk=self.pk).values_list("stock_fin_l", flat=True).first()
+            if ancien is not None and ancien != self.stock_fin_l:
+                raise ValueError(f"Stock comptable figé de {self.site_id} pour {self.mois} : non modifiable, "
+                                 "la correction passe par une régularisation (R6).")
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"SF_c {self.site_id} {self.mois} = {self.stock_fin_l} L"
