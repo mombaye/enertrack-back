@@ -283,3 +283,16 @@ class CommandeTests(TestCase):
         self.assertIn("620,0 L", out.getvalue())
         self.assertIn("possible (contrôles OK)", out.getvalue())
         self.assertFalse(L.objects.exists())
+
+
+class SansCuveAvecStockTests(TestCase):
+    def test_sans_cuve_avec_stock_calcule_comme_site_avec_cuve(self):
+        """Clôture de novembre : 21 sites « sans GE et sans cuve » ont un CM ≠ 0 (3 935,6 L) ; la continuité doit tenir."""
+        demarrage(site="DBL_1480", ck=200, cm=200, sans_cuve=True)
+        demarrage(site="SOL_02", ck=0, cm=0, sans_cuve=True)
+        with Sources({"DBL_1480": [rel(D(2026, 12, 31), 150)]}, {}):
+            r = CC.calculer_mois("2026-12", au=D(2027, 1, 5))
+        ls = {x["site_id"]: x for x in r["lignes"]}
+        self.assertEqual((ls["DBL_1480"]["stock_debut_l"], ls["DBL_1480"]["conso_declaree_l"]), (200, 50))
+        self.assertEqual(ls["SOL_02"]["statut_stock"], cs.PAS_DE_BILAN)
+        self.assertTrue(r["controles"]["continuite"]["ok"])

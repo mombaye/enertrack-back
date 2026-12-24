@@ -232,6 +232,13 @@ def _capacites(sites: set[str]) -> dict[str, float]:
     return out
 
 
+def sans_cuve(dem) -> bool:
+    """Site « sans GE et sans cuve » dans la clôture. S'il porte pourtant un stock (CM ou CK ≠ 0 : 21 sites, 3 935,6 L dans
+    la clôture de novembre), il est calculé comme un site avec cuve : sinon son stock figé disparaîtrait de la chaîne
+    (stock au 1er ≠ SF_c figé, contrôle de continuité KO)."""
+    return bool(dem.sans_cuve) and not float(dem.stock_fige_l or 0) and not float(dem.stock_releve_l or 0)
+
+
 # ─── Calcul d'un mois ────────────────────────────────────────────────────────────────────────────────────────────────
 
 def _bilan_engine(b) -> cs.Bilan:
@@ -270,7 +277,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
     d0 = min([d.date_releve for d in dems.values()] + [x[0].debut.jour for x in hist.values() if x] or [j0])
     d0 = max(d0, j - timedelta(days=360))
     d1 = min(j + timedelta(days=cs.FENETRE_APRES_J), au)
-    actifs = {s for s, d in dems.items() if not d.sans_cuve}
+    actifs = {s for s, d in dems.items() if not sans_cuve(d)}
     donnees = _donnees_terrain(actifs, d0, d1) if actifs else {}
     mvts = _mouvements(sites, d0, max(d1, j))
     th = _th(actifs, d0, min(d1, au - timedelta(days=1)))
@@ -298,7 +305,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
             elif prem and dem.releve_posterieur and mo.nature == cs.LIVRAISON and j0 < mo.jour <= dem.date_releve:
                 mo = cs.Mouvement(mo.jour, mo.litres, mo.nature, declaree_mois_precedent=True, ref=mo.ref)
             mv.append(mo)
-        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), sans_cuve=dem.sans_cuve)
+        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), sans_cuve=sans_cuve(dem))
         depart = cs.Borne(dem.date_releve, float(dem.stock_releve_l), "CLOTURE_NOV", "colonne CK")
         bilans = cs.chaine_terrain(depart, donnees.get(sid, []), ctx, [(a, m)], au=au, historique=hist.get(sid, []))
         sf_prec = figes.get(sid)

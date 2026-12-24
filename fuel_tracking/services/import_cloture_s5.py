@@ -214,6 +214,8 @@ def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = Fals
                 alertes.append(f"{x.site_id} : {nom} négatif ({v:.1f} L), importé tel quel")
             elif cap and v > float(cap) * 1.05:
                 alertes.append(f"{x.site_id} : {nom} {v:.1f} L au-dessus de la capacité ({float(cap):.0f} L), importé tel quel")
+        if x.sans_cuve and (x.cm or x.ck):
+            alertes.append(f"{x.site_id} : « sans GE et sans cuve » mais CM {x.cm:.1f} L / CK {x.ck:.1f} L : calculé comme un site avec cuve")
         if x.ce > j + timedelta(days=15) or x.ce < j - timedelta(days=45):
             alertes.append(f"{x.site_id} : relevé du {x.ce:%d/%m/%Y} loin du {j:%d/%m/%Y}")
     existants = {d.site_id: d for d in Dem.objects.all()}
