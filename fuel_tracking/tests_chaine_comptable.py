@@ -203,7 +203,7 @@ class CertificationUniqueTests(TestCase):
 
         c, u = admin()
         aq = self.bilan(cs.A_QUALIFIER, "S1")
-        self.assertEqual(CT.actions(aq, u), ["REFUSER"])                       # T23 : pas de « Certifier »
+        self.assertEqual(CT.actions(aq, u), ["QUALIFIER", "REFUSER"])          # T23 : pas de « Certifier »
         with self.assertRaisesMessage(CT.DecisionRefusee, "qualifier l'écart"):
             CT.decider(aq.pk, "CERTIFIER", "x", u)
         ouv = self.bilan(cs.PERIODE_OUVERTE, "S2", fin=None)

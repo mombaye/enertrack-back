@@ -96,6 +96,8 @@ class ChaineComptableView(APIView):
             r.pop("lignes", None)
         elif q == "a_commenter":   # régularisations > 50 L : commentaire obligatoire avant l'envoi
             r["lignes"] = [x for x in r["lignes"] if x.get("commentaire_obligatoire")]
+        elif q == "periode_ouverte":   # § 3.4 : sites en période ouverte, avec l'estimation pour information
+            r["lignes"] = [x for x in r["lignes"] if (x.get("certification") or {}).get("statut") == "PERIODE_OUVERTE"]
         return Response(r)
 
 
@@ -170,6 +172,76 @@ class BilanTerrainDecisionView(APIView):
         from fuel_tracking.services import certification_terrain as CT
 
         try:
-            return Response(CT.decider(pk, str(request.data.get("action") or ""), str(request.data.get("motif") or ""), request.user))
+            return Response(CT.decider(pk, str(request.data.get("action") or ""), str(request.data.get("motif") or ""), request.user,
+                                       nature=str(request.data.get("nature") or ""), litres=request.data.get("litres")))
         except CT.DecisionRefusee as e:
             return Response({"detail": str(e)}, status=e.status)
+
+
+#   GET /api/fuel-tracking/chaine-comptable/periode/?debut=&fin=[&site=][&page=][&limite=]   toute période (§ 5, S6)
+#   GET /api/fuel-tracking/chaine-comptable/relances/?mois=&etape=j-3|j+5|45j[&format=xlsx]  relances (§ 3.4)
+#   GET /api/fuel-tracking/chaine-comptable/journal/?mois=                                     journal estimation − relevé (§ 6)
+
+class ChainesPeriodeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from datetime import date
+
+        from fuel_tracking.services import periode_chaines as PC
+
+        p = request.query_params
+        try:
+            d1, d2 = date.fromisoformat(str(p.get("debut"))[:10]), date.fromisoformat(str(p.get("fin"))[:10])
+            page = max(1, int(p.get("page") or 1))
+            limite = max(1, min(int(p.get("limite") or 50), 200))
+        except (TypeError, ValueError):
+            return Response({"detail": "Période obligatoire : debut et fin (AAAA-MM-JJ)."}, status=400)
+        if d2 < d1 or (d2 - d1).days > 400:
+            return Response({"detail": "Période invalide (début ≤ fin, 400 jours au plus)."}, status=400)
+        site = (p.get("site") or "").strip().upper()
+        try:
+            return Response(PC.periode(d1, d2, {site} if site else None, page, limite))
+        except Exception as e:  # noqa: BLE001 — ENOC / Snowflake injoignables : message clair, jamais de chiffre inventé
+            import logging
+
+            logging.getLogger(__name__).exception("Chaînes sur la période %s → %s impossibles", d1, d2)
+            return Response({"detail": f"Calcul de la période impossible : {e.__class__.__name__}."}, status=503)
+
+
+class RelancesPeriodesOuvertesView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services import relances_periodes_ouvertes as R
+
+        mois = request.query_params.get("mois") or CC.mois_ouvert() or ""
+        etape = (request.query_params.get("etape") or "j-3").lower().replace(" ", "+")
+        if etape not in R.COLONNES:
+            return Response({"detail": "etape : j-3, j+5 ou 45j."}, status=400)
+        try:
+            if etape == "j-3":
+                lignes = R.liste_j_moins_3(mois)
+            elif etape == "j+5":
+                lignes = R.liste_residuelle(mois)
+            else:
+                lignes = R.lignes_45j(R.periodes_ouvertes_45j(seulement_nouvelles=False))
+        except CC.ChaineIndisponible as e:
+            return Response({"detail": str(e)}, status=400)
+        if request.query_params.get("format") == "xlsx":
+            r = HttpResponse(R.excel(etape, mois, lignes), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            r["Content-Disposition"] = f'attachment; filename="enertrack_relance_{etape.replace("+", "plus").replace("-", "moins")}_{mois}.xlsx"'
+            return r
+        jm3, j, jp5 = R.bornes(mois) if mois else (None, None, None)
+        return Response({"mois": mois, "etape": etape, "titre": R.TITRES[etape], "sites": len(lignes), "lignes": lignes,
+                         "dates": {"j_moins_3": jm3, "j": j, "j_plus_5": jp5}, "destinataires": len(R.destinataires())})
+
+
+class JournalEstimationsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services import chaine_comptable as CC
+
+        return Response(CC.journal_estimations(request.query_params.get("mois") or None))

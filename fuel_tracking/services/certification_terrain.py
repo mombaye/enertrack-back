@@ -5,8 +5,9 @@
    « certifié avec réserve », par le validateur, avec un commentaire.
 2. Verdict automatique : |écart| ≤ max(50 L ; 5 %) → certifié sans clic ; au-delà → « à qualifier ».
 3. Validateur (Fuel Manager ou Energy Desk Manager local ; admin) : seulement sur « à qualifier » et « avec réserve » :
-   - « à qualifier » : le bouton Certifier reste inactif tant que l'écart n'est pas qualifié (vol / vidange validés dans
-     ENOC, comptés en pertes qualifiées) ; il peut refuser avec un motif (reste non certifié) ;
+   - « à qualifier » : le bouton Certifier reste inactif tant que l'écart n'est pas qualifié : vol / vidange validés dans
+     ENOC, ou action QUALIFIER (vol, vidange, fuite → litres en pertes qualifiées ; erreur de relevé → sans perte) ;
+     il peut refuser avec un motif (reste non certifié) ;
    - « avec réserve » : certifier avec réserve (commentaire obligatoire) ou refuser ;
    - un bilan certifié automatiquement peut être contesté, motif obligatoire.
 4. A_RECERTIFIER : une décision prise sur des chiffres qui ont changé depuis (livraison saisie en retard, relevé corrigé)
@@ -21,7 +22,9 @@ from fuel_tracking.services import chaines_stock as cs
 CERTIFIE_AVEC_RESERVE = "CERTIFIE_AVEC_RESERVE"
 NON_CERTIFIE = "NON_CERTIFIE"
 A_RECERTIFIER = "A_RECERTIFIER"
-REFUSE, CONTESTE = "REFUSE", "CONTESTE"
+REFUSE, CONTESTE, QUALIFIE = "REFUSE", "CONTESTE", "QUALIFIE"
+NATURES_ECART = {"VOL": "Vol", "VIDANGE": "Vidange", "FUITE": "Fuite", "ERREUR_RELEVE": "Erreur de relevé"}
+NATURES_PERTE = ("VOL", "VIDANGE", "FUITE")   # litres comptés en pertes qualifiées ; erreur de relevé : aucune perte
 CERTIFIES = (cs.CERTIFIE, cs.CERTIFIE_ECART_QUALIFIE, CERTIFIE_AVEC_RESERVE)
 LIBELLES = {
     cs.CERTIFIE: "Certifié", cs.CERTIFIE_ECART_QUALIFIE: "Certifié, écart qualifié", CERTIFIE_AVEC_RESERVE: "Certifié avec réserve",
@@ -45,6 +48,11 @@ def empreinte(b) -> dict:
 def statut_effectif(b) -> str:
     if b.statut in (cs.PERIODE_OUVERTE, cs.NON_CALCULABLE):
         return b.statut
+    if b.decision == QUALIFIE:
+        if b.qualification_nature in NATURES_PERTE:
+            # les litres qualifiés sont des pertes du bilan : le verdict recalculé dit si l'écart restant est dans le seuil
+            return cs.CERTIFIE_ECART_QUALIFIE if b.statut in (cs.CERTIFIE, cs.CERTIFIE_ECART_QUALIFIE) else b.statut
+        return cs.CERTIFIE_ECART_QUALIFIE if (b.decision_empreinte or {}) == empreinte(b) else A_RECERTIFIER
     if b.decision:
         if (b.decision_empreinte or {}) != empreinte(b):
             return A_RECERTIFIER
@@ -70,14 +78,16 @@ def actions(b, user=None) -> list[str]:
         out.append("ANNULER")
     if auto == cs.A_VALIDER_RESERVE and st != CERTIFIE_AVEC_RESERVE:
         out.append("CERTIFIER_RESERVE")
-    if auto in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE) and b.decision != REFUSE:
+    if auto == cs.A_QUALIFIER and b.decision != QUALIFIE:
+        out.append("QUALIFIER")
+    if auto in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE) and b.decision not in (REFUSE, QUALIFIE):
         out.append("REFUSER")
     if auto in (cs.CERTIFIE, cs.CERTIFIE_ECART_QUALIFIE) and b.decision != CONTESTE:
         out.append("CONTESTER")
     return out
 
 
-def decider(bilan_id: int, action: str, motif: str, user) -> dict:
+def decider(bilan_id: int, action: str, motif: str, user, nature: str = "", litres=None) -> dict:
     from fuel_tracking.models import BilanTerrain
 
     if not peut_valider(user):
@@ -94,13 +104,47 @@ def decider(bilan_id: int, action: str, motif: str, user) -> dict:
         raise DecisionRefusee(f"Action « {action} » impossible sur un bilan « {LIBELLES.get(statut_effectif(b), b.statut)} ».")
     if action != "ANNULER" and not motif:
         raise DecisionRefusee("Motif / commentaire obligatoire.", 400)
+    q_nature, q_l = "", None
+    if action == "QUALIFIER":
+        q_nature = (nature or "").upper()
+        if q_nature not in NATURES_ECART:
+            raise DecisionRefusee("Nature de l'écart obligatoire : vol, vidange, fuite ou erreur de relevé.", 400)
+        if q_nature in NATURES_PERTE:
+            try:
+                q_l = round(float(str(litres).replace(",", ".")), 3)
+            except (TypeError, ValueError):
+                raise DecisionRefusee("Litres qualifiés obligatoires (nombre positif).", 400) from None
+            if q_l <= 0:
+                raise DecisionRefusee("Litres qualifiés obligatoires (nombre positif).", 400)
     if action == "ANNULER":
         b.decision, b.decision_motif, b.decision_par, b.decision_le, b.decision_empreinte = "", "", None, None, {}
+        b.qualification_nature, b.qualification_l = "", None
+    elif action == "QUALIFIER":
+        b.decision, b.decision_motif, b.decision_par, b.decision_le = QUALIFIE, motif, user, timezone.now()
+        b.qualification_nature, b.qualification_l, b.decision_empreinte = q_nature, q_l, empreinte(b)
     else:
         b.decision = {"CERTIFIER_RESERVE": CERTIFIE_AVEC_RESERVE, "REFUSER": REFUSE, "CONTESTER": CONTESTE}[action]
         b.decision_motif, b.decision_par, b.decision_le, b.decision_empreinte = motif, user, timezone.now(), empreinte(b)
-    b.save(update_fields=["decision", "decision_motif", "decision_par", "decision_le", "decision_empreinte"])
+    b.save(update_fields=["decision", "decision_motif", "decision_par", "decision_le", "decision_empreinte",
+                          "qualification_nature", "qualification_l"])
+    if action in ("QUALIFIER", "ANNULER") and (q_l or b.decision == ""):
+        _recalculer_site(b.site_id)   # les pertes qualifiées entrent dans le bilan et dans la chaîne comptable
+        b.refresh_from_db()
     return ligne(b, user)
+
+
+def _recalculer_site(site_id: str) -> None:
+    """Recalcul immédiat du site sur le mois ouvert de la chaîne (sinon : au calcul de la nuit)."""
+    import logging
+
+    from fuel_tracking.services import chaine_comptable as CC
+
+    try:
+        m = CC.mois_ouvert()
+        if m and CC.mois_calculable(m)[0]:
+            CC.calculer_mois(m, {site_id})
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("Recalcul du site %s après qualification impossible", site_id)
 
 
 def ligne(b, user=None) -> dict:
@@ -115,7 +159,9 @@ def ligne(b, user=None) -> dict:
             "certifie": st in CERTIFIES, "reserve_conversion": b.reserve_conversion, "bornes_figees": b.bornes_figees,
             "donnees_refusees": b.donnees_refusees, "decision": b.decision or None, "decision_motif": b.decision_motif or None,
             "decision_par": (b.decision_par.get_full_name() or b.decision_par.username) if b.decision_par else None,
-            "decision_le": b.decision_le, "actions": actions(b, user)}
+            "decision_le": b.decision_le, "actions": actions(b, user),
+            "qualification": ({"nature": b.qualification_nature, "libelle": NATURES_ECART.get(b.qualification_nature, b.qualification_nature),
+                               "litres": f(b.qualification_l)} if b.qualification_nature else None)}
 
 
 def bilans_du_mois(mois: str, site_id: str | None = None):
@@ -142,3 +188,37 @@ def compteurs(mois: str) -> dict:
         par[st] = par.get(st, 0) + 1
         sites[b.site_id] = sites.get(b.site_id, True) and st in CERTIFIES   # certifié si TOUS ses bilans du mois le sont
     return {"bilans": par, "sites": len(sites), "sites_certifies": sum(sites.values())}
+
+
+GRAVITE = (A_RECERTIFIER, cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, NON_CERTIFIE, cs.NON_CALCULABLE, cs.PERIODE_OUVERTE)
+
+
+def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
+    """Statut de certification de chaque site pour le mois (règle unique) : certifié si tous ses bilans le sont ; sinon le
+    statut le plus à traiter. Sert à la page « Bilan de stock par site » (T21 : même compteur que Suivi Conso)."""
+    par: dict[str, list[str]] = {}
+    qs = bilans_du_mois(mois)
+    if sites is not None:
+        qs = qs.filter(site_id__in=[str(s).upper() for s in sites])
+    for b in qs:
+        par.setdefault(b.site_id, []).append(statut_effectif(b))
+    out = {}
+    for sid, sts in par.items():
+        if all(s in CERTIFIES for s in sts):
+            st = CERTIFIE_AVEC_RESERVE if CERTIFIE_AVEC_RESERVE in sts else (
+                cs.CERTIFIE_ECART_QUALIFIE if cs.CERTIFIE_ECART_QUALIFIE in sts else cs.CERTIFIE)
+        else:
+            st = next(g for g in GRAVITE + tuple(sts) if g in sts)
+        out[sid] = {"statut": st, "libelle": LIBELLES.get(st, st), "certifie": st in CERTIFIES, "bilans": len(sts)}
+    return out
+
+
+def mois_regle_unique(fin) -> str | None:
+    """Mois (AAAA-MM) de la date de fin si la règle unique s'y applique (≥ premier mois de la chaîne), sinon None."""
+    from fuel_tracking.services import chaine_comptable as CC
+
+    if fin is None:
+        return None
+    pm = CC.premier_mois()
+    m = fin.strftime("%Y-%m")
+    return m if pm and m >= pm else None

@@ -156,6 +156,23 @@ class StockBalanceListView(APIView):
         total = qs.count()
         lo = (page - 1) * limit
         data = [row(b) for b in qs.order_by("statut_bilan", "site_id")[lo:lo + limit]]
+        # T21 (addendum v1.2.1 § 15.3-5) : à partir du premier mois de la chaîne, le statut et le compteur de certification
+        # sont ceux des bilans terrain (règle unique), les mêmes que Suivi Conso Fuel.
+        from fuel_tracking.services import certification_terrain as CT
+
+        cert_unique = None
+        try:
+            m_unique = CT.mois_regle_unique(used[1] if used else None)
+        except Exception:  # noqa: BLE001
+            m_unique = None
+        if m_unique:
+            st = CT.statuts_par_site(m_unique, {r["site_id"] for r in data})
+            for r in data:
+                r["certification_unique"] = st.get(str(r["site_id"]).upper())
+            k = CT.compteurs(m_unique)
+            cert_unique = {"mois": m_unique, **k, "libelles": CT.LIBELLES,
+                           "regle": "Règle unique (addendum v1.2.1 § 15.3) : bilans terrain, de relevé réel à relevé réel ; "
+                                    "certifié sans clic sous max(50 L ; 5 %), validateur au-delà. Même compteur que Suivi Conso Fuel."}
         period = balances_for_days(*used) if used else B.objects.none()
         totals = {r["statut_bilan"]: r["n"] for r in period.values("statut_bilan").annotate(n=Count("id"))}
         sources = {}
@@ -188,7 +205,8 @@ class StockBalanceListView(APIView):
                 "sources": sorted(sources),
                 "causes": sorted({v for v in period.values_list("cause_principale", flat=True) if v}),
             },
-            "can_validate": _peut_valider(request.user),
+            "can_validate": _peut_valider(request.user) and cert_unique is None,
+            "certification_unique": cert_unique,
             "formule": "conso_reelle = stock_initial + livraisons_truck + carte_total + transferts_entrants + rajouts "
                        "− transferts_sortants − retraits − vols − vidanges − stock_final",
             "seuils": __import__("fuel_tracking.services.stock_period_balance", fromlist=["cfg"]).cfg(),
@@ -248,6 +266,12 @@ class StockBalanceDetailView(APIView):
         if b is None:
             return Response({"detail": "Bilan introuvable."}, status=404)
         mvts = [{**m, "lien_enoc": enoc_link(m.get("reference")) if m.get("source") == "ENOC" else None} for m in b.mouvements or []]
+        from django.utils import timezone
+
+        from fuel_tracking.services import certification_terrain as CT
+
+        fin = timezone.localtime(b.observation_end).date() if timezone.is_aware(b.observation_end) else b.observation_end.date()
+        m_unique = CT.mois_regle_unique(fin)
         return Response({
             **row(b), "stock_initial_detail": b.stock_initial_detail, "stock_final_detail": b.stock_final_detail,
             "candidats": b.candidats, "mouvements": mvts, "mouvements_exclus": b.mouvements_exclus,
@@ -261,7 +285,10 @@ class StockBalanceDetailView(APIView):
             "priorite_valeurs": ["1. Litre directement déclaré", "2. cm converti, cuve validée avec plaque",
                                  "3. cm estimé, cuve géométrique sans plaque (ESTIMATION)", "4. cm estimé, cuve proposée à forte compatibilité (ESTIMATION)",
                                  "5. Aucun calcul si aucune cuve exploitable"],
-            "can_validate": _peut_valider(request.user),
+            "can_validate": _peut_valider(request.user) and not m_unique,
+            "certification_unique": ({"mois": m_unique, **(CT.statuts_par_site(m_unique, {b.site_id}).get(str(b.site_id).upper())
+                                                             or {"statut": None, "libelle": "Aucun bilan terrain", "certifie": False})}
+                                     if m_unique else None),
         })
 
 

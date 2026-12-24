@@ -280,6 +280,12 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
     actifs = {s for s, d in dems.items() if not sans_cuve(d)}
     donnees = _donnees_terrain(actifs, d0, d1) if actifs else {}
     mvts = _mouvements(sites, d0, max(d1, j))
+    for sid, pk, fj, nat, litres in (BilanTerrain.objects.filter(site_id__in=sites, decision="QUALIFIE", qualification_l__gt=0,
+                                                                  fin_jour__isnull=False)
+                                     .values_list("site_id", "pk", "fin_jour", "qualification_nature", "qualification_l")):
+        # § 15.3-3 / T23 : écart qualifié par le validateur dans EnerTrack → perte qualifiée, datée de la fin du bilan
+        mvts.setdefault(sid, []).append((cs.Mouvement(fj, float(litres), cs.VOL if nat == "VOL" else cs.VIDANGE,
+                                                      ref=f"qualification bilan {pk}"), f"BT{pk}", True))
     th = _th(actifs, d0, min(d1, au - timedelta(days=1)))
     caps = _capacites(actifs)
     deja = set()
@@ -321,6 +327,10 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         bilans_out[sid] = bilans
     if persister:
         _persister(mois, lignes, bilans_out)
+        try:
+            journaliser_estimations(mois, lignes, bilans_out)
+        except Exception:  # noqa: BLE001 — le journal ne bloque jamais le calcul
+            logger.exception("Journal des estimations (§ 6) impossible pour %s", mois)
         return resume(mois)          # relu en base : commentaires de régularisation compris
     coms = dict(L.objects.filter(mois=mois).values_list("site_id", "commentaire_regularisation"))
     for x in lignes:
@@ -368,6 +378,51 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
                                                  "methode_estimation", "alertes", "verdicts", "commentaire_obligatoire",
                                                  "certification", "pertes_ids", "passage")}
             obj.save()
+
+
+def journaliser_estimations(mois: str, lignes: list[dict], bilans: dict) -> int:
+    """§ 6 « suivi de la fiabilité » : quand un vrai relevé permet de recalculer le stock du dernier jour du mois
+    précédent (SF*_c), et que ce stock figé était une estimation (projeté, reporté, ou importé de la clôture Excel),
+    l'écart estimation − recalculé est enregistré, avec la méthode, la confiance et le nombre de jours de projection."""
+    from fuel_tracking.models import JournalEstimationReleve as J, LigneFinanceSite as L, StockComptableFige as Fig
+
+    prec = _mois(*cs.mois_precedent(*_am(mois)))
+    j0 = cs.dernier_jour(*_am(prec))
+    figes = {f.site_id: f for f in Fig.objects.filter(mois=prec)}
+    anciens = {o.site_id: o for o in L.objects.filter(mois=prec)}
+    n = 0
+    for x in lignes:
+        sid, star = x["site_id"], x.get("stock_recalcule_prec_l")
+        f = figes.get(sid)
+        if star is None or f is None or f.statut == cs.RELEVE:
+            continue
+        ancien = (anciens[sid].detail or {}) if sid in anciens else {}
+        releve = next((b.fin.jour for b in bilans.get(sid, []) if b.ferme and b.debut.jour < j0 <= b.fin.jour), None)
+        J.objects.update_or_create(site_id=sid, mois=prec, defaults={
+            "jour": j0, "statut_estimation": f.statut or f.origine, "methode": ancien.get("methode_estimation"),
+            "confiance": f.confiance or "", "jours_projection": ancien.get("jours_report"),
+            "estimation_l": f.stock_fin_l, "recalcule_l": _dec(star), "ecart_l": _dec(float(f.stock_fin_l) - star),
+            "releve_jour": releve})
+        n += 1
+    return n
+
+
+def journal_estimations(mois: str | None = None) -> dict:
+    """Synthèse du journal par méthode et par confiance (écart moyen absolu, part dans le seuil max(50 L ; 5 %))."""
+    from fuel_tracking.models import JournalEstimationReleve as J
+
+    qs = J.objects.all() if mois is None else J.objects.filter(mois=mois)
+    groupes: dict[str, dict] = {}
+    for o in qs:
+        for cle in (f"methode {o.methode or 'import'}", f"confiance {o.confiance or 'n.d.'}"):
+            g = groupes.setdefault(cle, {"n": 0, "abs": 0.0, "dans_seuil": 0})
+            e, est = abs(float(o.ecart_l)), abs(float(o.estimation_l))
+            g["n"] += 1
+            g["abs"] += e
+            g["dans_seuil"] += e <= max(cs.SEUIL_FIXE_L, cs.SEUIL_PCT / 100 * est)
+    return {"mois": mois, "lignes": qs.count(), "groupes": {k: {"n": g["n"], "ecart_moyen_abs_l": round(g["abs"] / g["n"], 1),
+                                                                 "pct_dans_seuil": round(100 * g["dans_seuil"] / g["n"])}
+                                                             for k, g in sorted(groupes.items())}}
 
 
 def _ligne_db(o) -> dict:
@@ -524,6 +579,25 @@ def chiffres_ecran(mois: str, site_ids: set[str] | None = None) -> dict | None:
             "source": "chaîne comptable : lignes Finance du mois" + (" (figées, envoyées à la Finance)" if all(x[5] for x in lignes) else " (provisoires)")}
 
 
+def chiffres_plusieurs_mois(mois: list[str], site_ids: set[str] | None = None) -> dict | None:
+    """§ 5.1 : addition des mois pleins (lignes Finance telles qu'envoyées, ou provisoires), sans recalcul."""
+    from fuel_tracking.services import periode_chaines as PC
+
+    pm = premier_mois()
+    if pm is None or mois[0] < pm:
+        return None
+    a = PC.agreger(mois, site_ids)
+    if not a["sites"]:
+        return None
+    t = a["totaux"]
+    prov = a["provisoires"]
+    return {"mois": f"{mois[0]} → {mois[-1]}", "demarrage": False, "sites": a["sites"], "manquants": a["sites_incomplets"],
+            "stock_debut_l": t["stock_debut_l"], "livraisons_l": t["livraisons_l"], "conso_declaree_l": t["conso_declaree_l"],
+            "stock_fin_l": t["stock_fin_l"], "conso_prec_l": None, "gele": not prov,
+            "source": "chaîne comptable : somme des mois " + ", ".join(mois)
+                      + (f" (PROVISOIRE : {', '.join(prov)} non envoyé(s))" if prov else " (tels qu'envoyés à la Finance)")}
+
+
 def version_ecran() -> str:
     """Change dès qu'une ligne Finance ou un stock figé change (clé du cache des totaux de l'écran)."""
     from django.db.models import Count, Max
@@ -539,11 +613,16 @@ def aligner_lignes_finance(kp: dict, d_from: date, d_to: date, site_ids: set[str
     """§ 15.5 : sur un mois entier de la chaîne, les lignes « Estimation » de l'écran (stock fin, stock fin N−1, conso,
     livraisons) prennent la valeur de la chaîne comptable : un seul chiffre par grandeur, le même que l'export Finance.
     Chaque ligne porte le nom de sa chaîne (`chaine`). Les autres lignes ne changent pas."""
-    mois_plein = d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month
-    if not mois_plein:
+    from fuel_tracking.services import periode_chaines as PC
+
+    try:
+        t, liste = PC.type_periode(d_from, d_to)
+    except ValueError:
+        return kp
+    if t == PC.ANALYSE:
         return kp
     try:
-        c = chiffres_ecran(d_to.strftime("%Y-%m"), site_ids)
+        c = chiffres_ecran(liste[0], site_ids) if t == PC.MOIS else chiffres_plusieurs_mois(liste, site_ids)
     except Exception:  # noqa: BLE001 — chaîne indisponible : l'écran garde ses estimations
         logger.exception("Chiffres de la chaîne comptable indisponibles pour l'écran")
         return kp

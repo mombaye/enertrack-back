@@ -320,6 +320,20 @@ def chaine_comptable_quotidienne(self):
     return {"statut": "ok", "mois": mois, "sites": r["sites"], "bloquant": r["bloquant"]}
 
 
+@shared_task(bind=True, name="fuel_tracking.relances_periodes_ouvertes", soft_time_limit=20 * 60, time_limit=25 * 60)
+@_exclusive("relances_periodes_ouvertes", 1800)
+def relances_periodes_ouvertes(self):
+    """Addendum v1.2.1 § 3.4 : liste J − 3 (mois en cours), liste résiduelle J + 5 (mois précédent), alertes > 45 jours.
+    Chaque envoi part au Fuel Manager et à l'Energy Desk local (mail + Excel) ; une alerte 45 j n'est envoyée qu'une fois."""
+    from fuel_tracking.services import relances_periodes_ouvertes as R
+
+    try:
+        return R.tache_du_jour()
+    except Exception:
+        logger.exception("[fuel_tracking] Échec des relances de périodes ouvertes")
+        return None
+
+
 @shared_task(bind=True, name="fuel_tracking.auto_compute_stock_balances", soft_time_limit=170 * 60, time_limit=180 * 60)
 @_exclusive("auto_compute_stock_balances", 3 * 3600)
 def auto_compute_stock_balances(self):

@@ -356,6 +356,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'billing.watchdog_stalled_imports',
         'schedule': crontab(minute='*/10'),
     },
+    'fuel-relances-periodes-ouvertes': {
+        # addendum v1.2.1 § 3.4 : relance J−3, liste résiduelle J+5, alerte > 45 jours de période ouverte
+        'task': 'fuel_tracking.relances_periodes_ouvertes',
+        'schedule': crontab(hour=7, minute=17),
+    },
     'fuel-chaine-comptable-quotidienne': {
         # addendum v1.2.1 : bilans terrain et lignes Finance provisoires du premier mois non envoyé à la Finance
         'task': 'fuel_tracking.chaine_comptable_quotidienne',
@@ -591,6 +596,8 @@ FUEL_PRIX_LITRE_FCFA = os.getenv("FUEL_PRIX_LITRE_FCFA", "636")
 # J + FUEL_GEL_FINANCE_JOURS (J = dernier jour du mois), pour que les relevés de J+1 à J+5 puissent fermer les bilans.
 FUEL_GEL_FINANCE_JOURS = int(os.getenv("FUEL_GEL_FINANCE_JOURS", "5"))
 FUEL_FINANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_FINANCE_DESTINATAIRES", "").split(",") if a.strip()]
+# Relances des périodes ouvertes (addendum v1.2.1 § 3.4). Vide = Fuel Managers et Energy Desk locaux actifs (e-mail du compte).
+FUEL_RELANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_RELANCE_DESTINATAIRES", "").split(",") if a.strip()]
 # A8 : destinataires du rapport et des alertes du batch d'estimation grid (en plus des rôles ESCO NRJ Desk / Grid Manager)
 GRID_ESTIMATION_DESTINATAIRES = [a.strip() for a in os.getenv("GRID_ESTIMATION_DESTINATAIRES", "").split(",") if a.strip()]
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")

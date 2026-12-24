@@ -361,6 +361,12 @@ def _feuilles_chaine(wb, entete, mois: str) -> None:
         ["Périodes ouvertes (estimé, non certifié)", None,
          f"{r['periodes_ouvertes']['sites']} site(s), {r['periodes_ouvertes']['conso_estimee_non_certifiee_l']} L"],
     ])
+    # § 3.4 : liste résiduelle à J + 5 jointe à la clôture, avec la conso projetée non certifiée
+    from fuel_tracking.services import relances_periodes_ouvertes as R
+
+    res = R.liste_residuelle(mois)
+    _feuille(wb.create_sheet("Périodes ouvertes"), entete, [lib for _, lib in R.COLONNES["j+5"]],
+             [[("oui" if x.get(k) else "non") if isinstance(x.get(k), bool) else x.get(k) for k, _ in R.COLONNES["j+5"]] for x in res])
 
 
 def export_erp(mois: str, user) -> tuple[str, bytes]:

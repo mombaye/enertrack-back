@@ -2386,6 +2386,11 @@ class BilanTerrain(models.Model):
     decision_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     decision_le = models.DateTimeField(null=True, blank=True)
     decision_empreinte = models.JSONField(default=dict, blank=True, help_text="Chiffres au moment de la décision (A_RECERTIFIER s'ils changent).")
+    # Qualification de l'écart par le validateur (§ 15.3-3, T23) : vol / vidange / fuite → litres en pertes qualifiées ;
+    # erreur de relevé → aucune perte. Le bilan devient « certifié, écart qualifié ».
+    qualification_nature = models.CharField(max_length=16, blank=True, default="", help_text="VOL, VIDANGE, FUITE, ERREUR_RELEVE")
+    qualification_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    alerte_45j_le = models.DateTimeField(null=True, blank=True, help_text="Alerte « période ouverte > 45 jours » envoyée (§ 3.4).")
 
     class Meta:
         ordering = ["site_id", "debut_jour"]
@@ -2439,3 +2444,29 @@ class LigneFinanceSite(models.Model):
 
     def __str__(self):
         return f"Finance {self.mois} {self.site_id} : {self.conso_declaree_l} L"
+
+
+class JournalEstimationReleve(models.Model):
+    """Suivi de la fiabilité des estimations (addendum v1.2.1 § 6) : chaque fois qu'un vrai relevé remplace un stock estimé
+    (stock comptable figé au dernier jour d'un mois, projeté ou reporté), l'écart entre les deux est enregistré, par méthode.
+    Sert à recaler les paliers de confiance (§ 12-3)."""
+
+    site_id = models.CharField(max_length=64, db_index=True)
+    mois = models.CharField(max_length=7, db_index=True, help_text="Mois dont le stock du dernier jour avait été estimé.")
+    jour = models.DateField(help_text="Dernier jour du mois (date de l'estimation).")
+    statut_estimation = models.CharField(max_length=20, blank=True, default="")
+    methode = models.PositiveSmallIntegerField(null=True, blank=True, help_text="Cascade § 6 : 1 théorique, 2 CPH, 3 taux du dernier bilan.")
+    confiance = models.CharField(max_length=12, blank=True, default="")
+    jours_projection = models.IntegerField(null=True, blank=True)
+    estimation_l = models.DecimalField(max_digits=12, decimal_places=3)
+    recalcule_l = models.DecimalField(max_digits=12, decimal_places=3, help_text="Stock au même jour recalculé avec le relevé réel (SF*_c).")
+    ecart_l = models.DecimalField(max_digits=12, decimal_places=3, help_text="estimation − recalculé (= régularisation R6).")
+    releve_jour = models.DateField(null=True, blank=True)
+    enregistre_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["mois", "site_id"]
+        constraints = [models.UniqueConstraint(fields=["site_id", "mois"], name="uniq_journal_estimation_site_mois")]
+
+    def __str__(self):
+        return f"Estimation {self.site_id} {self.mois} : écart {self.ecart_l} L"
