@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from django.http import HttpResponse
-from rest_framework.parsers import JSONParser
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -245,3 +245,32 @@ class JournalEstimationsView(APIView):
         from fuel_tracking.services import chaine_comptable as CC
 
         return Response(CC.journal_estimations(request.query_params.get("mois") or None))
+
+
+#   POST /api/fuel-tracking/chaine-comptable/comparaison/  (multipart : mois, fichier[, format=xlsx])  clôture en double (§ 13)
+
+class ComparaisonClotureView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+        from fuel_tracking.services import comparaison_cloture as CMP
+
+        if not CL.peut_envoyer(request.user):
+            return Response({"detail": "Réservé au Fuel Manager, au rôle ESCO Carburant et aux administrateurs."}, status=403)
+        f = request.FILES.get("fichier")
+        mois = str(request.data.get("mois") or "")
+        if f is None or not mois:
+            return Response({"detail": "Fichier de clôture et mois obligatoires."}, status=400)
+        if f.size > 60 * 1024 * 1024:
+            return Response({"detail": "Fichier trop volumineux (60 Mo au plus)."}, status=400)
+        try:
+            r = CMP.comparer(mois, f.read(), f.name)
+        except CMP.FichierNonReconnu as e:
+            return Response({"detail": str(e)}, status=400)
+        if str(request.data.get("format") or request.query_params.get("format") or "") == "xlsx":
+            resp = HttpResponse(CMP.excel(r), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            resp["Content-Disposition"] = f'attachment; filename="comparaison_cloture_{mois}.xlsx"'
+            return resp
+        r["lignes"] = [y for y in r["lignes"] if y["resultat"] != CMP.CONCORDANT][:200]
+        return Response(r)
