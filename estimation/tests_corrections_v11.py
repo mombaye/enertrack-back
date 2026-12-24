@@ -30,8 +30,19 @@ class PerimetreTests(TestCase):
             SonatelInvoice.objects.create(batch=self.ib, numero_compte_contrat="X", numero_facture=f"F{site.pk}",
                                           site=site, date_debut_periode=d, date_fin_periode=d + timedelta(days=29),
                                           conso_facturee=D("1000"))
-        ExternalEstimationUpload.objects.create(year=2026, month=10, site=self.prov, site_id_raw="STL_4")
-        ExternalEstimationUpload.objects.create(year=2026, month=10, site=None, site_id_raw="TMB_9")
+        ExternalEstimationUpload.objects.create(year=2026, month=10, site=self.prov, site_id_raw="STL_4",
+                                                conso_kwh=D("900"), source_raw="gFMS")
+        ExternalEstimationUpload.objects.create(year=2026, month=10, site=None, site_id_raw="TMB_9",
+                                                conso_kwh=D("500"), source_raw="Estimation Théorique")
+        # mesuré en prod le 24/12 : lignes off-grid à 0 kWh et fournisseurs tiers, hors périmètre
+        self.offgrid = Site.objects.create(site_id="DKR_6", name="F")
+        self.tiers = Site.objects.create(site_id="DKR_7", name="G")
+        ExternalEstimationUpload.objects.create(year=2026, month=10, site=self.offgrid, site_id_raw="DKR_6",
+                                                conso_kwh=D("0"), source_raw="Hors Scope/ Off-grid / Sntl")
+        ExternalEstimationUpload.objects.create(year=2026, month=10, site=self.tiers, site_id_raw="DKR_7",
+                                                conso_kwh=D("800"), source_raw="Fournisseurs Tiers")
+        ExternalEstimationUpload.objects.create(year=2026, month=10, site=None, site_id_raw="KLK_8",
+                                                conso_kwh=None, source_raw="No Grid")
 
     def test_A1_perimetre_elargi_avec_motifs(self):
         p = perimetre_batch(2026, 11)
@@ -39,7 +50,10 @@ class PerimetreTests(TestCase):
         self.assertEqual(motifs, {"DKR_1": "IN_SCOPE", "THS_3": "FACTURE_6M", "STL_4": "PROVISION_GM"})
         self.assertEqual(list(p["hors"].values()), [self.hors])
         self.assertEqual(p["hors_signales"], ["DKR_2"])          # hors périmètre mais facturé : à confirmer (B1)
-        self.assertEqual(p["inconnus"], ["TMB_9"])
+        self.assertEqual(p["inconnus"], ["TMB_9"])                # KLK_8 « No Grid » : pas compté
+        self.assertEqual(p["provision_gm_nb"], 2)
+        self.assertEqual(p["provision_gm_ecartees"],
+                         {"Hors Scope/ Off-grid / Sntl": 1, "Fournisseurs Tiers": 1, "No Grid": 1})
 
     def test_A1_rapport_de_completude(self):
         b = EstimationBatch.objects.create(year=2026, month=11, s_brut=D("1.25"), s_hors_bornes=True,

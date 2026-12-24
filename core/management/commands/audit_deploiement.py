@@ -207,9 +207,13 @@ class Command(BaseCommand):
                     self._ko(f"batch {b.label} : S brut {b.s_brut} hors bornes, à valider par l'Energy Desk")
         py, pm = (y, mth - 1) if mth > 1 else (y - 1, 12)
         nprov = ExternalEstimationUpload.objects.filter(year=py, month=pm).count()
-        self._check(nprov > 0, f"provision du Grid Manager {py}-{pm:02d} importée : {nprov} site(s)",
+        self._check(nprov > 0, f"provision du Grid Manager {py}-{pm:02d} importée : {nprov} ligne(s)",
                     f"provision du Grid Manager {py}-{pm:02d} non importée : contrôle des sites absents impossible (A1)")
         p = perimetre_batch(y, mth)
+        if nprov:
+            ec = p.get("provision_gm_ecartees") or {}
+            self._info(f"lignes retenues pour le périmètre : {p['provision_gm_nb']} · écartées (0 kWh ou hors périmètre) : "
+                       f"{sum(ec.values())}" + (" — " + ", ".join(f"{k} {v}" for k, v in sorted(ec.items(), key=lambda x: -x[1])[:6]) if ec else ""))
         motifs = {}
         for _, motif in p["sites"].values():
             motifs[motif] = motifs.get(motif, 0) + 1

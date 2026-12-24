@@ -667,12 +667,38 @@ def _mois_precedent(year: int, month: int) -> tuple[int, int]:
     return (year, month - 1) if month > 1 else (year - 1, 12)
 
 
+# Sources du fichier Provisions qui ne sont pas du périmètre EnerTrack (note du 22/12, B1) : sites off-grid / hors
+# scope, sans réseau, fournisseurs tiers (étape 5 non implémentée). Comparaison insensible à la casse, par fragment.
+SOURCES_PROVISION_HORS_PERIMETRE = ("hors scope", "off-grid", "no grid", "fournisseurs tiers")
+
+
+def _provision_gm(year: int, month: int):
+    """
+    Lignes de la provision du Grid Manager qui comptent pour le périmètre (A1) : conso > 0 et source hors de
+    SOURCES_PROVISION_HORS_PERIMETRE. Mesuré en prod le 24/12 sur octobre : 3 430 lignes dont 1 414
+    « Hors Scope / Off-grid / Sntl » à 0 kWh, qui faisaient entrer 1 261 sites à tort.
+    Retourne (queryset retenu, {source: nb lignes écartées}).
+    """
+    from django.db.models import Count, Q
+    from .models import ExternalEstimationUpload
+
+    tout = ExternalEstimationUpload.objects.filter(year=year, month=month)
+    hors = Q()
+    for frag in SOURCES_PROVISION_HORS_PERIMETRE:
+        hors |= Q(source_raw__icontains=frag)
+    retenu = tout.filter(conso_kwh__gt=0).exclude(hors)
+    ecartes = {r["source_raw"] or "n.d.": r["n"]
+               for r in tout.exclude(pk__in=retenu.values("pk")).values("source_raw").annotate(n=Count("id"))}
+    return retenu, ecartes
+
+
 def perimetre_batch(year: int, month: int) -> dict:
     """
     A1.3 : sites à estimer = sites IN_SCOPE (redevance grid, payés par Aktivco ou déclarés IN_SCOPE — un site
     IN_SCOPE sans redevance grid, souvent off-grid, n'est pas ajouté par ce seul critère),
     plus tout site ayant une facture SENELEC dans les 6 derniers mois, plus tout site de la provision du
-    Grid Manager du mois précédent (fichier Provisions importé). Les sites déclarés hors périmètre
+    Grid Manager du mois précédent (fichier Provisions importé ; lignes à conso > 0 hors sources off-grid,
+    no grid et fournisseurs tiers, voir _provision_gm). Les sites déclarés hors périmètre
     (grid_fee = False) restent à l'étape 0 ; ceux qui ont pourtant une facture ou une provision sont listés
     pour le Grid Manager (B1).
     Retourne {"sites": {pk: (site, motif)}, "hors": {pk: site}, "hors_signales": [...], "inconnus": [...],
@@ -681,7 +707,6 @@ def perimetre_batch(year: int, month: int) -> dict:
     from billing.models import SonatelInvoice
     from core.models import Site
     from django.db.models import Q
-    from .models import ExternalEstimationUpload
 
     debut = date(year, month, 1)
     y6, m6 = year, month
@@ -700,7 +725,7 @@ def perimetre_batch(year: int, month: int) -> dict:
                    .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
                    .values_list("site_id", flat=True).distinct())
     py, pm = _mois_precedent(year, month)
-    provision = ExternalEstimationUpload.objects.filter(year=py, month=pm)
+    provision, ecartes = _provision_gm(py, pm)
     prov_ids = set(provision.filter(site__isnull=False).values_list("site_id", flat=True))
     inconnus = sorted(set(provision.filter(site__isnull=True).values_list("site_id_raw", flat=True)))
 
@@ -711,6 +736,7 @@ def perimetre_batch(year: int, month: int) -> dict:
             sites[s.pk] = (s, motif)
     return {"sites": sites, "hors": hors, "hors_signales": hors_signales, "inconnus": inconnus,
             "provision_gm_mois": f"{py}-{pm:02d}", "provision_gm_nb": provision.count(),
+            "provision_gm_ecartees": ecartes,
             "provision_gm_ids": prov_ids}
 
 
@@ -872,6 +898,7 @@ def launch_estimation_batch(batch_id: int) -> None:
 
         rapport = {
             "provision_gm_mois": perim["provision_gm_mois"], "provision_gm_nb": perim["provision_gm_nb"],
+            "provision_gm_ecartees": perim["provision_gm_ecartees"],
             "provision_gm_ids": sorted(perim["provision_gm_ids"]),
             "sites_inconnus_provision_gm": perim["inconnus"][:500],
             "hors_scope_avec_facture_ou_provision": perim["hors_signales"][:500],
