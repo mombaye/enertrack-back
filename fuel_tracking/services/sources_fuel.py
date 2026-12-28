@@ -91,6 +91,23 @@ def mois_attendus(aujourd_hui: date, n: int = 3) -> list[str]:
     return sorted(out)
 
 
+VERSION_REGLES = "Addendum v1.2.1, corrections du 28/12/2026"
+
+
+def regles_en_vigueur() -> dict:
+    """Règles réellement appliquées par le calcul, lues dans le moteur : la page Documentation ne peut plus être en retard."""
+    from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services import chaines_stock as cs
+
+    dem = CC.mois_demarrage()
+    return {"version": VERSION_REGLES, "mois_cloture_importe": dem, "moteur_depuis": CC.premier_mois(),
+            "ordre_sources": [{"code": s, "libelle": cs.LIBELLE_SOURCE[s]} for s in cs.ordre_sources()],
+            "fenetre_avant_j": cs.FENETRE_AVANT_J, "fenetre_apres_j": cs.FENETRE_APRES_J,
+            "seuil_fixe_l": cs.SEUIL_FIXE_L, "seuil_pct": cs.SEUIL_PCT, "ticket_valide_age_max_j": CC.age_max_ticket(),
+            "ticket_tolerance_l": cs.TICKET_TOLERANCE_L, "ticket_tolerance_pct": cs.TICKET_TOLERANCE_PCT,
+            "commentaire_regularisation_l": cs.SEUIL_COMMENTAIRE_REGUL_L, "alerte_periode_ouverte_j": cs.ALERTE_PERIODE_OUVERTE_J}
+
+
 def sources(journal: int = 30) -> dict:
     from core.sync_freshness import sync_freshness
     from fuel_tracking.models import FuelImportBatch as B
@@ -128,7 +145,7 @@ def sources(journal: int = 30) -> dict:
     if s5:
         cl.setdefault(*s5)
     attendus = mois_attendus(today)
-    return {"genere_le": now, "alerte_jours": ALERTE_JOURS, "sources": lignes,
+    return {"genere_le": now, "alerte_jours": ALERTE_JOURS, "sources": lignes, "regles": regles_en_vigueur(),
             "nb_alertes": sum(1 for x in lignes if x["alerte"]), "journal": j,
             "closing": {"mois": {m: cl.get(m) for m in attendus}, "manquants": [m for m in attendus if m not in cl],
                         "couverture_enoc": couverture_enoc(today)}}

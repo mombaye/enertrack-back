@@ -253,6 +253,25 @@ class ControleTests(Base):
             self.assertEqual(c.get("/api/fuel-tracking/chaine-comptable/controle-enoc/?mois=2026-12&type=X").status_code, 400)
             self.assertEqual(c.get("/api/fuel-tracking/chaine-comptable/controle-enoc/?mois=abc").status_code, 400)
 
+    def test_a10_zero_litre_contredit_par_une_hauteur(self):
+        from fuel_tracking.services import releves_terrain_enoc as TE
+
+        demarrage("SIM_01")
+        demarrage("SIM_02")
+        doc = {"type": TE.TYPE_MONGO, "date_releve": "2026-12-30", "status": "submitted"}
+        TE.importer([{**doc, "code": "REL-D", "site_id": "SIM_01", "level_liters": 0, "level_cm": 45},
+                     {**doc, "code": "REL-V", "site_id": "SIM_02", "level_liters": 0, "level_cm": 0}])
+        lus = TE.releves({"SIM_01", "SIM_02"}, D(2026, 12, 1), D(2027, 1, 5))
+        self.assertNotIn(("SIM_01", D(2026, 12, 30)), lus)                   # sans cuve connue : aucun litre, jamais 0 L
+        self.assertEqual(lus[("SIM_02", D(2026, 12, 30))]["litres"], 0.0)    # vraie cuve vide : 0 L gardé
+        g = S._parse_guard_doc({"date_releve": "2026-12-29", "tanks": [{"level_liters": 0, "level_cm": 45}]})
+        self.assertEqual((g["litres"], g["cm_sans_litres"]), (None, 45.0))
+        self.assertEqual(S._parse_guard_doc({"date_releve": "2026-12-29", "tanks": [{"level_liters": 0, "level_cm": 0}]})["litres"], 0.0)
+        self.gardien("SIM_02", D(2026, 12, 29), None, cm_sans_litres=45.0)
+        with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 4)):
+            r = [x for x in K.liste("2026-12", limite=100)["lignes"] if x["type"] == K.CONTREDIT]
+        self.assertEqual({(x["site_id"], x["valeur"]) for x in r}, {("SIM_01", "45 cm"), ("SIM_02", "45 cm")})
+
     def test_enoc_injoignable_est_dit(self):
         demarrage()
         with mock.patch.object(K, "_gardiens_futurs", side_effect=RuntimeError):
@@ -371,6 +390,8 @@ class CommandesTests(Base):
         t = out.getvalue()
         for i in range(1, 16):
             self.assertIn(f"P1-{i} ", t)
+        for x in ("P2 E7 ", "P2 Doc ", "A10 "):
+            self.assertIn(x, t)
         self.assertNotIn("Traceback", t)
         self.assertNotIn("interrompu", t)
 
@@ -391,9 +412,29 @@ class EcransTests(Base):
             s = c.get("/api/fuel-tracking/sources/").json()["closing"]
         self.assertTrue(s["mois"]["2026-11"])
         self.assertNotIn("2026-11", s["manquants"])
+        g = c.get("/api/fuel-tracking/sources/").json()["regles"]            # Documentation : règles lues dans le moteur
+        self.assertIn("v1.2.1", g["version"])
+        self.assertEqual([x["code"] for x in g["ordre_sources"]], ["RELEVE_ENOC", "GARDIENNAGE", "REFUELING"])
+        self.assertEqual((g["seuil_fixe_l"], g["seuil_pct"], g["ticket_valide_age_max_j"], g["mois_cloture_importe"]), (50.0, 5.0, 15, "2026-11"))
 
     def test_relance_excel(self):
         demarrage()
         c, _ = admin()
         r = c.get("/api/fuel-tracking/chaine-comptable/relances/?mois=2026-12&etape=j-3&fichier=xlsx")
         self.assertEqual((r.status_code, r.content[:2]), (200, b"PK"))
+
+
+class OrdreSourcesTests(TestCase):
+    """E7 : priorité des sources le même jour, réglable."""
+
+    def test_ordre_reglable_et_applique(self):
+        from django.test import override_settings
+
+        self.assertEqual(cs.ordre_sources(), cs.ORDRE_SOURCES)
+        j = D(2026, 12, 31)
+        d = [cs.Donnee(j, cs.RELEVE_ENOC, stock_l=300.0), cs.Donnee(j, cs.GARDIENNAGE, stock_l=280.0)]
+        self.assertEqual(cs.choisir_fin(d, D(2026, 11, 30), j, 1000)[0].stock_l, 300.0)
+        with override_settings(FUEL_ORDRE_SOURCES="gardiennage, INCONNU"):   # code inconnu ignoré, sources oubliées après
+            self.assertEqual(cs.ordre_sources(), (cs.GARDIENNAGE, cs.RELEVE_ENOC, cs.REFUELING))
+            self.assertEqual(cs.choisir_fin(d, D(2026, 11, 30), j, 1000)[0].stock_l, 280.0)
+            self.assertEqual(cs.premiere_donnee(d, D(2026, 11, 30), j, 1000)[0].stock_l, 280.0)

@@ -131,6 +131,13 @@ def filtered(params):
     return qs, start, end
 
 
+def _priorite_chaine() -> list[str]:
+    """Ordre réellement appliqué par les chaînes de stock (E7, réglable), pour les mois de la règle unique."""
+    from fuel_tracking.services import chaines_stock as cs
+
+    return [f"{i}. {cs.LIBELLE_SOURCE[x]}" for i, x in enumerate(cs.ordre_sources(), 1)]
+
+
 class StockBalanceListView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -280,7 +287,7 @@ class StockBalanceDetailView(APIView):
             "certifications": [{"action": c.action, "commentaire": c.comment, "utilisateur": c.user_label or (c.user.username if c.user_id else None),
                                 "date": c.created_at, "valeurs_certifiees": c.snapshot, "toujours_valide": c.fingerprint == b.fingerprint}
                                for c in b.certifications.select_related("user")],
-            "priorite_sources": ["1. Closing mensuel validé", "2. Relevé terrain gardiennage validé (Loliforce / SCSS)",
+            "priorite_sources": _priorite_chaine() if m_unique else ["1. Closing mensuel validé", "2. Relevé terrain gardiennage validé (Loliforce / SCSS)",
                                  "3. Relevé ENOC qualifié (statut éligible)", "4. Autre source identifiée (marquée)"],
             "priorite_valeurs": ["1. Litre directement déclaré", "2. cm converti, cuve validée avec plaque",
                                  "3. cm estimé, cuve géométrique sans plaque (ESTIMATION)", "4. cm estimé, cuve proposée à forte compatibilité (ESTIMATION)",

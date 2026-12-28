@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 REFUSE, RECENT, ANCIEN, SANS_REF, PONCTION, COMPTEUR, FUTUR, MUET, NON_INTEGRE = (
     "TICKET_REFUSE", "VALIDE_RECENT", "VALIDE_ANCIEN", "SANS_NUMERO", "PONCTION_SANS_RETRAIT", "COMPTEUR_SUSPECT", "DATE_FUTURE",
     "SANS_DONNEE", "NON_INTEGRE")
+CONTREDIT = "ZERO_LITRE_AVEC_CM"
 TYPES = {
     REFUSE: "Ticket refusé comme borne (la quantité reste une entrée)",
     RECENT: "Validé non clôturé, compté, livraison non confirmée",
@@ -27,6 +28,7 @@ TYPES = {
     SANS_REF: "Mouvement sans numéro ENOC, non compté",
     PONCTION: "Ponction ajoutée sans retrait sur un site source",
     COMPTEUR: "Compteur horaire suspect",
+    CONTREDIT: "0 L saisi avec une hauteur de cuve en cm",
     FUTUR: "Date dans le futur",
     MUET: "Site GE sans donnée ENOC depuis J−15",
 }
@@ -36,7 +38,7 @@ COLONNES = (("type_libelle", "Anomalie"), ("site_id", "Site"), ("site_name", "No
 PONCTION_JOURS = 7          # retrait cherché à ± 7 jours sur le site source
 COMPTEUR_SITES_MIN = 3      # même valeur relevée sur au moins 3 sites
 RECUL_J = 90                # tickets validés non clôturés : validés depuis 90 jours au plus avant le début du mois
-CACHE = "fuel-controle-enoc-v1:"
+CACHE = "fuel-controle-enoc-v2:"
 
 
 def _cc():
@@ -69,8 +71,9 @@ def _gardiens_futurs(sites: set[str], apres: date) -> list[dict]:
     return out
 
 
-def _compteurs(sites: set[str], d0: date, d1: date, tickets) -> list[tuple]:
-    """(site, jour, valeur, référence, technicien) de chaque compteur horaire saisi dans la période."""
+def _compteurs(sites: set[str], d0: date, d1: date, tickets, contredits: list | None = None) -> list[tuple]:
+    """(site, jour, valeur, référence, technicien) de chaque compteur horaire saisi dans la période. `contredits` reçoit les relevés
+    de gardien à 0 L avec une hauteur en cm (site, jour, cm), lus en même temps."""
     from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
     from fuel_tracking.services import releves_terrain_enoc as TE
     from fuel_tracking.services import stock_initial_sources as SI
@@ -93,6 +96,8 @@ def _compteurs(sites: set[str], d0: date, d1: date, tickets) -> list[tuple]:
     except Exception:  # noqa: BLE001
         guards = {}
     for (s, j), g in (guards or {}).items():
+        if contredits is not None and (g or {}).get("cm_sans_litres"):
+            contredits.append((str(s).upper(), j, float(g["cm_sans_litres"])))
         if (g or {}).get("compteur") is not None:
             out.append((str(s).upper(), j, float(g["compteur"]), "relevé de gardien", None))
     return out
@@ -184,7 +189,8 @@ def anomalies(mois: str, au: date | None = None) -> dict:
     ponctions = {"ajoutes_l": round(sum(x[2].litres for x in rajouts), 1), "retires_l": round(sum(x[1].litres for x in retraits), 1)}
 
     # Compteurs horaires
-    cpt = _compteurs(ge, d0, d1, tickets) if ge else []
+    contredits: list[tuple] = []
+    cpt = _compteurs(ge, d0, d1, tickets, contredits) if ge else []
     par_val: dict[float, set] = {}
     par_site: dict[str, list] = {}
     for x in cpt:
@@ -207,9 +213,22 @@ def anomalies(mois: str, au: date | None = None) -> dict:
                         + (f", alors que le GE a marché ({cs._fmt(sum(t_))} de conso théorique)" if t_ else ""),
                         jour=x[1], ref=x[3], tech=x[4], nature="Compteur horaire", valeur=f"{x[2]:g} h")
 
-    # Dates futures : relevés de terrain (registre) et de gardien (ENOC)
     from fuel_tracking.models import FuelStockObservation as Obs
+    from fuel_tracking.services.releves_terrain_enoc import MENTION_0L
 
+    # 0 L contredit par une hauteur de cuve (A10)
+    for s, jr, cm in contredits:
+        ajouter(CONTREDIT, s, f"{cm:g} cm mesurés mais 0 L saisi : relevé de gardien non retenu", jour=jr, nature="Relevé de gardien",
+                valeur=f"{cm:g} cm")
+    for s, when, ref, u, cm, est in (Obs.objects.filter(source_type="ENOC_TERRAIN", site_id__in=list(ge), level_raw__endswith=MENTION_0L,
+                                                        observation_datetime__date__gte=d0, observation_datetime__date__lte=d1)
+                                     .exclude(validation_status="REJECTED")
+                                     .values_list("site_id", "observation_datetime", "source_reference", "source_user", "level_value", "estimated_liters")):
+        ajouter(CONTREDIT, s, f"{float(cm):g} cm mesurés mais 0 L saisi : "
+                + (f"hauteur convertie avec réserve ({cs._fmt(float(est))})" if est is not None else "voir la conversion de la cuve"),
+                jour=CC._jour(when), ref=ref, tech=u, nature="Relevé de terrain", valeur=f"{float(cm):g} cm")
+
+    # Dates futures : relevés de terrain (registre) et de gardien (ENOC)
     for s, when, ref, u, lit in (Obs.objects.filter(source_type__in=("ENOC", "ENOC_TERRAIN"), site_id__in=list(dems), observation_datetime__date__gt=au)
                                  .exclude(validation_status="REJECTED")
                                  .values_list("site_id", "observation_datetime", "source_reference", "source_user", "level_liters")):

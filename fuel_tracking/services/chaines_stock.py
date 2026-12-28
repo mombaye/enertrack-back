@@ -28,6 +28,23 @@ ORDRE_SOURCES = (RELEVE_ENOC, GARDIENNAGE, REFUELING)
 LIBELLE_SOURCE = {RELEVE_ENOC: "Relevé ENOC", GARDIENNAGE: "Gardiennage", REFUELING: "Ticket refueling",
                   "CLOTURE_NOV": "Clôture de novembre (CK)"}
 
+
+
+def ordre_sources() -> tuple[str, ...]:
+    """E7 : ordre des sources le même jour, réglable (FUEL_ORDRE_SOURCES, codes séparés par des virgules). Un code inconnu est
+    ignoré ; une source oubliée reste admise, après les autres. Sans réglage : ORDRE_SOURCES."""
+    try:
+        from django.conf import settings
+
+        voulu = getattr(settings, "FUEL_ORDRE_SOURCES", None) or ()
+    except Exception:  # noqa: BLE001 — moteur utilisé hors Django
+        voulu = ()
+    if isinstance(voulu, str):
+        voulu = voulu.split(",")
+    choix = list(dict.fromkeys(x.strip().upper() for x in voulu if x.strip().upper() in ORDRE_SOURCES))
+    return tuple(choix + [x for x in ORDRE_SOURCES if x not in choix])
+
+
 # --- Mouvements ---
 LIVRAISON, RAJOUT, RETRAIT, VOL, VIDANGE = "LIVRAISON", "RAJOUT", "RETRAIT", "VOL", "VIDANGE"
 ECART_INVENTAIRE = "ECART_INVENTAIRE"   # P1-8 : stock qui n'existait que dans les comptes ; ni conso ni perte
@@ -291,11 +308,11 @@ def lire_ticket(t: Ticket, gel: date, age_max_j: int = TICKET_VALIDE_AGE_MAX_J) 
 
 def choisir_fin(donnees: Iterable[Donnee], apres: date, j: date, capacite_l: float | None,
                 avant_j: int = FENETRE_AVANT_J, apres_j: int = FENETRE_APRES_J,
-                ordre: Sequence[str] = ORDRE_SOURCES) -> tuple[Borne | None, list[dict]]:
+                ordre: Sequence[str] | None = None) -> tuple[Borne | None, list[dict]]:
     """Borne de fin du bilan mesuré (§ 3.1) : donnée datée de J, sinon la plus proche de J dans [J − 15 ; J + 5]
-    (égalité : celle d'après J) ; le même jour : relevé ENOC, gardiennage, refueling. Seules les données postérieures
-    au début (`apres`) comptent. Renvoie aussi les données refusées (alertes)."""
-    rang = {s: i for i, s in enumerate(ordre)}
+    (égalité : celle d'après J) ; le même jour : `ordre_sources()` (relevé ENOC, gardiennage, refueling). Seules les données
+    postérieures au début (`apres`) comptent. Renvoie aussi les données refusées (alertes)."""
+    rang = {s: i for i, s in enumerate(ordre or ordre_sources())}
     lo, hi = max(j - timedelta(days=avant_j), apres + timedelta(days=1)), j + timedelta(days=apres_j)
     cands = sorted((d for d in donnees if lo <= d.jour <= hi),
                    key=lambda d: (abs((d.jour - j).days), 0 if d.jour >= j else 1, rang.get(d.source, 99), d.ref))
@@ -403,9 +420,9 @@ def bilan_mesure(debut: Borne, fin: Borne | None, ctx: Contexte, au: date | None
 
 
 def premiere_donnee(donnees: Iterable[Donnee], apres: date, jusqu_au: date, capacite_l: float | None,
-                    ordre: Sequence[str] = ORDRE_SOURCES) -> tuple[Borne | None, list[dict]]:
+                    ordre: Sequence[str] | None = None) -> tuple[Borne | None, list[dict]]:
     """Première donnée valide après `apres` (fermeture d'une période ouverte, § 3.4 : « au prochain relevé »)."""
-    rang = {s: i for i, s in enumerate(ordre)}
+    rang = {s: i for i, s in enumerate(ordre or ordre_sources())}
     refus = []
     for d in sorted((d for d in donnees if apres < d.jour <= jusqu_au), key=lambda d: (d.jour, rang.get(d.source, 99), d.ref)):
         v, motif = valeur_borne(d, capacite_l)

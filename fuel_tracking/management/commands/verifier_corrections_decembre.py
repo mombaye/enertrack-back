@@ -32,7 +32,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **o):
         self.n = {"OK": 0, "KO": 0, "INFO": 0}
-        for f in (self.novembre, self.finance, self.tickets, self.vols, self.controle, self.moteur):
+        for f in (self.novembre, self.finance, self.tickets, self.vols, self.controle, self.moteur, self.points_p2):
             try:
                 f(o)
             except Exception as e:  # noqa: BLE001 — un contrôle en erreur n'arrête pas les autres
@@ -146,3 +146,16 @@ class Command(BaseCommand):
                   f"{len(est)} site(s) estimés")
         sans = [(s_, y["nature"]) for s_, v in vals.items() for y in v.get("mouvements") or [] if not y["ref"]]
         self.dire(not sans, "P1-13 ", "Chaque mouvement porte son numéro de demande ENOC", f"{len(sans)} sans numéro {sans[:5]}")
+
+    def points_p2(self, o):
+        """Points P2 du document et remarque A10 de l'audit (le chaînage, la certification et les relances : verifier_addendum_v121)."""
+        from fuel_tracking.services import chaines_stock as cs
+        from fuel_tracking.services import controle_enoc as K
+        from fuel_tracking.services.sources_fuel import regles_en_vigueur
+
+        r = regles_en_vigueur()
+        self.dire(set(cs.ordre_sources()) == set(cs.ORDRE_SOURCES), "P2 E7 ", "Priorité des sources réglable (FUEL_ORDRE_SOURCES)",
+                  " puis ".join(x["libelle"] for x in r["ordre_sources"]))
+        self.dire("v1.2.1" in r["version"], "P2 Doc ", "La page Documentation lit les règles du calcul", r["version"])
+        n = next(x for x in K.liste(o["mois"], limite=1)["par_type"] if x["type"] == K.CONTREDIT)
+        self.dire(None, "A10 ", "Relevés à 0 L contredits par une hauteur en cm (jamais retenus à 0 L)", f"{n['nombre']} relevé(s), {n['sites']} site(s)")

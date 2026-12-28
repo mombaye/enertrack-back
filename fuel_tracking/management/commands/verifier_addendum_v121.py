@@ -188,8 +188,9 @@ class Command(BaseCommand):
         self._info("T23", "Écarts qualifiés dans EnerTrack", f"{qual} bilan(s)")
 
         # ── E7 / § 3.1 / § 3.2 / T9 / T10 ──
-        self._test(tuple(cs.ORDRE_SOURCES) == (cs.RELEVE_ENOC, cs.GARDIENNAGE, cs.REFUELING), "E7 § 12-4",
-                   "Même jour : relevé ENOC, puis gardiennage, puis ticket")
+        ordre = cs.ordre_sources()
+        self._test(set(ordre) == set(cs.ORDRE_SOURCES), "E7 § 12-4", "Même jour : ordre des sources réglable (FUEL_ORDRE_SOURCES)",
+                   " puis ".join(cs.LIBELLE_SOURCE[x] for x in ordre))
         t9 = cs.valeur_borne(cs.Donnee(date(2026, 12, 1), cs.REFUELING, quantite_l=400, niveau_apres_l=400), 1000)
         t10 = cs.valeur_borne(cs.Donnee(date(2026, 12, 1), cs.RELEVE_ENOC, stock_l=5263), 1000)
         t10b = cs.valeur_borne(cs.Donnee(date(2026, 12, 1), cs.RELEVE_ENOC, stock_l=-300), 1000)

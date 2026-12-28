@@ -8,7 +8,8 @@ des sociétés de gardiennage (stock_registry.build_observation : cuve validée 
 Règle validée par l'utilisateur le 21/12/2026 (FUEL_TERRAIN_ENOC_PRIORITE, défaut 1) : pour les mois sans fichier de clôture
 (novembre et après), le relevé de terrain ENOC est la PREMIÈRE source du stock final, s'il est fait à ± FUEL_TERRAIN_ENOC_FENETRE_J
 jours du dernier jour du mois (le plus proche ; à écart égal, celui du mois) ; il fixe alors la Date de Relevé Finale. Relevé en cm
-seulement : litres du barème de la cuve, estimés avec réserve. Relevé à 0 L : gardé à 0 L (cuve vide, pas une donnée absente).
+seulement : litres du barème de la cuve, estimés avec réserve. Relevé à 0 L : gardé à 0 L (cuve vide, pas une donnée absente),
+sauf si une hauteur en cm supérieure à 0 le contredit : la hauteur est alors convertie, avec réserve (28/12/2026).
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 SOURCE = "ENOC_TERRAIN"
 TYPE_MONGO = "releve_terrain"
+MENTION_0L = " (0 L saisi dans ENOC)"
 ANNULE = {"cancelled", "canceled", "annule", "annulé", "rejected", "rejete", "rejeté"}
 # Modes d'estimation admis (cm sans cuve validée) : mêmes que les fichiers des sociétés de gardiennage
 ESTIMATE_MODES = ("CM_CONVERTI_CUVE_GEOMETRIQUE_RESERVE", "CM_CONVERTI_CUVE_PROPOSEE_RESERVE")
@@ -68,7 +70,11 @@ def _entree(doc: dict):
     if not code or not sid or d is None:
         return None
     lit, cm, h = _num(doc.get("level_liters")), _num(doc.get("level_cm")), _num(doc.get("hour_meter"))
-    if lit is not None:
+    if lit == 0 and cm is not None and cm > 0:
+        # A10 (28/12/2026, DIABAL : 45 cm et 0 L) : saisie contradictoire. La hauteur fait foi, convertie par le barème de la cuve ;
+        # sans cuve exploitable, le relevé ne donne aucun litre (jamais 0 L).
+        val, unit, raw, cm_en_plus = cm, "CM", f"{cm:g} cm{MENTION_0L}", None
+    elif lit is not None:
         val, unit, raw, cm_en_plus = lit, "L", f"{lit:g} L", cm
     elif cm is not None:
         val, unit, raw, cm_en_plus = cm, "CM", f"{cm:g} cm", None

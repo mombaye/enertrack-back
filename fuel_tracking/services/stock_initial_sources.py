@@ -139,12 +139,16 @@ def _num(v):
 
 
 def _parse_guard_doc(doc) -> dict:
-    """Valeurs d'un relevé de gardien ENOC, telles qu'enregistrées. Rien n'est estimé ni converti."""
-    litres = []
+    """Valeurs d'un relevé de gardien ENOC, telles qu'enregistrées. Rien n'est estimé ni converti.
+    « 0 L » avec une hauteur en cm supérieure à 0 est contradictoire (A10, 28/12/2026) : aucun litre retenu pour ce relevé."""
+    litres, contredit = [], None
     for t in doc.get("tanks") or []:
         lit = _num(t.get("level_liters"))
         # 0 L sans hauteur en cm : valeur par défaut de l'import ENOC, pas une mesure → ignorée
-        if lit is not None and not (lit == 0 and t.get("level_cm") is None):
+        cm = _num(t.get("level_cm"))
+        if lit == 0 and cm is not None and cm > 0:
+            contredit = cm
+        elif lit is not None and not (lit == 0 and t.get("level_cm") is None):
             litres.append(lit)
     hours = next((_num(doc.get(k)) for k in _HOUR_FIELDS if _num(doc.get(k)) is not None), None)
     # heure du relevé : date_releve si elle porte une heure, sinon heure de saisie (submitted_at) si saisi le même jour
@@ -157,8 +161,8 @@ def _parse_guard_doc(doc) -> dict:
             break
     from fuel_tracking.services.releves_terrain_enoc import est_estimation
 
-    return {"litres": _f(sum(litres)) if litres else None, "compteur": _f(hours), "heure": heure,
-            "estimation": est_estimation(*(v for v in doc.values() if isinstance(v, str)))}
+    return {"litres": _f(sum(litres)) if litres and contredit is None else None, "compteur": _f(hours), "heure": heure,
+            "cm_sans_litres": _f(contredit), "estimation": est_estimation(*(v for v in doc.values() if isinstance(v, str)))}
 
 
 def _fetch_guard(pairs: set[tuple[str, date]]) -> tuple[dict[tuple[str, date], dict], str | None]:
@@ -309,7 +313,7 @@ def _fetch_snowflake(pairs) -> tuple[dict, str | None]:
 # par page ou à « Tous les sites » réutilise ce qui a déjà été lu. Les dates de relevé sont passées : valeurs stables (24 h).
 # Échec de lecture : gardé 10 min seulement, avec son message, pour réessayer ensuite sans bloquer chaque affichage.
 PAIR_TTL_OK, PAIR_TTL_ERR, FETCH_CHUNK = 24 * 3600, 600, 2000
-PREFIX_GUARD = "fuel-si:guard:v3"   # relevés de gardien ENOC (MongoDB) : seule source encore lue hors de notre base
+PREFIX_GUARD = "fuel-si:guard:v4"   # relevés de gardien ENOC (MongoDB) : seule source encore lue hors de notre base
 
 
 def _pkey(prefix: str, site: str, day: date) -> str:
