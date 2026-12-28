@@ -481,11 +481,15 @@ def chaine_terrain(depart: Borne, donnees: Sequence[Donnee], ctx: Contexte, mois
 # Conso estimée (§ 6) et confiance (§ 4.4)
 # =====================================================================================================================
 LIBELLE_CPH_PRECEDENT = "CPH du mois précédent au prorata des jours (aucune théorique sur une partie de la période)"
+LIBELLE_CONTREDIT = "non estimable : une source voit le GE tourner mais le calcul donne 0 L (CPH ou heures à vérifier)"
 
 
 class CphMois(dict):
-    """{(année, mois): litres du mois} ; `repris` : mois sans donnée, dont le taux vient du mois précédent."""
+    """{(année, mois): litres du mois} ; `repris` : mois sans donnée, dont le taux vient du mois précédent ; `contredits` : mois dont le
+    0 L est refusé parce qu'une source voit le GE tourner (P1-3) ; `en_marche` : tous les mois où une source voit le GE tourner."""
     repris: frozenset = frozenset()
+    contredits: frozenset = frozenset()
+    en_marche: frozenset = frozenset()
 
 
 def conso_estimee(t: date, j: date, ctx: Contexte, bilans: Sequence[Bilan] = (), recu_l: float = 0.0) -> dict:
@@ -511,17 +515,24 @@ def conso_estimee(t: date, j: date, ctx: Contexte, bilans: Sequence[Bilan] = (),
         repris = getattr(ctx.cph_mois, "repris", ())    # mois sans données : taux du mois précédent, dit dans le libellé
         lib = (LIBELLE_CPH_PRECEDENT if any((d.year, d.month) in repris for d in jours(t, j)) else "CPH complète du mois au prorata des jours")
         return {"methode": 2, "litres": s, "jours": n, "taux_l_j": s / n, "libelle": lib}
+    mois = {(d.year, d.month) for d in jours(t, j)}
+    contredit = bool(mois & getattr(ctx.cph_mois, "contredits", frozenset()))
+    marche = contredit or bool(mois & getattr(ctx.cph_mois, "en_marche", frozenset()))
     for b in reversed(bilans):
         if b.ferme and b.certifie and b.fin.jour <= t:
             nj = (b.fin.jour - b.debut.jour).days
-            if nj >= TAUX_MIN_JOURS and (b.variation_retenue_l or 0) >= 0 and not (zero and (b.variation_retenue_l or 0) <= 0):
+            nul = (b.variation_retenue_l or 0) <= 0
+            contredit = contredit or (nul and marche)      # bilan certifié à 0 L (GE à l'arrêt), puis GE redémarré : taux refusé (P1-3)
+            if nj >= TAUX_MIN_JOURS and (b.variation_retenue_l or 0) >= 0 and not (nul and (zero or marche)):
                 taux = b.variation_retenue_l / nj
                 return {"methode": 3, "litres": taux * n, "jours": n, "taux_l_j": taux,
                         "libelle": f"taux du dernier bilan certifié ({_d(b.debut.jour)} → {_d(b.fin.jour)})"}
             break
-    if zero and ((th is not None and th <= 0) or (ok and s <= 0)):
+    if zero and ((th is not None and th <= 0) or (ok and s <= 0) or contredit):
         return {"methode": 4, "litres": None, "jours": n, "zero_refuse": True,
                 "libelle": f"non estimable : 0 L/j alors que le site a reçu {_fmt(recu_l)} (temps de marche ou CPH manquant), relevé à faire"}
+    if contredit:
+        return {"methode": 4, "litres": None, "jours": n, "contredit": True, "libelle": LIBELLE_CONTREDIT}
     return {"methode": 4, "litres": None, "jours": n, "libelle": "non estimable"}
 
 
@@ -588,7 +599,7 @@ def stock_dernier_jour(j: date, bilans: Sequence[Bilan], ctx: Contexte, au: date
             return {"valeur_l": None, "statut": NON_CALCULABLE, "jours": -n, "confiance": None, "methode": 4,
                     "bilan": None, "t": t.jour, "base": t.source, "zero_refuse": bool(ce.get("zero_refuse")),
                     "phrase": f"{t.libelle} : conso non estimable jusqu'au {_d(j)}" + (
-                        f" ({ce['libelle'].removeprefix('non estimable : ')})" if ce.get("zero_refuse") else ""),
+                        f" ({ce['libelle'].removeprefix('non estimable : ')})" if ce.get("zero_refuse") or ce.get("contredit") else ""),
                     "alertes": ["relevé à faire : site ravitaillé, conso non estimable"] if ce.get("zero_refuse") else []}
         v = t.stock_l + e - p - ce["litres"]
         st = RELEVE if n == 0 and t.motif_non_certifiable is None else ESTIME_PROJETE

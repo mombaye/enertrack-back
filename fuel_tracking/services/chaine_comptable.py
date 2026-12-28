@@ -250,6 +250,7 @@ class JoursTh(dict):
     def __init__(self, *a):
         super().__init__(*a)
         self.marche: set[date] = set()
+        self.vues: dict[date, float] = {}     # jour → heures de marche vues par une source, même si le jour n'est pas calculé
 
 
 def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | None]]:
@@ -264,21 +265,46 @@ def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | Non
         rows = compute_period(d0, d1, site_ids=sorted(sites), include_out_of_scope=False, max_jours=400)
     except Exception as e:  # noqa: BLE001 — moteur CPH indisponible : th absente (cascade § 6)
         logger.warning("Conso théorique journalière indisponible : %s", e)
-        return {}
+        rows = []       # les heures de marche restent lues : un GE en marche n'est pas compté à 0 L pendant la panne
     for r in rows:
         dd = out.setdefault(str(r.get("site_id") or "").upper(), JoursTh())
         for x in r.get("daily") or []:
             j = x.get("date")
             j = date.fromisoformat(j[:10]) if isinstance(j, str) else j
             v, h = _f(x.get("conso_l")), _f(x.get("runtime_h"))
-            if h == 0 and any((_f(z) or 0) > 0 for z in (x.get("raw") or {}).values()):
+            vues = max((_f(z) or 0 for z in (x.get("raw") or {}).values()), default=0)
+            if vues > 0:
+                dd.vues[j] = vues
+            if h == 0 and vues > 0:
                 v, h = None, 1.0
             dd[j] = v
             if v is None and (h or 0) > 0:
                 dd.marche.add(j)
+    _vues_hors_inventaire(out, sites, d0, d1)
     return out
 
 
+def _vues_hors_inventaire(out: dict, sites: set[str], d0: date, d1: date) -> None:
+    """Sites sans heures jour par jour (absents de l'inventaire des GE, ou rattachés à plusieurs DATA_ID) : heures de marche vues par
+    l'alarme ou le contrôleur, pour qu'un GE en marche n'y soit pas non plus compté à 0 L (P1-3). Aucun litre n'est calculé ici."""
+    from django.db.models import Q
+
+    from fuel_tracking.models import FuelSiteDailyFacts as F
+
+    sans = sorted(s for s in sites if not getattr(out.get(s), "vues", None))
+    for s, j, *hs in (F.objects.filter(Q(dg_on_runtime_h__gt=0) | Q(dse_runtime_h__gt=0), site_id__in=sans, date__range=(d0, d1))
+                      .values_list("site_id", "date", "dg_on_runtime_h", "dse_runtime_h")):
+        h = max((float(z) for z in hs if z is not None and 0 <= z <= 24), default=0.0)
+        if h > 0:
+            v = out.setdefault(s, JoursTh()).vues
+            v[j] = max(v.get(j, 0.0), h)
+
+
+class ArretConfirme(float):
+    """0 L/j confirmé par le compteur horaire lu sur site aux deux dates (décision du 14/12/2026) : une alarme contraire ne le refuse pas."""
+
+
+MARCHE_MIN_H = 1.0   # heures dans le mois à partir desquelles un GE est dit « en marche » (même seuil que l'écran : TM_MARCHE_MIN_H)
 MOIS_JOURS_MIN = 5   # en dessous, un mois commencé ne donne pas de taux : celui du mois précédent est repris
 
 
@@ -290,7 +316,7 @@ def _theo_ecran(sites: set[str], lo: date, hi: date, au: date) -> dict[str, dict
     from django.core.cache import cache
     from django.db.models import Max
 
-    from fuel_tracking.models import DemarrageChaineStock as Dem, FuelImportBatch, FuelSiteDailyFacts as F
+    from fuel_tracking.models import DemarrageChaineStock as Dem, FuelDailyFactsSyncRun as Run, FuelImportBatch, FuelSiteDailyFacts as F
 
     out: dict[str, dict] = {}
     vus = F.objects.aggregate(d=Max("date"))["d"]
@@ -298,12 +324,17 @@ def _theo_ecran(sites: set[str], lo: date, hi: date, au: date) -> dict[str, dict
         return out
     tous = {d.site_id for d in Dem.objects.all() if not sans_cuve(d)} | set(sites)
     lot = FuelImportBatch.objects.aggregate(i=Max("id"))["i"]
+
+    def lu_le(d1: date, d2: date):
+        """Dernière lecture des heures qui touche ce mois : des heures arrivées depuis changent la clé du cache."""
+        return Run.objects.filter(status=Run.Status.SUCCESS, date_from__lte=d2, date_to__gte=d1).aggregate(f=Max("finished_at"))["f"]
+
     x, m = lo.year, lo.month
     while (x, m) <= (hi.year, hi.month):
         deb, j1 = date(x, m, 1), cs.dernier_jour(x, m)
         fin = min(j1, au - timedelta(days=1), vus)
         if (fin - deb).days + 1 >= MOIS_JOURS_MIN:
-            cle = f"fuel-theo-ecran:v1:{x}-{m:02d}:{fin}:{au}:{lot}:{len(tous)}"
+            cle = f"fuel-theo-ecran:v2:{x}-{m:02d}:{fin}:{au}:{lot}:{len(tous)}:{lu_le(deb, fin)}".replace(" ", "T")
             try:
                 vals = cache.get(cle)
             except Exception:  # noqa: BLE001 — cache en panne : calcul direct
@@ -320,8 +351,9 @@ def _theo_ecran(sites: set[str], lo: date, hi: date, au: date) -> dict[str, dict
                     except Exception:  # noqa: BLE001
                         pass
             for s in sites:
-                if vals.get(s) is not None:
-                    out.setdefault(s, {})[(x, m)] = vals[s] * j1.day
+                v = vals.get(s)
+                if v is not None:
+                    out.setdefault(s, {})[(x, m)] = v if isinstance(v, ArretConfirme) else v * j1.day
         x, m = cs.mois_suivant(x, m)
     return out
 
@@ -345,7 +377,9 @@ def _theo_ecran_periode(sites: set[str], deb: date, fin: date) -> dict[str, floa
         e = r.get("estimation_theorique") or {}
         v = e.get("conso_theorique_l")
         k = min(e.get(jours_vus.get(e.get("tm_source"), "")) or n, n)
-        out[str(r["site_id"]).upper()] = None if v is None else float(v) / k
+        terrain = e.get("tm_terrain_h")
+        confirme = v == 0 and terrain is not None and terrain < MARCHE_MIN_H      # le compteur lu sur site n'a pas avancé
+        out[str(r["site_id"]).upper()] = None if v is None else ArretConfirme(0) if confirme else float(v) / k
     return out
 
 
@@ -355,7 +389,10 @@ def cph_mois_sites(th: dict, sites: set[str], a: date, b: date, au: date) -> dic
     x, m = a.year, a.month
     while (x, m) <= (b.year, b.month):
         if (min(cs.dernier_jour(x, m), au - timedelta(days=1)) - date(x, m, 1)).days + 1 >= MOIS_JOURS_MIN:
-            manque |= {s for s in sites if (x, m) not in _mois_calcules(th.get(s), date(x, m, 1), date(x, m, 1), au)}
+            for s in sites:
+                v = _mois_calcules(th.get(s), date(x, m, 1), date(x, m, 1), au).get((x, m))
+                if v is None or zero_contredit(v, heures_vues(th.get(s), au).get((x, m), 0)):
+                    manque.add(s)
         x, m = cs.mois_suivant(x, m)
     ecran = _theo_ecran(manque, a, b, au) if manque else {}
     return {s: cph_mois(th.get(s), a, b, au, ecran.get(s)) for s in sites}
@@ -382,17 +419,43 @@ def _mois_calcules(th: dict | None, a: date, b: date, au: date) -> dict:
 def cph_mois(th: dict | None, a: date, b: date, au: date, ecran: dict | None = None) -> dict:
     """Cascade § 6, méthode 2 : CPH du mois = moyenne journalière des jours calculés du mois × jours du mois, quand quelques jours
     manquent (ou ne sont pas encore passés). Au moins 5 jours et la moitié des jours écoulés doivent être calculés ; sinon la conso
-    théorique de l'écran sur le même mois (`ecran`) ; sinon rien."""
-    out = cs.CphMois({**(ecran or {}), **_mois_calcules(th, a, b, au)})
+    théorique de l'écran sur le même mois (`ecran`) ; sinon rien.
+    P1-3 : un mois où une source voit le GE tourner n'est jamais à 0 L, ni par l'écran (qui a pu retenir une alarme restée à 0 h), ni
+    en reprenant le taux nul du mois précédent (GE redémarré, sans CPH) : il reste sans valeur, et il est dit dans `contredits`."""
+    vues, ecran = heures_vues(th, au), ecran or {}
+    calc = {k: v for k, v in _mois_calcules(th, a, b, au).items() if k not in ecran or not zero_contredit(v, vues.get(k, 0))}
+    out = cs.CphMois({**ecran, **calc})
+    contredits = {k for k, v in out.items() if zero_contredit(v, vues.get(k, 0))}
+    for k in contredits:
+        del out[k]
     propres = set(out)
     # mois sans assez de jours calculés (ex. les premiers jours du mois suivant) : taux du mois précédent
     x, m = a.year, a.month
     while (x, m) <= (b.year, b.month):
         p = cs.mois_precedent(x, m)
-        if (x, m) not in out and p in out:
-            out[(x, m)] = out[p] / cs.dernier_jour(*p).day * cs.dernier_jour(x, m).day
+        if (x, m) not in out and (x, m) not in contredits and p in out:      # un 0 L refusé n'est pas un mois sans donnée
+            if out[p] <= 0 and vues.get((x, m), 0) >= MARCHE_MIN_H:
+                contredits.add((x, m))
+            else:
+                out[(x, m)] = out[p] / cs.dernier_jour(*p).day * cs.dernier_jour(x, m).day
         x, m = cs.mois_suivant(x, m)
     out.repris = frozenset(set(out) - propres)
+    out.contredits = frozenset(contredits)
+    out.en_marche = frozenset(k for k, h in vues.items() if h >= MARCHE_MIN_H)
+    return out
+
+
+def zero_contredit(litres: float, heures: float) -> bool:
+    """0 L calculé alors qu'une source voit le GE tourner, sauf arrêt confirmé par le compteur lu sur site."""
+    return litres <= 0 and heures >= MARCHE_MIN_H and not isinstance(litres, ArretConfirme)
+
+
+def heures_vues(th: dict | None, au: date) -> dict[tuple[int, int], float]:
+    """{(année, mois): heures de marche vues}, jours passés seulement ; le jour même, encore incomplet, n'est pas calculé."""
+    out: dict = {}
+    for j, h in getattr(th, "vues", {}).items():
+        if j < au:
+            out[(j.year, j.month)] = out.get((j.year, j.month), 0.0) + h
     return out
 
 

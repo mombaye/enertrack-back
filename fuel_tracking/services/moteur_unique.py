@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from fuel_tracking.services import chaines_stock as cs
 
 logger = logging.getLogger(__name__)
-CACHE = "fuel-moteur-unique-v5:"
+CACHE = "fuel-moteur-unique-v6:"
 TTL = 6 * 3600
 SOURCE_THEO = "Chaînes de stock (heures GE × CPH)"
 _SUSPENDU: ContextVar[bool] = ContextVar("fuel_moteur_unique_suspendu", default=False)
@@ -171,6 +171,7 @@ def motif_court(motif: str | None) -> str:
     for cle, lib in (("conso négative", "conso négative : livraison manquante ou relevé faux à corriger"),
                      ("sans GE ni cuve (S5)", "livraison sur un site sans GE ni cuve (S5)"),
                      ("alors que le site a reçu", "conso non estimable : 0 L/j sur un site ravitaillé, relevé à faire"),
+                     ("voit le GE tourner", "conso non estimable : GE en marche mais 0 L calculé (CPH ou heures à vérifier)"),
                      ("non estimable", "conso non estimable (ni théorique, ni CPH, ni taux certifié)"), ("relevé de départ du", "relevé de départ après la période"),
                      ("non figé", "stock au 1er non figé (site absent de la clôture de novembre)"), ("aucun relevé réel", "aucun relevé réel")):
         if cle in m:

@@ -6,9 +6,13 @@ et A1 à A7 (corrections restantes). Lecture seule.
 Chaque ligne : OK / KO / INFO. Un KO « donnée » (import pas encore fait) dit quelle commande lancer."""
 from __future__ import annotations
 
-from datetime import date
+import re
+from datetime import date, timedelta
 
 from django.core.management.base import BaseCommand
+from django.utils import timezone
+
+from fuel_tracking.services import chaines_stock as cs
 
 FINANCE_NOV = {"estimation_conso_mois_l": 123054, "estimation_stock_fin_l": 215457, "estimation_stock_fin_prec_l": 221298,
                "estimation_livraison_l": 192625, "ecart_theorique_l": 31584, "vol_probable_l": 35403}
@@ -106,20 +110,48 @@ class Command(BaseCommand):
         self.dire(None, "P1-7 ", "Bouton « Envoyer à la Finance »", "actif" if ok else "bloqué : " + " ; ".join(motifs))
 
     def ge_arret(self, o, zero, nov, lignes):
-        """0 L théorique ce mois-ci malgré une conso en novembre : heures vues dans les deux mois (toutes sources FMS du GE)."""
-        from django.db.models import Sum
-
+        """0 L théorique ce mois-ci malgré une conso en novembre : heures vues dans les deux mois (toutes sources FMS du GE).
+        Mêmes jours et même seuil que le calcul : jours passés seulement, valeurs de 0 à 24 h, GE « en marche » à partir de 1 h."""
         from fuel_tracking.models import FuelSiteDailyFacts as F
+        from fuel_tracking.services import chaine_comptable as CC
+
+        # le contrôle porte sur tous les sites à 0 L ; la liste « à regarder », sur ceux qui ont consommé plus de 50 L en novembre
+        tous = set(zero) | {s for s, x in lignes.items() if x.get("conso_theorique_mois_l") == 0}
+        auj, sources = timezone.localdate(), (("alarme", "dg_on_runtime_h"), ("contrôleur", "dse_runtime_h"))
+        jour_j: dict = {}      # heures du jour même : le jour n'est pas fini, le calcul ne le compte pas encore
 
         def heures(mois):
-            q = F.objects.filter(site_id__in=zero, date__year=int(mois[:4]), date__month=int(mois[5:7])).values("site_id")
-            return {x["site_id"]: max((float(x[k]) for k in ("a", "b") if x[k] is not None), default=None)
-                    for x in q.annotate(a=Sum("dg_on_runtime_h"), b=Sum("dse_runtime_h"))}
+            out: dict = {}
+            for s, j, *hs in (F.objects.filter(site_id__in=tous, date__year=int(mois[:4]), date__month=int(mois[5:7]))
+                              .values_list("site_id", "date", *(c for _, c in sources))):
+                for (nom, _), h in zip(sources, hs):
+                    if h is None or not 0 <= h <= 24:
+                        continue
+                    if j >= auj:
+                        jour_j[s] = max(jour_j.get(s, 0.0), float(h))
+                    else:
+                        d = out.setdefault(s, {})
+                        d[nom] = d.get(nom, 0.0) + float(h)
+            return out
 
-        hn, hm = heures("2026-11"), heures(o["mois"])
+        dn, dm = heures("2026-11"), heures(o["mois"])
+        hn, hm = ({s: max(d.values()) for s, d in x.items()} for x in (dn, dm))
+
+        faux = sorted(s for s in tous if (hm.get(s) or 0) >= CC.MARCHE_MIN_H)
+        d = date(int(o["mois"][:4]), int(o["mois"][5:7]), 1)
+        lus = CC._theo_ecran(set(faux), d, d, auj) if faux else {}
+        arretes = {s for s in faux if isinstance(lus.get(s, {}).get((d.year, d.month)), CC.ArretConfirme)}
+        faux = [s for s in faux if s not in arretes]
+
         def cas(s):
-            if (hm.get(s) or 0) > 0:
+            if s in arretes:
+                return "arrêt confirmé par le compteur lu sur site (alarme à vérifier)"
+            if (hm.get(s) or 0) >= CC.MARCHE_MIN_H:
                 return "GE en marche ce mois-ci mais 0 L compté"
+            if (hm.get(s) or 0) > 0:
+                return "moins de 1 h de marche ce mois-ci"
+            if (jour_j.get(s) or 0) > 0:
+                return "redémarré aujourd'hui (jour pas encore compté)"
             if hn.get(s) is None:
                 return "aucune heure connue en novembre"
             return "déjà 0 h en novembre malgré la conso (alarme ou stock à vérifier)" if hn[s] == 0 else "0 h depuis ce mois-ci (GE arrêté ou alarme tombée)"
@@ -127,8 +159,9 @@ class Command(BaseCommand):
         par: dict = {}
         for s in zero:
             par.setdefault(cas(s), []).append(s)
-        faux = par.get("GE en marche ce mois-ci mais 0 L compté", [])
-        self.dire(not faux, "P1-3 ", "Aucun GE en marche n'est compté à 0 L", f"{len(faux)} site(s) {faux[:10]}")
+        self.dire(not faux, "P1-3 ", "Aucun GE en marche n'est compté à 0 L", f"{len(faux)} site(s)" + "".join(
+            f"\n         - {s} : " + ", ".join(f"{k} {h:.1f} h" for k, h in dm[s].items()) + f" ; {lignes[s].get('conso_theorique_methode') or 'méthode n.d.'}"
+            for s in faux[:10]) + (f"\n         → relancer calculer_chaine_comptable --mois {o['mois']} : des heures ont pu arriver depuis le dernier calcul" if faux else ""))
         self.dire(None, "P1-3 ", "À regarder : GE à 0 h de marche ce mois-ci alors que le site a consommé plus de 50 L en novembre",
                   f"{len(zero)} site(s), {_l(sum(nov[s] for s in zero))} consommés en novembre"
                   + "".join(f"\n         - {k} : {len(v)} site(s), {_l(sum(nov[s] for s in v))} {[(s, round(nov[s])) for s in v[:8]]}" for k, v in par.items()))
@@ -146,7 +179,6 @@ class Command(BaseCommand):
 
     def tickets(self, o):
         from fuel_tracking.services import chaine_comptable as CC
-        from fuel_tracking.services import chaines_stock as cs
         from django.db.models import Q
         from fuel_tracking.models import BilanTerrain as B
         from fuel_tracking.services import certification_terrain as CT
@@ -206,6 +238,22 @@ class Command(BaseCommand):
         sans = [(s_, y["nature"]) for s_, v in vals.items() for y in v.get("mouvements") or [] if not y["ref"]]
         self.dire(not sans, "P1-13 ", "Chaque mouvement porte son numéro de demande ENOC", f"{len(sans)} sans numéro {sans[:5]}")
 
+    @staticmethod
+    def base_projection(x, fin, debut):
+        """C1 : d'où part la projection d'un site ; None si la ligne ne le dit pas, ou si elle part d'un relevé que la clôture a déjà corrigé."""
+        lib, phrase, n = x.get("libelle_statut") or "", x.get("phrase") or "", x.get("jours_report")
+        if cs.LIBELLE_SOURCE[cs.CLOTURE_FIGEE] in phrase or "depuis la clôture" in lib:
+            return "la clôture figée"
+        if n is None or fin + timedelta(days=n) <= debut:
+            return None
+        if n == 0:
+            return "un relevé du dernier jour, estimé ou non confirmé"
+        if "part du bilan" in phrase:
+            return "un bilan mesuré, stock ramené à 0 (cuve vide probable)"
+        if cs.LIBELLE_SOURCE[cs.CLOTURE_CM] in phrase:
+            return f"la clôture, relevée après le {debut:%d/%m}"
+        return next((f"un relevé du mois ({v})" for k, v in cs.LIBELLE_SOURCE.items() if v in phrase and k in (cs.RELEVE_ENOC, cs.GARDIENNAGE, cs.REFUELING)), None)
+
     def corrections_c(self, o):
         """C1 à C6 : base de projection, plancher à 0, bouclage affiché, régularisation, export Finance, conso jamais nulle."""
         from fuel_tracking.services import chaine_comptable as CC
@@ -213,20 +261,30 @@ class Command(BaseCommand):
 
         r = CC.resume(o["mois"])
         ls = {x["site_id"]: x for x in r["lignes"]}
+        cle = lambda s: re.sub(r"[^A-Z0-9]+", "_", str(s or "").upper()).strip("_")  # noqa: E731
+        noms = {cle(x.get("site_name")): x for x in r["lignes"]}      # la note du 28/12 cite les sites par leur nom
         k = r["controles"]
+        fin = cs.dernier_jour(*CC._am(o["mois"]))
+        debut = cs.dernier_jour(*cs.mois_precedent(*CC._am(o["mois"])))
 
         def dit(s):
-            x = ls.get(s)
+            x = ls.get(s) or noms.get(cle(s))
+            s = s if x is None or x["site_id"] == s else f"{x['site_id']} {s}"
             return f"{s} absent" if x is None else (f"{s} : stock 01/12 {_l(x.get('stock_debut_l'))}, fin {_l(x.get('stock_fin_l'))}, conso "
                                                     f"{_l(x.get('conso_declaree_l'))}, {x.get('libelle_statut') or x.get('phrase') or ''}")
 
         proj = [x for x in ls.values() if x.get("statut_stock") == "ESTIME_PROJETE"]
-        sans = [x["site_id"] for x in proj if "depuis" not in (x.get("libelle_statut") or "") and "vide" not in (x.get("libelle_statut") or "")]
-        self.dire(bool(proj) and not sans, "C1 ", "Stock projeté : le libellé dit depuis quel relevé (ou la clôture)",
-                  f"{len(proj)} site(s) projetés, {len(sans)} sans base {sans[:5]}\n         {dit('BOUNKILING')}\n         {dit('FATICK01')}")
+        bases: dict[str, list] = {}
+        for x in proj:
+            bases.setdefault(self.base_projection(x, fin, debut), []).append(x["site_id"])
+        sans = bases.pop(None, [])
+        self.dire(bool(proj) and not sans, "C1 ", "Stock projeté depuis la clôture figée, ou depuis un relevé réel plus récent",
+                  f"{len(proj)} site(s) projetés : " + ", ".join(f"{len(v)} depuis {b}" for b, v in sorted(bases.items(), key=lambda z: -len(z[1])))
+                  + f" ; {len(sans)} sans base {sans[:5]}\n         {dit('BOUNKILING')}\n         {dit('FATICK01')}")
         n = k["negatifs"]
         self.dire(n["ok"], "C2 ", "Aucun stock négatif, aucune conso déclarée négative (bloquant)",
-                  f"{n['nb']} site(s) {n['sites'][:15]} ; cuves probablement vides : {r['cuves_vides']}, relevés à faire : {r['releves_a_faire']}")
+                  f"{n['nb']} site(s) ; cuves probablement vides : {r['cuves_vides']}, relevés à faire : {r['releves_a_faire']}" + "".join(
+                      f"\n         - {s} {ls[s].get('site_name') or ''} : {(ls[s].get('phrase') or 'motif n.d.').split('. ')[0]}" for s in n["sites"][:15] if s in ls))
         b = r["bilan"]
         self.dire(k["bilan"]["ok"], "C3 ", "Le bilan affiché boucle, sur les mêmes sites à chaque poste",
                   f"{r['sites_calcules']} site(s) calculés : " + " ".join(f"{x['signe']} {x['libelle']} {_l(x['valeur'])}" for x in b["lignes"])
@@ -295,7 +353,6 @@ class Command(BaseCommand):
 
     def points_p2(self, o):
         """Points P2 du document et remarque A10 de l'audit (le chaînage, la certification et les relances : verifier_addendum_v121)."""
-        from fuel_tracking.services import chaines_stock as cs
         from fuel_tracking.services import controle_enoc as K
         from fuel_tracking.services.sources_fuel import regles_en_vigueur
 

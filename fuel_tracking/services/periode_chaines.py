@@ -146,7 +146,7 @@ def _reporter(borne: cs.Borne, cible: date, ctx: cs.Contexte, au: date, bilans=(
     ce = cs.conso_estimee(a, b, ctx, bilans, max(recu_l, ctx.recu(a, b) if sens > 0 else 0.0))
     if ce["litres"] is None:
         return {"valeur_l": None, "jours": (cible - borne.jour).days, "methode": 4, "zero_refuse": bool(ce.get("zero_refuse")),
-                "phrase": f"{borne.libelle} : conso {ce['libelle']}" if ce.get("zero_refuse") else f"{borne.libelle} : conso non estimable entre le {a:%d/%m} et le {b:%d/%m} (ni théorique, ni CPH du mois, ni "
+                "phrase": f"{borne.libelle} : conso {ce['libelle']}" if ce.get("zero_refuse") or ce.get("contredit") else f"{borne.libelle} : conso non estimable entre le {a:%d/%m} et le {b:%d/%m} (ni théorique, ni CPH du mois, ni "
                           "taux d'un bilan certifié)"}
     e, p = ctx.entrees(a, b), ctx.pertes(a, b, au)
     v = borne.stock_l + sens * (e - p - ce["litres"])

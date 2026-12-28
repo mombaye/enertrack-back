@@ -531,6 +531,106 @@ class TheoriqueEcranTests(TestCase):
         self.assertEqual(c["C"][(2026, 12)], 0.0)
         self.assertEqual(set(th["B"].values()), {None})
 
+    def heures(self, site, nov, dec, champ="dg_on_runtime_h", autres=None):
+        """Heures par jour en novembre (30 jours) et en décembre (27 jours)."""
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+
+        self.k = getattr(self, "k", 100) + 1
+        for m, n, h in ((11, 30, nov), (12, 27, dec)):
+            for j in range(1, n + 1):
+                v = h(j) if callable(h) else h
+                F.objects.create(country="Senegal", data_id=self.k, site_id=site, date=D(2026, m, j), **{champ: None if v is None else Decimal(str(v))},
+                                 **{k: Decimal(str(f(m, j))) for k, f in (autres or {}).items() if f(m, j) is not None})
+
+    def test_ge_redemarre_sans_cph_ne_reprend_pas_le_0_de_novembre(self):
+        """Prod du 28/12 : KDG_2709, KDG_2748 et KLD_0317, en marche en décembre, étaient à 0 L (taux nul de novembre repris)."""
+        from fuel_tracking.services import ge_info as G
+
+        for s in ("REPRIS", "ARRET", "LIVRE", "AVEC_CPH"):
+            demarrage(s, cm=500, ck=500)
+        ge = {"type_ge": "J33", "prp_kva": [25.0], "prp_kw": [20.0], "courbes_cph": [(0.0, 4.0, 1.0)]}
+        marche = lambda j: 3 if j > 20 else 0  # noqa: E731
+        for s, h in (("REPRIS", marche), ("ARRET", 0), ("LIVRE", marche)):
+            self.heures(s, 0, h)
+        self.heures("AVEC_CPH", 0, marche, autres={"load_dc_w": lambda m, j: 10000})
+        ticket("L1", "LIVRE", reel_le=D(2026, 12, 15), reel=100, approuve=100)
+        with mock.patch.object(G, "sites_info", side_effect=lambda ids, c=None: {str(s).upper(): dict(ge) if str(s).upper() == "AVEC_CPH" else {} for s in ids}):
+            x = {y["site_id"]: y for y in CC.calculer_mois("2026-12", au=D(2026, 12, 28))["lignes"]}
+            v = MU.calcul(D(2026, 12, 1), D(2026, 12, 20), D(2026, 12, 28))["sites"]
+        self.assertEqual((x["ARRET"]["conso_theorique_mois_l"], x["ARRET"]["stock_fin_l"]), (0, 500))          # vraiment à l'arrêt : 0 L
+        self.assertGreater(x["AVEC_CPH"]["conso_theorique_mois_l"], 0)                                          # CPH connu : calculé
+        r = x["REPRIS"]
+        self.assertEqual((r["statut_stock"], r["conso_theorique_mois_l"], r["conso_declaree_l"], r["stock_fin_l"]), (cs.NON_CALCULABLE, None, None, None))
+        self.assertIn("voit le GE tourner", r["phrase"])
+        self.assertIn("GE en marche", MU.motif_court(r["phrase"]))
+        self.assertFalse(r["releve_a_faire"])
+        self.assertEqual((x["LIVRE"]["statut_stock"], x["LIVRE"]["releve_a_faire"]), (cs.NON_CALCULABLE, True))  # C6 inchangé
+        self.assertIn("voit le GE tourner", v["REPRIS"]["motif"])                                                # période d'analyse aussi
+
+    def test_zero_de_l_ecran_refuse_si_une_source_voit_le_ge(self):
+        a, b, au, dec = D(2026, 12, 1), D(2026, 12, 31), D(2026, 12, 28), (2026, 12)
+
+        def th(h):
+            t = CC.JoursTh()
+            t.vues = {D(2026, 12, j): h for j in range(1, 5)} | {au: 24.0}
+            return t
+
+        c = CC.cph_mois(th(5), a, b, au, {dec: 0.0})
+        self.assertEqual((dec in c, c.contredits), (False, frozenset({dec})))
+        self.assertIsNone(cs.conso_estimee(D(2026, 11, 30), b, cs.Contexte(cph_mois=c))["litres"])
+        self.assertEqual(CC.cph_mois(th(5), a, b, au, {dec: CC.ArretConfirme(0)})[dec], 0)       # compteur lu sur site : arrêt confirmé
+        self.assertEqual(CC.cph_mois(th(0.1), a, b, au, {dec: 0.0})[dec], 0)                     # 0,4 h, et le jour même n'est pas compté
+        self.assertEqual(CC.cph_mois(th(5), a, b, au, {dec: 40.0})[dec], 40)
+        zero = th(5)
+        zero.update({D(2026, 12, j): 0.0 for j in range(5, 28)})
+        with mock.patch.object(CC, "_theo_ecran", return_value={"A": {dec: 40.0}}) as e:         # moyenne nulle contredite : l'écran est lu
+            self.assertEqual(CC.cph_mois_sites({"A": zero}, {"A"}, a, b, au)["A"][dec], 40)
+        e.assert_called_once()
+        nov = (2026, 11)      # novembre à 270 L, 0 L de décembre refusé : le taux de novembre n'est pas repris à sa place
+        c = CC.cph_mois(th(5), D(2026, 11, 1), b, au, {nov: 270.0, dec: 0.0})
+        self.assertEqual((dict(c), c.contredits), ({nov: 270.0}, frozenset({dec})))
+        self.assertAlmostEqual(CC.cph_mois(th(5), D(2026, 11, 1), b, au, {nov: 270.0})[dec], 279)      # sans valeur en décembre : inchangé
+
+    def test_bilan_certifie_a_zero_puis_ge_redemarre(self):
+        """Un bilan certifié à 0 L (GE à l'arrêt) ne donne pas 0 L/j au GE redémarré ensuite ; un taux certifié positif reste admis."""
+        self.heures("A", 0, lambda j: 5 if j >= 25 else 0)
+        demarrage("A", cm=500, ck=500)
+        with mock.patch.object(S, "_guard_readings", side_effect=lambda p, fetch=True: ({k: {"litres": 500.0} for k in p if k == ("A", D(2026, 12, 21))}, None)), \
+                mock.patch("fuel_tracking.services.cph_service.compute_period", return_value=[{"site_id": "A", "daily": [
+                    {"date": D(2026, m, j), "runtime_h": h, "conso_l": None if h else 0, "raw": {"DAY_DG_ON": h}}
+                    for m, n in ((11, 30), (12, 27)) for j in range(1, n + 1) for h in (5 if (m, j) >= (12, 25) else 0,)]}]):
+            r = CC.calculer_mois("2026-12", au=D(2026, 12, 28))["lignes"][0]
+        self.assertEqual([v["statut"] for v in r["verdicts"]], [cs.CERTIFIE])
+        self.assertEqual((r["statut_stock"], r["conso_declaree_l"]), (cs.NON_CALCULABLE, None))
+        self.assertIn("voit le GE tourner", r["phrase"])
+
+    def test_heures_vues_meme_sans_detail_par_jour(self):
+        """Site rattaché à plusieurs DATA_ID (aucune heure dans le détail), et panne du moteur CPH : les heures restent lues."""
+        self.heures("DEUX", 0, lambda j: 3 if j > 20 else 0)
+        a, b = D(2026, 11, 1), D(2026, 12, 27)
+        vide = [{"site_id": "DEUX", "daily": [{"date": D(2026, 12, 25), "runtime_h": None, "conso_l": None, "raw": {"DAY_DG_ON": None}}]}]
+        for k in ({"return_value": vide}, {"side_effect": ValueError("panne")}):
+            with mock.patch("fuel_tracking.services.cph_service.compute_period", **k):
+                self.assertEqual(CC.heures_vues(CC._th({"DEUX"}, a, b)["DEUX"], D(2026, 12, 28)), {(2026, 12): 21.0})
+
+    def test_arret_confirme_seulement_si_le_compteur_n_a_pas_avance(self):
+        for h, attendu in ((0.0, True), (8.0, False), (None, False)):
+            with mock.patch.object(S, "enrich", side_effect=lambda rows, fetch=False: [r.update(estimation_theorique={
+                    "conso_theorique_l": 0.0, "tm_terrain_h": h, "tm_source": "FMS"}) for r in rows]):
+                x = CC._theo_ecran_periode({"A"}, D(2026, 12, 1), D(2026, 12, 27))["A"]
+            self.assertEqual((x, isinstance(x, CC.ArretConfirme)), (0, attendu))
+
+    def test_heures_arrivees_depuis_changent_le_cache(self):
+        from fuel_tracking.models import FuelDailyFactsSyncRun as Run, FuelSiteDailyFacts as F
+
+        a, b, au = D(2026, 12, 1), D(2026, 12, 31), D(2026, 12, 28)
+        lire = lambda: CC._theo_ecran({"SIM_01"}, a, b, au)["SIM_01"][(2026, 12)]  # noqa: E731
+        self.assertAlmostEqual(lire(), 186.0, places=1)
+        F.objects.filter(site_id="SIM_01", date__month=12).update(dg_on_runtime_h=Decimal("4"))
+        self.assertAlmostEqual(lire(), 186.0, places=1)          # rien de nouveau n'est annoncé : valeur en mémoire
+        Run.objects.create(date_from=D(2026, 12, 25), date_to=au, status=Run.Status.SUCCESS, finished_at=dt(au))
+        self.assertAlmostEqual(lire(), 372.0, places=1)
+
     def test_verificateur_separe_les_ge_a_0h(self):
         import csv
         import io
@@ -551,5 +651,85 @@ class TheoriqueEcranTests(TestCase):
         self.assertEqual(c.n, {"OK": 0, "KO": 1, "INFO": 1})   # Z_FAUX : en marche mais 0 L
         with open(f, encoding="utf-8-sig") as h:
             r = {x["Site"]: x["Constat"] for x in csv.DictReader(h, delimiter=";")}
+        self.assertRegex(c.stdout.getvalue(), r"Z_FAUX : alarme 5\.0 h")
         self.assertIn("déjà 0 h", r["Z_ALARME"])
         self.assertIn("0 h depuis ce mois-ci", r["Z_ARRET"])
+
+    def test_verificateur_compte_les_memes_jours_que_le_calcul(self):
+        """Les heures du jour même, ou moins d'une heure dans le mois, ne sont pas un « GE en marche compté à 0 L »."""
+        import io
+
+        from fuel_tracking.management.commands.verifier_corrections_decembre import Command
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+
+        for i, (site, j, h) in enumerate((("Z_JOUR", 28, 6), ("Z_PEU", 5, 0.5), ("Z_FOU", 5, 30)), start=20):
+            F.objects.create(country="Senegal", data_id=i, site_id=site, date=D(2026, 12, j), dg_on_runtime_h=Decimal(str(h)))
+        ids = ["Z_JOUR", "Z_PEU", "Z_FOU"]
+        c = Command(stdout=io.StringIO())
+        c.n = {"OK": 0, "KO": 0, "INFO": 0}
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            c.ge_arret({"mois": "2026-12"}, ids, dict.fromkeys(ids, 100.0), {s: {} for s in ids})
+        self.assertEqual(c.n, {"OK": 1, "KO": 0, "INFO": 1})
+        self.assertIn("redémarré aujourd'hui", c.stdout.getvalue())
+        self.assertIn("moins de 1 h", c.stdout.getvalue())
+
+    def test_verificateur_arret_confirme_et_sites_sans_conso_en_novembre(self):
+        import io
+
+        from fuel_tracking.management.commands.verifier_corrections_decembre import Command
+
+        self.heures("CONFIRME", 0, 5)
+        self.heures("PETIT", 0, 5)          # à 0 L aussi, mais pas de conso en novembre : contrôlé quand même
+        dec = (2026, 12)
+        c = Command(stdout=io.StringIO())
+        c.n = {"OK": 0, "KO": 0, "INFO": 0}
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)), \
+                mock.patch.object(CC, "_theo_ecran", return_value={"CONFIRME": {dec: CC.ArretConfirme(0)}, "PETIT": {dec: 0.0}}):
+            c.ge_arret({"mois": "2026-12"}, ["CONFIRME"], {"CONFIRME": 100.0}, {s: {"conso_theorique_mois_l": 0} for s in ("CONFIRME", "PETIT")})
+        t = c.stdout.getvalue()
+        self.assertEqual(c.n, {"OK": 0, "KO": 1, "INFO": 1})
+        self.assertIn("1 site(s)\n         - PETIT : alarme 135.0 h", t)
+        self.assertIn("arrêt confirmé par le compteur lu sur site", t)
+
+    def test_verificateur_c1_c2_sites_par_nom_et_detail_des_negatifs(self):
+        import io
+
+        from fuel_tracking.management.commands.verifier_corrections_decembre import Command
+        from fuel_tracking.models import DemarrageChaineStock as Dem
+
+        demarrage("KLD_0203", cm=0, ck=500)
+        demarrage("MBR_0638", cm=1000, ck=1000)
+        Dem.objects.filter(site_id="KLD_0203").update(site_name="BOUNKILING")
+        Dem.objects.filter(site_id="MBR_0638").update(site_name="Fatick01")
+        with mock.patch.object(S, "_guard_readings", side_effect=lambda p, fetch=True: ({k: {"litres": 900.0} for k in p if k == ("KLD_0203", D(2026, 12, 20))}, None)), \
+                mock.patch.object(CC, "_th", side_effect=lambda s, a, b: {k: VINGT for k in s}):
+            CC.calculer_mois("2026-12", au=D(2026, 12, 28))
+        c = Command(stdout=io.StringIO())
+        c.n = {"OK": 0, "KO": 0, "INFO": 0}
+        with mock.patch.object(CL, "fichier_mois", return_value=("x.xlsx", b"PK")):
+            c.corrections_c({"mois": "2026-12"})
+        s = c.stdout.getvalue()
+        self.assertRegex(s, r"\[OK  \] C1 ")
+        self.assertIn("1 site(s) projetés : 1 depuis la clôture figée ; 0 sans base", s)
+        self.assertIn("MBR_0638 FATICK01 : stock 01/12", s)
+        self.assertIn("KLD_0203 BOUNKILING : stock 01/12", s)
+        self.assertRegex(s, r"\[KO  \] C2 ")
+        self.assertIn("- KLD_0203 BOUNKILING : conso négative", s)
+        self.assertIn("FARARE absent", s)
+
+    def test_verificateur_reconnait_la_base_de_projection(self):
+        from fuel_tracking.management.commands.verifier_corrections_decembre import Command
+
+        demarrage("FIGE", cm=500, ck=500)
+        demarrage("APRES", ce=D(2026, 12, 4), cm=500, ck=500, posterieur=True)
+        demarrage("RELEVE", cm=500, ck=500)
+        with mock.patch.object(S, "_guard_readings", side_effect=lambda p, fetch=True: ({k: {"litres": 400.0} for k in p if k == ("RELEVE", D(2026, 12, 10))}, None)), \
+                mock.patch.object(CC, "_th", side_effect=lambda s, a, b: {k: VINGT for k in s}):
+            x = {y["site_id"]: y for y in CC.calculer_mois("2026-12", au=D(2026, 12, 28))["lignes"]}
+        base = lambda y: Command.base_projection(y, D(2026, 12, 31), D(2026, 11, 30))  # noqa: E731
+        self.assertEqual((base(x["FIGE"]), base(x["APRES"]), base(x["RELEVE"])),
+                         ("la clôture figée", "la clôture, relevée après le 30/11", "un relevé du mois (Gardiennage)"))
+        self.assertNotIn("depuis", x["RELEVE"]["libelle_statut"])          # libellé du jeu SIM-01, sans le mot « depuis »
+        self.assertIn("estimé", base({"libelle_statut": "ESTIMÉ PROJETÉ (−0 j)", "jours_report": 0, "phrase": "Relevé du 31/12/2026 : 300 L (Relevé ENOC)"}))
+        self.assertIsNone(base({"libelle_statut": "ESTIMÉ PROJETÉ (−40 j)", "jours_report": -40, "phrase": "21/11/2026, 400 L (Gardiennage)"}))
+        self.assertIsNone(base({"libelle_statut": "ESTIMÉ PROJETÉ (−3 j)", "jours_report": -3, "phrase": ""}))
