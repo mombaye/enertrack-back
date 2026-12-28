@@ -22,6 +22,9 @@ class Command(BaseCommand):
 
         from fuel_tracking.services import comparaison_cloture as CMP
 
+        if not os.path.isfile(o["fichier"]):
+            raise CommandError(f"Fichier introuvable : {o['fichier']}. Le chemin est lu dans le conteneur web : copier d'abord le fichier "
+                               "de clôture dans le conteneur (docker compose cp <fichier> web:/tmp/) puis passer --fichier /tmp/<fichier>.")
         with open(o["fichier"], "rb") as f:
             contenu = f.read()
         nom = os.path.basename(o["fichier"])

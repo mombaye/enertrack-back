@@ -84,6 +84,12 @@ class ComparaisonTests(TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.content.startswith(b"PK"))
 
+    def test_fichier_introuvable(self):
+        from django.core.management.base import CommandError
+
+        with self.assertRaisesMessage(CommandError, "Fichier introuvable"):
+            call_command("comparer_cloture_excel", "--mois", "2026-12", "--fichier", "/nulle/part.xlsb", stdout=StringIO())
+
     def test_fichier_non_reconnu(self):
         wb = Workbook()
         wb.active.append(["rien"])
