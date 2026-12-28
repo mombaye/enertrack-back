@@ -201,6 +201,12 @@ class EstimationResult(models.Model):
     montant_abonnement    = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
     montant_redevance     = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
     montant_tco           = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    # A6 (note grid du 22/12/2026) : poste cos φ du montant estimé, taux appliqué (%) et sa source (règle B5).
+    # Depuis le moteur 1.2.0, montant_nrj = énergie seule et montant_abonnement = prime fixe + pénalité : la somme
+    # énergie + abonnement + cos φ + redevance + TCO = montant_estime. montant_cosphi NULL = résultat d'un batch antérieur.
+    montant_cosphi        = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)
+    taux_cosphi           = models.DecimalField(max_digits=7, decimal_places=4, null=True, blank=True)
+    cosphi_source         = models.CharField(max_length=24, blank=True, default="")
 
     # ── Champs réservés pour Target / Théorique (null pour l'instant) ─────────
     target_conso_kwh      = models.DecimalField(max_digits=14, decimal_places=3, null=True, blank=True)

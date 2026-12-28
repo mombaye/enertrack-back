@@ -51,17 +51,23 @@ class MontantEstimeTests(Base):
     def test_client_special_part_k2_par_defaut(self):
         self.facture("PGP", puissance_souscrite=D("17"), puissance_max_relevee=D("10"))
         r = _compute_montant_from_conso(self.site, D("1000"), 31, date(2026, 7, 1))
-        nrj = 830 * 140.74 + 170 * 232.23 + 2868 * 17 * 31 / 30
-        self.assertAlmostEqual(float(r["montant_nrj"]), nrj, delta=0.01)
-        self.assertAlmostEqual(float(r["montant_tco"]), nrj * 0.025, delta=0.01)
+        energie, prime = 830 * 140.74 + 170 * 232.23, 2868 * 17 * 31 / 30
+        # A6.4 : énergie seule et abonnement (prime fixe × PS) séparés ; la somme des postes = montant HTVA
+        self.assertAlmostEqual(float(r["montant_nrj"]), energie, delta=0.01)
+        self.assertAlmostEqual(float(r["montant_abonnement"]), prime, delta=0.01)
+        self.assertAlmostEqual(float(r["montant_tco"]), (energie + prime) * 0.025, delta=0.01)
+        self.assertEqual((r["montant_cosphi"], r["cosphi_source"]), (0, "NON_MESURE"))
+        somme = sum(float(r[k]) for k in ("montant_nrj", "montant_abonnement", "montant_cosphi", "montant_redevance", "montant_tco"))
+        self.assertAlmostEqual(somme, float(r["montant_estime"]), delta=0.01)
 
     def test_part_k2_lue_et_majoration_transfo(self):
         self.facture("MTLU", puissance_souscrite=D("34"), puissance_transfo=D("50"))
         r = _compute_montant_from_conso(self.site, D("1000"), 31, date(2026, 7, 1), part_k2=D("0.22"))
         ma = round(0.022 * 1000 + 0.19 * 24 * 31)        # H1 = 24 h × 31 j
         ma_k1 = round(ma * 0.78)
-        attendu = (780 + ma_k1) * 91.93 + (220 + ma - ma_k1) * 151.72 + 9881 * 34 * 31 / 30
+        attendu = (780 + ma_k1) * 91.93 + (220 + ma - ma_k1) * 151.72
         self.assertAlmostEqual(float(r["montant_nrj"]), attendu, delta=0.05)
+        self.assertAlmostEqual(float(r["montant_abonnement"]), 9881 * 34 * 31 / 30, delta=0.05)
 
     def test_tarif_introuvable(self):
         self.facture("MTG")

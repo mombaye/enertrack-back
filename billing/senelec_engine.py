@@ -37,7 +37,7 @@ D30 = Decimal("30")
 D60 = Decimal("60")
 
 # Version du moteur : à incrémenter à chaque changement de formule (TR-06).
-ENGINE_VERSION = "1.1.0"
+ENGINE_VERSION = "1.2.0"   # 1.2.0 : taux cos φ imposé (estimation, A6 de la note grid du 22/12/2026)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Paramètres par défaut (repli si GridParameter est vide ou inaccessible)
@@ -85,6 +85,11 @@ DEFAULT_PARAMS: dict = {
     "SEUIL_ANALYSE_MESURE": "0.50",           # ≤ 50 % → analyses ; au-delà → mesure à vérifier
     "SEUIL_INCOHERENCE_RATIOS": "0.50",       # |ratio période − ratio 30 j| maximal
     "JOURS_DERNIERE_FACTURE_ANCIENNE": 60,    # CE-19 : 45 (spécial) / 90 (général) proposés
+    # Estimation (A6.3, réponse B5) : cos φ d'un site non mesuré = taux du barème des dernières factures.
+    #   PRUDENTE : malus toujours repris ; bonus repris seulement si CHACUNE des N dernières factures a un bonus ;
+    #   MOYENNE  : moyenne des N dernières factures, bonus compris ;  AUCUNE : poste cos φ nul (règle v1.1).
+    "COSPHI_ESTIMATION_REGLE": "PRUDENTE",
+    "COSPHI_ESTIMATION_NB_FACTURES": 3,
 }
 
 PARAM_SOURCES: dict = {
@@ -92,6 +97,7 @@ PARAM_SOURCES: dict = {
     "PERTES_TRANSFO": "Table du moteur de certification ; palier 630 kVA βa = 1,30 vérifié sur 2 factures (1,33 auparavant)",
     "REDEVANCE_MENSUELLE": "Analyse certification v4 (HA-01) ; PMP 1 427/mois vérifié sur 105 factures. À confirmer SENELEC (DA-01)",
     "TRANCHES_BT_60J": "Analyse certification v4, module 14 ; troncature vérifiée sur factures PMP",
+    "COSPHI_ESTIMATION_REGLE": "Réponse B5 proposée le 28/12/2026 (prudence comptable) — à faire valider par la Finance",
 }
 
 
@@ -250,6 +256,7 @@ class Quantites:
     puissance_transfo: Optional[Decimal] = None
     h1: Optional[Decimal] = None          # heures transformateur ; None → 24 × NbJ
     cosphi: Optional[Decimal] = None      # None → poste cos φ nul
+    taux_cosphi_impose: Optional[Decimal] = None   # estimation : taux en % déjà décidé (remplace cosphi) ; certification : None
     ps: Decimal = D0
     pmax: Decimal = D0
     # Clients généraux BT : énergie totale (index unique)
@@ -345,7 +352,10 @@ def calculer_htva(qte: Quantites, tarif: TarifValeurs | None, params: dict) -> R
         depassement = max(D0, d(qte.pmax) - ps)
         res.penalite = Decimal(str(params["PENALITE_DEPASSEMENT_COEF"])) * pf / D30 * depassement * nb_j
         res.montant_nrj = res.montant_k1 + res.montant_k2 + res.prime_fixe + res.penalite
-        taux, err = taux_cosphi(qte.cosphi, params)
+        if qte.taux_cosphi_impose is not None:
+            taux, err = d(qte.taux_cosphi_impose), None
+        else:
+            taux, err = taux_cosphi(qte.cosphi, params)
         if err:
             res.erreur = err
             return res

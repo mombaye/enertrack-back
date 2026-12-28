@@ -66,7 +66,7 @@ class EstimationResultSerializer(serializers.ModelSerializer):
             "histo_disponible", "histo_conso_30j", "histo_nb_mois",
             # Résultat
             "nb_jours_mois", "conso_estimee_kwh", "montant_estime",
-            "montant_nrj", "montant_abonnement", "montant_redevance", "montant_tco",
+            "montant_nrj", "montant_abonnement", "montant_redevance", "montant_tco", "montant_cosphi", "taux_cosphi", "cosphi_source",
             # Target / Théorique (null pour l'instant)
             "target_conso_kwh", "theorique_conso_kwh",
             # Méta

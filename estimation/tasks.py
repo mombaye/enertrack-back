@@ -203,6 +203,33 @@ def _fetch_target_conso(site, nb_j: int) -> Decimal | None:
     return None
 
 
+def cosphi_estimation(site, ref_date: date, params: dict) -> dict:
+    """Taux cos φ (%) appliqué à un montant estimé (A6.3, réponse B5) : barème SENELEC appliqué au cos φ des N dernières
+    factures du site avant ``ref_date``. Retourne {taux, source, taux_factures}. taux None = poste cos φ nul.
+
+    Sources : REGLE_AUCUNE, NON_MESURE (aucune facture avec cos φ), MALUS (moyenne ≥ 0, toujours reprise),
+    BONUS (moyenne < 0, reprise : règle MOYENNE, ou PRUDENTE avec un bonus sur chacune des N factures),
+    BONUS_NON_RETENU (PRUDENTE : moyenne < 0 sans bonus sur chacune des N factures → 0, par prudence)."""
+    from billing import senelec_engine as engine
+    from billing.models import SonatelInvoice
+
+    regle = str(params.get("COSPHI_ESTIMATION_REGLE") or "PRUDENTE").upper()
+    n = int(params.get("COSPHI_ESTIMATION_NB_FACTURES") or 3)
+    if regle == "AUCUNE":
+        return {"taux": None, "source": "REGLE_AUCUNE", "taux_factures": []}
+    valeurs = (SonatelInvoice.objects.filter(site=site, date_debut_periode__lt=ref_date, valeur_cosinus_phi__gt=0)
+               .order_by("-date_debut_periode").values_list("valeur_cosinus_phi", flat=True)[:n])
+    taux = [t for t, err in (engine.taux_cosphi(v, params) for v in valeurs) if t is not None and err is None]
+    if not taux:
+        return {"taux": None, "source": "NON_MESURE", "taux_factures": []}
+    moyenne = (sum(taux) / Decimal(len(taux))).quantize(Decimal("0.0001"))
+    if moyenne >= 0:
+        return {"taux": moyenne, "source": "MALUS", "taux_factures": taux}
+    if regle == "MOYENNE" or (len(taux) >= n and all(t < 0 for t in taux)):
+        return {"taux": moyenne, "source": "BONUS", "taux_factures": taux}
+    return {"taux": None, "source": "BONUS_NON_RETENU", "taux_factures": taux}
+
+
 def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_date: date,
                                 part_k2: Decimal | None = None) -> dict:
     """
@@ -210,8 +237,12 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
 
     Client spécial : E × (1 − s) en K1 et E × s en K2 (s = part K2, ES-09),
     majoration transformateur si la dernière facture porte une puissance
-    transfo (H1 = 24 h × jours), cos φ non appliqué (non mesuré), PS et Pmax
-    de la dernière facture. Client général BT : tranches proratisées.
+    transfo (H1 = 24 h × jours), PS et Pmax de la dernière facture, cos φ selon
+    ``cosphi_estimation`` (A6.3). Client général BT : tranches proratisées.
+
+    Composantes (A6.4, réponse B4) — leur somme est le montant HTVA, chaque poste une seule fois :
+    énergie (K1 + K2 + K3, majoration comprise), abonnement (prime fixe × PS + pénalité de dépassement),
+    cos φ (bonus < 0 / malus > 0), redevance, TCO.
     """
     from billing import senelec_engine as engine
     from billing.models import ContractSiteLink, SonatelInvoice
@@ -242,6 +273,7 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
     if not tarif:
         return {"error": f"Tarif introuvable pour {police} à {ref_date}", "unknown_tariff": True}
 
+    cos = cosphi_estimation(site, ref_date, params) if segment == "SPECIAL" else {"taux": None, "source": "SANS_OBJET_BT", "taux_factures": []}
     conso = engine.d(conso_kwh)
     s = engine.d(part_k2) if part_k2 is not None else Decimal(str(algo_v1.DEFAULT_PARAMS_ESTIMATION["PART_K2_DEFAUT"]))
     qte = engine.Quantites(
@@ -249,17 +281,20 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
         conso_k1=conso * (1 - s), conso_k2=conso * s, conso_bt=conso,
         puissance_transfo=inv.puissance_transfo, h1=None,
         ps=engine.d(inv.puissance_souscrite), pmax=engine.d(inv.puissance_max_relevee),
+        taux_cosphi_impose=cos["taux"] if cos["taux"] is not None else engine.D0,
     )
     res = engine.calculer_htva(qte, tarif, params)
     if not res.ok:
         return {"error": res.erreur}
 
     q = engine.q3
-    montant_abonnement = res.prime_fixe + res.montant_redevance + res.montant_tco
     return {
         "montant_estime":     res.htva,
-        "montant_nrj":        q(res.montant_nrj),
-        "montant_abonnement": q(montant_abonnement),
+        "montant_nrj":        q(res.montant_k1 + res.montant_k2 + res.montant_k3),
+        "montant_abonnement": q(res.prime_fixe + res.penalite),
+        "montant_cosphi":     q(res.montant_cosphi),
+        "taux_cosphi":        cos["taux"],
+        "cosphi_source":      cos["source"],
         "montant_redevance":  q(res.montant_redevance),
         "montant_tco":        q(res.montant_tco),
         "segment":            segment,
@@ -533,6 +568,8 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
         erreurs.append("Aucune source disponible (mesure FMS, historique facturé, loads, cible) : traitement manuel")
 
     result.montant_estime = result.montant_nrj = result.montant_abonnement = None
+    result.montant_cosphi = result.taux_cosphi = None
+    result.cosphi_source = ""
     result.montant_redevance = result.montant_tco = None
     result.part_k2 = None
     if sortie.kwh is not None and sortie.kwh > D0:
@@ -547,6 +584,11 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
             result.montant_estime = m["montant_estime"]
             result.montant_nrj = m["montant_nrj"]
             result.montant_abonnement = m["montant_abonnement"]
+            result.montant_cosphi = m["montant_cosphi"]
+            result.taux_cosphi = m["taux_cosphi"]
+            result.cosphi_source = m["cosphi_source"]
+            if m["cosphi_source"] == "BONUS_NON_RETENU":
+                flags.append("COSPHI_BONUS_NON_RETENU")
             result.montant_redevance = m["montant_redevance"]
             result.montant_tco = m["montant_tco"]
             if m.get("segment") == "SPECIAL":
