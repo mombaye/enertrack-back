@@ -41,6 +41,10 @@ APPROVE_TO = {
 DECIDABLE = tuple(APPROVE_TO)
 
 
+# Ordre de la liste : dernier calcul d'abord, par défaut ; « montant » = plus gros TTC d'abord (maquette ESCO, 28/12/2026).
+TRIS = {"": ("-computed_at", "-id"), "montant": (F("invoice__montant_ttc").desc(nulls_last=True), "id")}
+
+
 class DecisionError(Exception):
     pass
 

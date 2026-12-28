@@ -211,6 +211,7 @@ SIMPLE_JWT = {
     "ROTATE_REFRESH_TOKENS": False,
     "BLACKLIST_AFTER_ROTATION": False,
     "AUTH_HEADER_TYPES": ("Bearer",),
+    "UPDATE_LAST_LOGIN": True,   # « utilisateurs actifs sur 30 jours » (Utilisateurs & rôles)
 }
 
 

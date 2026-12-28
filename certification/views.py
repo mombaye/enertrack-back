@@ -331,12 +331,12 @@ class CertificationResultViewSet(
     pagination_class   = CertificationResultPagination
 
     def get_queryset(self):
-        from .services.suivi import apply_filters
+        from .services.suivi import TRIS, apply_filters
 
         # « -id » départage les résultats calculés au même instant : ordre stable d'une page à l'autre.
         qs = CertificationResult.objects.select_related(
             "cert_batch", "invoice", "site", "decision_by"
-        ).order_by("-computed_at", "-id")
+        ).order_by(*TRIS.get(self.request.query_params.get("tri") or "", TRIS[""]))
         # Filtres du cahier des charges v4 §3.3 : statut (liste), catégorie, site, période, décision,
         # variation montant, alerte mesure, incohérence index.
         return apply_filters(qs, self.request.query_params)

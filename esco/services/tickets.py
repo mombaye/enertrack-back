@@ -61,7 +61,8 @@ def synchroniser_source(source: str, anomalies: dict[str, dict], encore_valables
                     continue   # décision humaine : jamais rouvert par la machine
                 t.statut, t.cloture, t.clos_le = Ticket.Statut.OUVERT, "", None
                 t.echeance = aujourd_hui + timedelta(days=_delai(source))
-                E.objects.create(ticket=t, action=E.Action.REOUVERTURE, detail="L'anomalie est de nouveau présente dans la source.")
+                E.objects.create(ticket=t, action=E.Action.REOUVERTURE, detail="L'anomalie est de nouveau présente dans la source.",
+                                 apres={"reclame_senelec": False})
                 st["rouverts"] += 1
             avant = t.montant_en_jeu
             nouveau = a.get("montant_en_jeu")
@@ -72,7 +73,8 @@ def synchroniser_source(source: str, anomalies: dict[str, dict], encore_valables
             for k in ("montant_en_jeu", "montant_libelle", "probleme", "donnees", "site", "site_nom", "periode"):
                 setattr(t, k, a.get(k, getattr(t, k)))
             t.save()
-        ouverts = list(Ticket.objects.filter(source=source).exclude(statut=Ticket.Statut.CLOS).exclude(cle_source__in=list(anomalies)))
+        ouverts = list(Ticket.objects.filter(source=source).exclude(statut=Ticket.Statut.CLOS).exclude(cle_source__in=list(anomalies))
+                       .exclude(cle_source__startswith="manuel:"))   # ouverts à la main : fermés par une personne
         valables = encore_valables([t.cle_source for t in ouverts]) if ouverts else set()
         maintenant = timezone.now()
         for t in ouverts:
@@ -221,7 +223,7 @@ def _evt(t, action, user, detail="", avant=None, apres=None):
 
 
 def agir(t: Ticket, action: str, user, donnees: dict) -> Ticket:
-    """Actions : prendre, affecter, echeance, commenter, clore, rouvrir. Un ticket clos n'accepte que « rouvrir » et
+    """Actions : prendre, affecter, echeance, commenter, reclamer, clore, rouvrir. Un ticket clos n'accepte que « rouvrir » et
     « commenter ». La clôture « résolu » peut porter un gain validé (FCFA ≥ 0) ; « sans suite » n'en porte jamais."""
     from datetime import date as _date
     from django.contrib.auth import get_user_model
@@ -258,6 +260,13 @@ def agir(t: Ticket, action: str, user, donnees: dict) -> Ticket:
             if not commentaire:
                 raise ActionRefusee("Commentaire vide.")
             _evt(t, E.Action.COMMENTAIRE, user, commentaire)
+        elif action == "reclamer":   # réclamé à Sénélec (ou réclamation annulée) : trace seule, voir esco/services/colonnes.py
+            from esco.services.colonnes import RECLAME
+            oui = donnees.get("reclame", True) not in (False, "false", "0", 0)
+            texte = "Réclamé à Sénélec" if oui else "Réclamation à Sénélec annulée"
+            _evt(t, E.Action.COMMENTAIRE, user, f"{texte}{' : ' + commentaire if commentaire else ''}", None, {RECLAME: oui})
+            if oui and t.statut == Ticket.Statut.OUVERT:
+                t.statut = Ticket.Statut.EN_COURS
         elif action == "clore":
             motif = donnees.get("cloture")
             if motif not in (Ticket.Cloture.RESOLU, Ticket.Cloture.SANS_SUITE):
@@ -286,7 +295,7 @@ def agir(t: Ticket, action: str, user, donnees: dict) -> Ticket:
             avant = {"cloture": t.cloture, "gain_valide": _f(t.gain_valide)}
             t.statut, t.cloture, t.clos_le = Ticket.Statut.EN_COURS, "", None
             t.gain_valide = t.gain_valide_par = t.gain_valide_le = None
-            _evt(t, E.Action.REOUVERTURE, user, commentaire, avant, None)
+            _evt(t, E.Action.REOUVERTURE, user, commentaire, avant, {"reclame_senelec": False})
         else:
             raise ActionRefusee("Action inconnue.")
         t.save()

@@ -14,7 +14,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from django.conf import settings
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, F, Q, Sum
 from django.utils import timezone
 
 from esco.models import Ticket
@@ -140,23 +140,49 @@ def bloc_leviers() -> list[dict]:
                 "montant": _f(b.total_tariff_gain) if b else None, "nb_sites": b.optimizable_tariff_count if b else None,
                 "unite": "FCFA de gain annuel estimé", "lien": "/modules/optimisation",
                 **({} if b else {"raison": "Aucune simulation d'optimisation terminée."})})
-    return out
+    return out + leviers_penalites()
 
 
-def accueil() -> dict:
+def leviers_penalites() -> list[dict]:
+    """Cos φ et prime fixe : montants de l'écran Pénalités sur les 12 derniers mois facturés."""
+    from esco.services.ecrans import penalites_synthese
+
+    p = penalites_synthese(limite=1)
+    sortie = []
+    for cle, lib, champ, nb in (("cosphi", "Malus cos φ évitable", "malus_cosphi", "nb_sites_malus"),
+                                ("prime_fixe", "Dépassement de puissance (prime fixe)", "prime_fixe", "nb_sites_prime")):
+        ok = p["disponible"]
+        sortie.append({"cle": cle, "libelle": lib, "disponible": ok, "montant": float(p[champ]) if ok else None,
+                       "nb_sites": p[nb] if ok else None, "lien": "/modules/suivi-penalites",
+                       "unite": f"FCFA payés de {p['de']} à {p['a']}" if ok else None, **({} if ok else {"raison": p["raison"]})})
+    return sortie
+
+
+def periodes_marge(nb: int = 18) -> list[str]:
+    """Mois sélectionnables dans l'en-tête : ceux dont l'évaluation repose sur des factures réelles."""
+    from financial.models import FinancialEvaluation as FE
+
+    reels = (FE.CalculationSource.PAID_INVOICE, FE.CalculationSource.RAW_UNPAID_INVOICE)
+    return [f"{y:04d}-{m:02d}" for y, m in FE.objects.filter(calculation_source__in=reels).values_list("year", "month")
+            .distinct().order_by("-year", "-month")[:nb]]
+
+
+def accueil(periode: tuple[int, int] | None = None) -> dict:
+    """periode : mois choisi pour la marge et le coût carburant ; les tickets et la certification restent à aujourd'hui."""
     from esco.services.fraicheur import fraicheur_esco
 
-    per = periode_marge()
+    per = periode or periode_marge()
     maintenant = timezone.localdate()
     return {
         "genere_le": timezone.now(),
+        "periodes": periodes_marge(),
         "marge": bloc_marge(*per) if per else _nd("Aucune évaluation financière sur factures réelles."),
         "cout_carburant": bloc_cout_carburant(*per) if per else _nd("Aucune période de marge."),
         "certification": bloc_certification(),
         **bloc_tickets(maintenant.year),
         "leviers": bloc_leviers(),
         "actions": [ticket_json(t) for t in Ticket.objects.exclude(statut=Ticket.Statut.CLOS)
-                    .select_related("responsable").order_by("-montant_en_jeu", "echeance")[:10]],
+                    .select_related("responsable").order_by(F("montant_en_jeu").desc(nulls_last=True), "echeance")[:10]],
         "fraicheur": fraicheur_esco(),
     }
 
@@ -174,5 +200,6 @@ def ticket_json(t: Ticket) -> dict:
         "statut": t.statut, "statut_libelle": t.get_statut_display(), "cloture": t.cloture or None,
         "cloture_libelle": t.get_cloture_display() if t.cloture else None,
         "gain_valide": _f(t.gain_valide), "gain_valide_le": t.gain_valide_le, "cree_le": t.cree_le, "clos_le": t.clos_le,
-        "donnees": t.donnees,
+        "donnees": t.donnees, "manuel": t.cle_source.startswith("manuel:"),
+        **({"reclame": t.reclame} if hasattr(t, "reclame") else {}),
     }
