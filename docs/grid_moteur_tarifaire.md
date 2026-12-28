@@ -51,3 +51,25 @@ Résultat sur les 1 808 factures : le HT imprimé est reproduit à 0,1 % près s
 - **Table officielle des pertes** (DA-03).
 - **Tension de raccordement par site** (DA-05), pour que le critère de la TCO soit la tension et non le sigle.
 - **Redevance PPP** : 429 ou 1 427 FCFA selon le type de comptage (DA-01).
+
+## Fiabilité et validation de la provision (A7, note grid v2)
+
+La provision est faite dans EnerTrack (décision du 23/12/2026) ; sa justesse se mesure sur les factures certifiées.
+
+**Score d'un site** (0 à 100, `estimation/services/fiabilite.py`) : base selon l'étape (1 = 90, 3 = 80, 2a = 60, 2b = 55,
+4 = 40, cible = 30), puis bonus et malus (K du site stable, K réseau, K élevé, alertes C27, compteur à zéro, historique court,
+hors norme…). Classes A ≥ 85, B ≥ 70, C ≥ 50, D en dessous. Barème réglable : paramètres `FIAB_*`.
+Indice du lot = moyenne des scores pondérée par le montant. Fourchette prudente = montants par classe corrigés des écarts
+P10 et P90 constatés sur les 4 lots précédents facturés ; n.d. sans factures certifiées.
+
+**Circuit** (`estimation/services/validation.py`) : Calculé → Revue du Grid Manager → Validé → Transmis en comptabilité.
+Par site : garder, ajuster (commentaire obligatoire) ou revue terrain. Droits : rôle ESCO ayant « Validation » sur l'Énergie, ou admin.
+Garde-fous bloquants : hors norme et sites absents (dérogation motivée possible), S à valider, sites sans montant (jamais levés).
+Un lot validé n'est plus recalculé ; il se rouvre avec un motif tant qu'il n'est pas transmis. Un recalcul efface les décisions,
+le journal (`JournalProvision`) les garde. « Transmis » est une marque : EnerTrack n'envoie aucun fichier.
+
+**Table des pertes transformateurs** : αa à 315 kVA corrigé de 0,124 en 0,0124 (HA-03), et les paliers voisins calculés à partir de lui.
+L'ancienne ligne reste en base. À confirmer par la SENELEC.
+
+**Vérifier l'application de la note** (lecture seule, code de sortie 1 s'il reste un KO) :
+`python manage.py verifier_note_grid --de 2026-07 --a 2026-11 --absents /tmp/sites_absents.csv`

@@ -86,6 +86,16 @@ DEFAULT_PARAMS_ESTIMATION: dict = {
     "K_SITE_STABILITE_NB": 3,
     "F_SITE_BORNES": ["0.5", "2"],         # A5 : bornes du F site (validé 23/12)
     "F_SITE_NB_PERIODES": 3,
+    # A7 : fiabilité (maquette v2 du 24/12/2026 ; retrouve ses effectifs par classe sur le lot de novembre)
+    "FIAB_BASE_ETAPES": {"1": 90, "3": 80, "2a": 60, "2b": 55, "4": 40, "TARGET": 30, "NC": 0},
+    "FIAB_AJUSTEMENTS": {"K_SITE_3P": 5, "K_RESEAU": -5, "K_PLAFOND": -15, "C27_PERSISTANT": -10, "COMPTEUR_ZERO": -10,
+                         "MESURE_PARTIELLE": -10, "ECART_THEORIQUE": -10, "PIC": -20, "HISTO_COURT": -10,
+                         "ECART_HISTO": -15, "HORS_NORME": -25},
+    "FIAB_CLASSES": {"A": 85, "B": 70, "C": 50},
+    "FIAB_ECART_HISTO": "0.40",
+    "FIAB_HORS_NORME_RATIO": "3",
+    "FIAB_NB_MOIS_CALIBRATION": 4,
+    "FIAB_CALIBRATION_MIN_SITES": 20,
 }
 
 # Rangs de la conso théorique (ES-14) ; le rang 2 (load AC) n'a pas de donnée (DA-17)

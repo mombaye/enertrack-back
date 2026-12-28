@@ -23,6 +23,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **o):
         from estimation.services import rejeu as R
+        from estimation.views import LotVerrouille
 
         w = lambda t: (self.stdout.write(t), self.stdout.flush())  # noqa: E731
         mois = R.mois_entre(o["de"], o["a"])
@@ -36,7 +37,11 @@ class Command(BaseCommand):
         if not o["sans_rejeu"]:
             for y, m in mois:
                 w(f"Rejeu {y}-{m:02d}…")
-                t = R.rejouer(y, m, attente_s=o["attente"], journal=w)
+                try:
+                    t = R.rejouer(y, m, attente_s=o["attente"], journal=w)
+                except LotVerrouille as e:
+                    w(f"  non rejoué : {e}")
+                    continue
                 w(f"  terminé : {t['sites']} sites · {t['kwh']:,.0f} kWh · {t['montant']:,.0f} F · cos φ "
                   f"{'n.d.' if t['cosphi'] is None else format(t['cosphi'], ',.0f')} F".replace(",", " "))
         w("Pont EnerTrack − Grid Manager (F HT) :")

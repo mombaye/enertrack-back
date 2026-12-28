@@ -54,13 +54,16 @@ def mois_a_estimer(aujourd_hui=None) -> tuple[int, int]:
 
 def lancer_batch_mensuel(aujourd_hui=None) -> dict:
     """Crée et lance le batch de M−1, sauf s'il est déjà terminé ou en cours."""
-    from ..views import _reset_and_launch
+    from ..views import LotVerrouille, _reset_and_launch
 
     year, month = mois_a_estimer(aujourd_hui)
     existant = EstimationBatch.objects.filter(year=year, month=month).first()
     if existant and existant.status == EstimationBatch.Status.DONE:
         return {"lance": False, "motif": "déjà terminé", "batch_id": existant.id}
-    batch, _, deja = _reset_and_launch(year, month, None)
+    try:
+        batch, _, deja = _reset_and_launch(year, month, None)
+    except LotVerrouille as e:
+        return {"lance": False, "motif": str(e), "batch_id": existant.id if existant else None}
     if deja:
         return {"lance": False, "motif": f"estimation déjà en cours ({batch.label})", "batch_id": batch.id}
     EstimationBatch.objects.filter(pk=batch.pk).update(lance_auto=True, alerte_envoyee_le=None)
@@ -93,6 +96,13 @@ def texte_rapport(batch: EstimationBatch) -> str:
     r = batch.rapport or {}
     s = r.get("s") or {}
     ind = r.get("indicateurs") or {}
+    fiab = r.get("fiabilite") or {}
+    fourchette = fiab.get("fourchette")
+
+    def m(v):
+        return "n.d." if v is None else f"{v / 1e6:,.1f} M".replace(",", " ").replace(".", ",")
+
+    comp = r.get("montants_par_composante") or {}
     lignes = [
         f"Batch d'estimation {batch.label} terminé ({batch.total} sites).",
         "",
@@ -108,7 +118,13 @@ def texte_rapport(batch: EstimationBatch) -> str:
         f"S (A3) : retenu {s.get('retenu', 'n.d.')} · brut {s.get('brut', 'n.d.')} sur {s.get('nb_sites', 'n.d.')} "
         f"sites ({s.get('periode', '')})" + (" · HORS BORNES, validation Energy Desk requise" if s.get("hors_bornes") else ""),
         f"K_CAP (A4) : {ind.get('K_CAP', 0)} · K site instable : {ind.get('K_SITE_INSTABLE', 0)}",
-        "Indice de fiabilité (A7) : n.d. (à venir)",
+        f"Indice de fiabilité (A7) : {fiab.get('indice') if fiab.get('indice') is not None else 'n.d.'} / 100 · sites par classe : "
+        + (", ".join(f"{c['classe']} {c['sites']}" for c in fiab.get("classes") or []) or "n.d."),
+        "Fourchette prudente du facturé : " + (f"{m(fourchette['bas'])} à {m(fourchette['haut'])} FCFA HT" if fourchette else
+                                              "n.d. (pas assez de factures certifiées)"),
+        "",
+        "Montants HT : " + (" · ".join(f"{k} {m(v)}" for k, v in comp.items()) or "n.d."),
+        f"Statut de la provision : {batch.get_statut_provision_display()}. Le Grid Manager la revoit et la valide dans EnerTrack.",
     ]
     return "\n".join(lignes)
 

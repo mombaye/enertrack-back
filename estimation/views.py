@@ -8,6 +8,7 @@ from enertrack_backend.pagination import PageSizePagination
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from django.db.models import DecimalField, ExpressionWrapper, F, Q, Value
 from django.utils import timezone
 from rest_framework.views import APIView
 from .models import EstimationBatch, EstimationResult, ExternalEstimationUpload
@@ -27,6 +28,10 @@ def _lot_actif_en_cours(exclure_id=None):
     return None
 
 
+class LotVerrouille(Exception):
+    """Provision validée ou transmise : le lot ne se recalcule plus (A7)."""
+
+
 def _reset_and_launch(year: int, month: int, user):
     """(Re)lance l'estimation programme d'un mois. Retourne (batch, created, already_running).
 
@@ -35,6 +40,8 @@ def _reset_and_launch(year: int, month: int, user):
     """
     user = user if user and user.is_authenticated else None
     existant = EstimationBatch.objects.filter(year=year, month=month).first()
+    if existant and existant.verrouille:
+        raise LotVerrouille(f"La provision {existant.label} est validée par le Grid Manager : rouvrez-la avant de la recalculer.")
     autre = _lot_actif_en_cours(exclure_id=existant.pk if existant else None)
     if autre:
         return autre, False, True
@@ -47,6 +54,8 @@ def _reset_and_launch(year: int, month: int, user):
             if not est_bloque(batch):
                 return batch, False, True
             arreter_batch(batch, "bloqué, relancé depuis la page")
+        from .services.validation import reinitialiser_pour_recalcul
+        reinitialiser_pour_recalcul(batch, user)
         batch.results.all().delete()
         batch.status      = EstimationBatch.Status.PENDING
         batch.finished_at = None
@@ -219,7 +228,10 @@ class EstimationBatchViewSet(
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        batch, created, already_running = _reset_and_launch(year, month, request.user)
+        try:
+            batch, created, already_running = _reset_and_launch(year, month, request.user)
+        except LotVerrouille as e:
+            return Response({"detail": str(e)}, status=status.HTTP_409_CONFLICT)
         if already_running:
             meme_mois = (batch.year, batch.month) == (year, month)
             return Response(
@@ -313,7 +325,9 @@ class EstimationBatchViewSet(
         rapport = dict(batch.rapport or {})
         rapport.setdefault("s", {})["valide"] = True
         batch.rapport = rapport
-        batch.save(update_fields=["s_valide_par", "s_valide_le", "rapport"])
+        if batch.statut_provision == EstimationBatch.Provision.A_VALIDER:
+            batch.statut_provision = EstimationBatch.Provision.CALCULE
+        batch.save(update_fields=["s_valide_par", "s_valide_le", "rapport", "statut_provision"])
         return Response(EstimationBatchSerializer(batch).data)
 
     @action(methods=["get"], detail=True, url_path="controle")
@@ -321,6 +335,63 @@ class EstimationBatchViewSet(
         """ES-11 / C25 : provision du mois face aux factures certifiées attribuées au mois."""
         from .services.controle import controle_a_posteriori
         return Response(controle_a_posteriori(self.get_object()))
+
+    # ── A7 : fiabilité et circuit de validation du Grid Manager ──────────────
+    def _circuit(self, action_, *args):
+        from .services import validation as V
+        try:
+            batch = action_(*args)
+        except V.CircuitErreur as e:
+            return Response({"detail": str(e)}, status=e.statut)
+        return Response(V.etat(batch, self.request.user))
+
+    @action(methods=["get"], detail=True, url_path="fiabilite")
+    def fiabilite(self, request, pk=None):
+        """Indice, classes, fourchette prudente, calibration sur les factures certifiées, suivi mois par mois."""
+        from .services import fiabilite as F
+        batch = self.get_object()
+        if batch.status != EstimationBatch.Status.DONE:
+            return Response({"detail": "Le lot n'est pas terminé."}, status=status.HTTP_409_CONFLICT)
+        return Response({"batch_id": batch.id, "label": batch.label, **F.synthese(batch), "suivi": F.suivi_mensuel(batch)})
+
+    @action(methods=["get"], detail=True, url_path="validation")
+    def validation(self, request, pk=None):
+        """Statut du circuit, totaux, garde-fous, journal du lot."""
+        from .services import validation as V
+        batch = self.get_object()
+        if batch.status != EstimationBatch.Status.DONE:
+            return Response({"detail": "Le lot n'est pas terminé."}, status=status.HTTP_409_CONFLICT)
+        return Response(V.etat(batch, request.user))
+
+    @action(methods=["post"], detail=True, url_path="statut")
+    def statut(self, request, pk=None):
+        """{action: OUVRIR_REVUE | VALIDER | ROUVRIR | TRANSMETTRE, commentaire}"""
+        from .services import validation as V
+        return self._circuit(V.changer_statut, self.get_object().pk, request.user, str(request.data.get("action") or ""),
+                             str(request.data.get("commentaire") or ""))
+
+    @action(methods=["post"], detail=True, url_path="derogation")
+    def derogation(self, request, pk=None):
+        """{code: HORS_NORME | SITES_ABSENTS, motif} : lève un garde-fou bloquant, avec trace."""
+        from .services import validation as V
+        return self._circuit(V.lever_garde_fou, self.get_object().pk, request.user, str(request.data.get("code") or ""),
+                             str(request.data.get("motif") or ""))
+
+    @action(methods=["get"], detail=True, url_path="sites-absents")
+    def sites_absents(self, request, pk=None):
+        from .services import validation as V
+        return Response({"sites": V.sites_absents(self.get_object())})
+
+    @action(methods=["get"], detail=True, url_path="export-provision")
+    def export_provision(self, request, pk=None):
+        """Excel : provision par site, composantes, fiabilité, décisions du Grid Manager, journal."""
+        from django.http import HttpResponse
+        from .services import validation as V
+        batch = self.get_object()
+        rep = HttpResponse(V.export_excel(batch),
+                           content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        rep["Content-Disposition"] = f'attachment; filename="provision_grid_{batch.label}.xlsx"'
+        return rep
 
 
 class EstimationResultViewSet(
@@ -339,7 +410,7 @@ class EstimationResultViewSet(
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        qs = EstimationResult.objects.select_related("batch", "site").order_by("-computed_at")
+        qs = EstimationResult.objects.select_related("batch", "site", "decision_auteur").order_by("-computed_at")
 
         batch          = self.request.query_params.get("batch")
         source         = self.request.query_params.get("source")
@@ -361,7 +432,40 @@ class EstimationResultViewSet(
         if confiance:      qs = qs.filter(confiance=confiance.upper())
         if indicateur:     qs = qs.filter(indicateurs__contains=[indicateur.upper()])
 
+        # A7 : filtres de la revue du Grid Manager
+        q = self.request.query_params
+        if q.get("classe"):       qs = qs.filter(classe_fiabilite__in=q["classe"].upper().split(","))
+        if q.get("decision"):
+            qs = qs.filter(decision_gm="" if q["decision"].upper() == "AUCUNE" else q["decision"].upper())
+        if q.get("motif"):        qs = qs.filter(motifs_fiabilite__contains=[[q["motif"].upper()]])
+        if q.get("sans_montant") == "1":
+            qs = qs.filter(montant_estime__isnull=True, montant_valide__isnull=True).exclude(etape="0")
+        if q.get("recherche"):
+            qs = qs.filter(Q(site__site_id__icontains=q["recherche"]) | Q(site__name__icontains=q["recherche"]))
+        if q.get("tri") == "risque":                      # montant à risque = montant × (1 − score / 100)
+            qs = qs.exclude(etape="0").annotate(_risque=ExpressionWrapper(
+                F("montant_estime") * (Value(100) - F("score_fiabilite")), output_field=DecimalField(max_digits=24, decimal_places=3))
+            ).order_by(F("_risque").desc(nulls_first=True), "id")
+
         return qs
+
+    @action(methods=["post"], detail=True, url_path="decision")
+    def decision(self, request, pk=None):
+        """A7 : {decision: VALIDE | AJUSTE | REVUE_TERRAIN, kwh, montant, commentaire}"""
+        from .services import validation as V
+        d = request.data
+        try:
+            r = V.decider(self.get_object(), request.user, str(d.get("decision") or ""), d.get("kwh"), d.get("montant"),
+                          str(d.get("commentaire") or ""))
+        except V.CircuitErreur as e:
+            return Response({"detail": str(e)}, status=e.statut)
+        return Response(EstimationResultSerializer(r).data)
+
+    @action(methods=["get"], detail=True, url_path="journal")
+    def journal(self, request, pk=None):
+        from .services import validation as V
+        r = self.get_object()
+        return Response({"journal": [V.ligne_journal(j) for j in r.batch.journal.filter(site=r.site)[:50]]})
 
 
  
@@ -394,7 +498,12 @@ class EstimationHistoryImportView(APIView):
         imported, periods, unknown_sites = _store_external(by_month, request.user)
 
         year, month = max(by_month)
-        batch, _, already_running = _reset_and_launch(year, month, request.user)
+        try:
+            batch, _, already_running = _reset_and_launch(year, month, request.user)
+        except LotVerrouille as e:                       # fichier enregistré, mais la provision validée n'est pas recalculée
+            return Response({"message": f"Import terminé. {e}", "total_parsed": total_parsed, "imported": imported,
+                             "periods": periods, "skipped_unknown_sites": unknown_sites,
+                             "skipped_invalid_dates": skipped_date, "relaunched": None}, status=status.HTTP_201_CREATED)
 
         return Response(
             {

@@ -22,7 +22,7 @@ from statistics import median
 from celery import shared_task, chord, group
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import Count, F
+from django.db.models import Count, F, Sum
 from django.utils import timezone
 
 from . import algo_v1
@@ -289,6 +289,7 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
 
     q = engine.q3
     return {
+        "decomposition":      _decomposition(qte, tarif, res, cos["taux"], s if segment == "SPECIAL" else None),
         "montant_estime":     res.htva,
         "montant_nrj":        q(res.montant_k1 + res.montant_k2 + res.montant_k3),
         "montant_abonnement": q(res.prime_fixe + res.penalite),
@@ -299,6 +300,35 @@ def _compute_montant_from_conso(site, conso_kwh: Decimal, nb_jours: int, ref_dat
         "montant_tco":        q(res.montant_tco),
         "segment":            segment,
         "error":              None,
+    }
+
+
+def _decomposition(qte, tarif, res, taux_cosphi, part_k2) -> dict:
+    """
+    Décomposition composante par composante (spécification v1.2.1 § 4.1, maquette 6 bis). Client spécial : T1 = K1,
+    T2 = K2, pertes transformateur (Ma) à part. BT : trois paliers. TTC = HT × 1,18, sous réserve de la décision D2.
+    ``majoration_reactive`` : le barème cos φ de SENELEC la porte déjà (malus), pas de poste distinct → null.
+    """
+    def n(v, nd=3):
+        return None if v is None else float(round(v, nd))
+
+    if res.segment == "GENERAL":
+        t1, t2, t3 = res.tranches[:3]
+        kwh, pu = (t1, t2, t3), (tarif.k1, tarif.k2, tarif.k3 if tarif.k3 is not None else tarif.k2)
+        ma1 = ma2 = None
+    else:
+        kwh, pu = (qte.conso_k1, qte.conso_k2, None), (tarif.k1, tarif.k2, None)
+        ma1, ma2 = res.majoration_k1_kwh, res.majoration_kwh - res.majoration_k1_kwh
+    return {
+        "police": qte.police, "segment": res.segment, "part_k2": n(part_k2, 4),
+        "kwh_t1": n(kwh[0]), "kwh_t2": n(kwh[1]), "kwh_t3": n(kwh[2]),
+        "pu_t1": n(pu[0]), "pu_t2": n(pu[1]), "pu_t3": n(pu[2]),
+        "montant_t1": n(res.montant_k1), "montant_t2": n(res.montant_k2),
+        "montant_t3": n(res.montant_k3) if res.segment == "GENERAL" else None,
+        "ma_k1_kwh": n(ma1), "ma_k2_kwh": n(ma2),
+        "montant_prime_fixe": n(res.prime_fixe), "taux_cosphi": n(taux_cosphi, 4), "majoration_reactive": None,
+        "puissance_reelle_kw": n(qte.pmax) if qte.pmax else None, "penalite_depassement": n(res.penalite),
+        "montant_ttc": n(res.htva * Decimal("1.18"), 0),
     }
 
 
@@ -570,6 +600,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     result.montant_estime = result.montant_nrj = result.montant_abonnement = None
     result.montant_cosphi = result.taux_cosphi = None
     result.cosphi_source = ""
+    result.decomposition = {}
     result.montant_redevance = result.montant_tco = None
     result.part_k2 = None
     if sortie.kwh is not None and sortie.kwh > D0:
@@ -587,8 +618,11 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
             result.montant_cosphi = m["montant_cosphi"]
             result.taux_cosphi = m["taux_cosphi"]
             result.cosphi_source = m["cosphi_source"]
+            result.decomposition = m["decomposition"]
             if m["cosphi_source"] == "BONUS_NON_RETENU":
                 flags.append("COSPHI_BONUS_NON_RETENU")
+            elif m["cosphi_source"] in ("BONUS", "MALUS"):
+                flags.append("COSPHI_FROM_INVOICES")
             result.montant_redevance = m["montant_redevance"]
             result.montant_tco = m["montant_tco"]
             if m.get("segment") == "SPECIAL":
@@ -596,6 +630,8 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
                 flags.append("COSPHI_NOT_MEASURED")
     result.indicateurs = flags
     result.error_message = " · ".join(erreurs) or None
+    from .services.fiabilite import noter
+    noter(result, batch, params)
     return result
 
 
@@ -687,11 +723,14 @@ def finalize_estimation_batch(results: list, batch_id: int) -> dict:
         for r in batch.results.values("etape").annotate(n=Count("id"))
     }
     batch.rapport = rapport_batch(batch)
+    batch.statut_provision = (EstimationBatch.Provision.A_VALIDER if batch.s_hors_bornes and not batch.s_valide_le
+                              else EstimationBatch.Provision.CALCULE)
     batch.status      = EstimationBatch.Status.DONE
     batch.finished_at = timezone.now()
     batch.save(update_fields=[
         "status", "finished_at", "total", "count_acm", "count_grid", "count_senelec", "count_target",
         "count_theorique", "count_histo", "count_nc", "count_hors_scope", "repartition_etapes", "rapport",
+        "statut_provision",
     ])
     if batch.lance_auto:
         from .services.batch_auto import envoyer_rapport
@@ -738,8 +777,9 @@ def perimetre_batch(year: int, month: int) -> dict:
     """
     A1.3 : sites à estimer = sites IN_SCOPE (redevance grid, payés par Aktivco ou déclarés IN_SCOPE — un site
     IN_SCOPE sans redevance grid, souvent off-grid, n'est pas ajouté par ce seul critère),
-    plus tout site ayant une facture SENELEC dans les 6 derniers mois, plus tout site de la provision du
-    Grid Manager du mois précédent (fichier Provisions importé ; lignes à conso > 0 hors sources off-grid,
+    plus tout site ayant une facture SENELEC dans les 6 derniers mois, plus tout site présent dans le lot du mois
+    précédent (note v2 du 23/12 : sites réellement provisionnés, conso > 0), plus — tant qu'il est encore importé,
+    pendant la transition B6 — tout site de la provision du Grid Manager du mois précédent (fichier Provisions importé ; lignes à conso > 0 hors sources off-grid,
     no grid et fournisseurs tiers, voir _provision_gm). Les sites déclarés hors périmètre
     (grid_fee = False) restent à l'étape 0 ; ceux qui ont pourtant une facture ou une provision sont listés
     pour le Grid Manager (B1).
@@ -772,7 +812,9 @@ def perimetre_batch(year: int, month: int) -> dict:
     inconnus = sorted(set(provision.filter(site__isnull=True).values_list("site_id_raw", flat=True)))
 
     hors_signales = sorted({hors[pk].site_id for pk in (factures | prov_ids) if pk in hors})
-    for motif, ids in (("FACTURE_6M", factures), ("PROVISION_GM", prov_ids)):
+    lot_m1 = set(EstimationResult.objects.filter(batch__year=py, batch__month=pm, conso_estimee_kwh__gt=0)
+                 .exclude(site__isnull=True).values_list("site_id", flat=True))
+    for motif, ids in (("FACTURE_6M", factures), ("LOT_M1", lot_m1), ("PROVISION_GM", prov_ids)):
         manquants = [pk for pk in ids if pk not in sites and pk not in hors]
         for s in Site.objects.filter(pk__in=manquants):
             sites[s.pk] = (s, motif)
@@ -808,13 +850,24 @@ def rapport_batch(batch: EstimationBatch) -> dict:
         "provision_gm_absents_sans_motif": len(absents_gm),
         "indicateurs": {k: flags.get(k, 0) for k in
                         ("HISTO_OUTLIER", "FACTURE_SUSPECTE", "K_CAP", "K_SITE_INSTABLE", "THEORETICAL",
-                         "F_DEFAULT", "METER_UNDER", "METER_UNDER_PERSISTENT", "METER_OVER", "NO_LOAD_MANUAL")},
+                         "F_DEFAULT", "METER_UNDER", "METER_UNDER_PERSISTENT", "METER_OVER", "NO_LOAD_MANUAL",
+                         "COSPHI_FROM_INVOICES")},
         "s": {"retenu": str(batch.s_saison) if batch.s_saison is not None else None,
               "brut": str(batch.s_brut) if batch.s_brut is not None else None,
               "nb_sites": batch.s_nb_sites, "periode": batch.s_periode, "hors_bornes": batch.s_hors_bornes,
               "valide": batch.s_valide_le is not None},
-        "fiabilite": None,                                   # A7 : onglet Fiabilité, lot suivant
+        "montants_par_composante": {
+            k: float(v or 0) for k, v in batch.results.exclude(etape="0").aggregate(
+                energie=Sum("montant_nrj"), abonnement=Sum("montant_abonnement"), cosphi=Sum("montant_cosphi"),
+                redevance=Sum("montant_redevance"), tco=Sum("montant_tco"), total=Sum("montant_estime")).items()},
     })
+    from .services.fiabilite import synthese
+    try:
+        f = synthese(batch)
+        base["fiabilite"] = {k: f[k] for k in ("indice", "classes", "fourchette")}
+    except Exception as e:                                       # le rapport ne doit pas faire échouer le lot
+        logger.exception("[estimation] fiabilité du lot %s : %s", batch.label, e)
+        base["fiabilite"] = None
     return base
 
 

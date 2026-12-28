@@ -90,7 +90,8 @@ def controle_a_posteriori(batch) -> dict:
     factures = _factures_du_mois([r.site for r in resultats], batch.year, batch.month)
 
     lignes, par_etape, par_confiance, sites = [], defaultdict(list), defaultdict(list), []
-    prov_htva = cert_htva = D0
+    prov_htva = cert_htva = val_htva = cert_val_htva = D0
+    lignes_validees = []
     non_certifiees = sans_facture = 0
     for r in resultats:
         f = factures.get(r.site_id)
@@ -106,10 +107,16 @@ def controle_a_posteriori(batch) -> dict:
         if r.montant_estime is not None and f["htva_complet"]:
             prov_htva += r.montant_estime
             cert_htva += f["htva"]
+        if r.montant_provision is not None and f["htva_complet"]:
+            val_htva += r.montant_provision
+            cert_val_htva += f["htva"]
+        kwh_valide = r.valeur_validee_kwh if r.valeur_validee_kwh is not None else r.conso_estimee_kwh
+        lignes_validees.append({"estime": kwh_valide, "facture": f["kwh"]})
         ecart = (r.conso_estimee_kwh / f["kwh"] - 1) if r.conso_estimee_kwh is not None and f["kwh"] else None
         sites.append({
             "site_id": r.site.site_id, "etape": r.etape, "confiance": r.confiance,
             "estime_kwh": _r(r.conso_estimee_kwh, 1), "facture_kwh": _r(f["kwh"], 1), "ecart": _r(ecart),
+            "valide_kwh": _r(r.valeur_validee_kwh, 1), "decision_gm": r.decision_gm or None,
         })
 
     ecart_c25 = (prov_htva / cert_htva - 1) if cert_htva > D0 else None
@@ -125,11 +132,25 @@ def controle_a_posteriori(batch) -> dict:
             "tolerance": float(TOLERANCE_C25),
             "conforme": None if ecart_c25 is None else abs(ecart_c25) <= TOLERANCE_C25,
         },
+        "provision_validee": _ecart_valide(batch, val_htva, cert_val_htva, lignes_validees),
         "sites_sans_facture_certifiee": sans_facture,
         "factures_non_certifiees": non_certifiees,
         "sites": sites,
         "comparaison_facture": comparaison,
     }
+
+
+def _ecart_valide(batch, validee, certifie, lignes) -> dict:
+    """
+    A7.6 : second écart, provision du Grid Manager (calcul + ajustements) face au facturé certifié. ``validee`` = False :
+    le lot n'a pas encore été validé dans EnerTrack, l'écart porte sur la provision en l'état (égale à l'estimation
+    sans ajustement).
+    """
+    ecart = (validee / certifie - 1) if certifie > D0 else None
+    return {"validee": batch.verrouille, "statut": batch.statut_provision, "provision_htva": _r(validee, 0),
+            "certifie_htva": _r(certifie, 0), "ecart": _r(ecart),
+            "conforme": None if ecart is None else abs(ecart) <= TOLERANCE_C25,
+            "nb_ajustes": batch.results.filter(decision_gm="AJUSTE").count(), "kwh": agreger(lignes)}
 
 
 def _montants(paires: list[tuple]) -> dict:

@@ -70,8 +70,8 @@ DEFAULT_PARAMS: dict = {
         "25": ["0.028", "0.115"], "50": ["0.022", "0.19"], "75": ["0.0198", "0.255"],
         "100": ["0.0175", "0.32"], "125": ["0.0163", "0.3783"], "160": ["0.0147", "0.46"],
         "200": ["0.0143", "0.55"], "225": ["0.0137", "0.6"], "250": ["0.013", "0.65"],
-        "275": ["0.0557", "0.6962"], "300": ["0.0984", "0.7423"], "315": ["0.124", "0.77"],
-        "350": ["0.0777", "0.8359"], "375": ["0.0446", "0.8829"], "400": ["0.0115", "0.93"],
+        "275": ["0.0128", "0.6962"], "300": ["0.0125", "0.7423"], "315": ["0.0124", "0.77"],   # HA-03, voir billing/0019
+        "350": ["0.0120", "0.8359"], "375": ["0.0118", "0.8829"], "400": ["0.0115", "0.93"],
         "425": ["0.0114", "0.9725"], "450": ["0.0113", "1.015"], "475": ["0.0111", "1.0575"],
         "500": ["0.0109", "1.1"], "525": ["0.0109", "1.1385"], "550": ["0.0107", "1.1769"],
         "575": ["0.0106", "1.2154"], "600": ["0.0105", "1.2538"], "625": ["0.0103", "1.2923"],
@@ -272,6 +272,7 @@ class ResultatTarif:
     montant_k2: Decimal = D0
     montant_k3: Decimal = D0
     majoration_kwh: Decimal = D0
+    majoration_k1_kwh: Decimal = D0        # part de la majoration portée en K1 (le reste est en K2)
     prime_fixe: Decimal = D0
     penalite: Decimal = D0
     montant_nrj: Decimal = D0
@@ -342,6 +343,7 @@ def calculer_htva(qte: Quantites, tarif: TarifValeurs | None, params: dict) -> R
                 ma = (aa * wa + ba * h1).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                 ma_k1 = (ma * k1 / base).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                 res.majoration_kwh = ma
+                res.majoration_k1_kwh = ma_k1
                 k1 = k1 + ma_k1
                 k2 = k2 + (ma - ma_k1)
         res.montant_k1 = (k1 + d(qte.rappel_k1)) * tarif.k1

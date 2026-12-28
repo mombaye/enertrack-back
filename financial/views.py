@@ -1191,8 +1191,10 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
         montant_estime = None
         estimation_source = None
 
-        if estimation and estimation.montant_estime is not None:
-            montant_estime = _d(estimation.montant_estime)
+        # Lot validé par le Grid Manager (note grid v2, A7) : la provision du site est la valeur validée, sinon l'estimation.
+        provision = estimation and (estimation.montant_provision if estimation.batch.verrouille else estimation.montant_estime)
+        if provision is not None:
+            montant_estime = _d(provision)
             estimation_source = estimation.source_utilisee
             stats["estimation_available"] += 1
 

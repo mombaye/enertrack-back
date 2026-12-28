@@ -3,6 +3,14 @@
 from rest_framework import serializers
 from .models import EstimationBatch, EstimationResult
 
+# Codes de la spécification v1.2.1 (A1.4) pour les motifs internes
+CODES_NC = {"CONTRAT_ABSENT": "NO_CONTRACT", "TARIF_INCONNU": "NO_TARIFF", "FACTURE_ABSENTE": "NO_TARIFF",
+            "AUCUNE_SOURCE": "NO_DATA", "MONTANT_ERREUR": "OTHER"}
+
+
+def code_motif_nc(motif):
+    return CODES_NC.get(motif, "OTHER") if motif else None
+
 
 class EstimationBatchSerializer(serializers.ModelSerializer):
     label = serializers.ReadOnlyField()
@@ -30,6 +38,8 @@ class EstimationBatchSerializer(serializers.ModelSerializer):
             "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes", "f_facteurs",
             # Corrections v1.1 (22/12/2026) : S brut, validation, rapport de batch, lancement automatique
             "s_brut", "s_periode", "s_hors_bornes", "s_valide_le", "s_valide_par_nom", "rapport", "lance_auto",
+            # A7 : circuit de validation du Grid Manager
+            "statut_provision", "provision_validee", "valide_le", "transmis_le",
         ]
         read_only_fields = ["id", "created_at", "finished_at", "celery_task_id",
                             "total", "count_acm", "count_grid", "count_histo",
@@ -37,13 +47,22 @@ class EstimationBatchSerializer(serializers.ModelSerializer):
                             "version_algo", "version_moteur", "k_reseau", "k_nb_sites", "k_origine",
                             "s_saison", "s_nb_sites", "s_origine", "fms_erreur", "repartition_etapes",
                             "f_facteurs", "s_brut", "s_periode", "s_hors_bornes", "s_valide_le", "rapport",
-                            "lance_auto",
+                            "lance_auto", "statut_provision", "provision_validee", "valide_le", "transmis_le",
                             ]
 
 
 class EstimationResultSerializer(serializers.ModelSerializer):
     site_id   = serializers.CharField(source="site.site_id",  read_only=True, default=None)
     site_name = serializers.CharField(source="site.name",     read_only=True, default=None)
+    motif_nc_code = serializers.SerializerMethodField()
+    decision_auteur_nom = serializers.SerializerMethodField()
+
+    def get_motif_nc_code(self, obj):
+        return code_motif_nc(obj.motif_nc)
+
+    def get_decision_auteur_nom(self, obj):
+        u = obj.decision_auteur
+        return (u.get_full_name() or u.email) if u else None
 
     class Meta:
         model  = EstimationResult
@@ -69,6 +88,9 @@ class EstimationResultSerializer(serializers.ModelSerializer):
             "montant_nrj", "montant_abonnement", "montant_redevance", "montant_tco", "montant_cosphi", "taux_cosphi", "cosphi_source",
             # Target / Théorique (null pour l'instant)
             "target_conso_kwh", "theorique_conso_kwh",
+            # A6 / A7 : décomposition, fiabilité, décision du Grid Manager
+            "decomposition", "motif_nc_code", "score_fiabilite", "classe_fiabilite", "motifs_fiabilite",
+            "decision_gm", "valeur_validee_kwh", "montant_valide", "decision_auteur_nom", "decision_date", "decision_commentaire",
             # Méta
             "error_message", "computed_at",
         ]
