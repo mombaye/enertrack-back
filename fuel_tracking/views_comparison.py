@@ -90,13 +90,22 @@ class ConsommationsView(APIView):
         return Response(data)
 
 
+def mois_en_cours(auj):
+    """(1er jour, dernier jour) du mois d'aujourd'hui si la chaîne comptable peut le calculer, sinon None."""
+    from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services.chaines_stock import dernier_jour
+
+    return (auj.replace(day=1), dernier_jour(auj.year, auj.month)) if CC.mois_calculable(f"{auj:%Y-%m}")[0] else None
+
+
 class ConsommationsPeriodesView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         dflt = previous_month_period()   # mois N-1 (16/12/2026)
         periodes = available_periods(50)
-        # P1-7 : les mois de la chaîne comptable sont toujours proposés en mois entier (décembre dès le 01/01), même sans ancien bilan
+        # P1-7 : les mois de la chaîne comptable sont toujours proposés en mois entier, même sans ancien bilan ; le mois en cours
+        # l'est aussi (28/12/2026), marqué « en_cours » (stock de fin projeté), dès que la chaîne peut le calculer
         from fuel_tracking.services import chaine_comptable as CC
         from fuel_tracking.services.chaines_stock import dernier_jour
 
@@ -104,12 +113,15 @@ class ConsommationsPeriodesView(APIView):
             pm, m = CC.mois_demarrage(), timezone.localdate()     # mois clôturé importé compris
             a, b = (int(x) for x in pm.split("-")) if pm else (None, None)
             deja = {(x["debut"], x["fin"]) for x in periodes}
-            while a and dernier_jour(a, b) < m:
+            cur = mois_en_cours(m)
+            while a and (dernier_jour(a, b) < m or (cur and dernier_jour(a, b) == cur[1])):
                 d, f = dernier_jour(a, b).replace(day=1), dernier_jour(a, b)
                 if (d.isoformat(), f.isoformat()) not in deja:
                     periodes.append({"debut": d.isoformat(), "fin": f.isoformat(), "sites": 0, "calculables": 0, "certifiables": 0,
                                      "libelle": f"{d:%d/%m/%Y} 00:00:00 → {f:%d/%m/%Y} 23:59:59"})
                 a, b = (a, b + 1) if b < 12 else (a + 1, 1)
+            for x in periodes:
+                x["en_cours"] = bool(cur) and (x["debut"], x["fin"]) == (cur[0].isoformat(), cur[1].isoformat())
             periodes.sort(key=lambda x: (x["fin"], x["debut"]), reverse=True)
         except Exception:  # noqa: BLE001 — chaîne absente : anciennes périodes seules
             pass
@@ -216,6 +228,9 @@ def warm_cache(months: int = 2) -> list[dict]:
         last = first - timedelta(days=1)
         first = last.replace(day=1)
         periods.append((first, last))
+    cur = mois_en_cours(timezone.localdate())   # mois en cours : proposé dans la liste, donc prêt lui aussi
+    if cur:
+        periods.append(cur)
     from fuel_tracking.services import ge_info as G
 
     done = [{"ge": G.refresh()}] if G.is_stale(G.cached()) else []

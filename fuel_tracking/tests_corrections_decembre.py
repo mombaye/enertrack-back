@@ -362,6 +362,17 @@ class EnvoiTests(TestCase):
         with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 1)):
             p = c.get("/api/fuel-tracking/consommations/periodes/").json()["periodes"]
         self.assertIn(("2026-12-01", "2026-12-31"), {(x["debut"], x["fin"]) for x in p})
+        self.assertNotIn("2027-01-01", {x["debut"] for x in p})     # décembre pas encore envoyé : janvier non calculable, non proposé
+
+    def test_mois_en_cours_propose_dans_la_liste(self):
+        c, _ = admin()
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            self.assertNotIn("2026-12-01", {x["debut"] for x in c.get("/api/fuel-tracking/consommations/periodes/").json()["periodes"]})
+            demarrage()
+            r = c.get("/api/fuel-tracking/consommations/periodes/").json()
+        self.assertEqual([(x["debut"], x["fin"]) for x in r["periodes"] if x["en_cours"]], [("2026-12-01", "2026-12-31")])
+        self.assertEqual(r["periodes"][0]["debut"], "2026-12-01")
+        self.assertEqual(r["defaut"]["debut"], "2026-11-01")        # l'ouverture de la page ne change pas
 
 
 class CommandesTests(Base):
