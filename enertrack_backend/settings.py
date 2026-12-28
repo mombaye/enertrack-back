@@ -614,9 +614,9 @@ REFERENTIEL_SITES_SYNC_AUTO = os.getenv("REFERENTIEL_SITES_SYNC_AUTO", "0").lowe
 FUEL_TERRAIN_ENOC_PRIORITE = os.getenv("FUEL_TERRAIN_ENOC_PRIORITE", "1").lower() in ("1", "true", "yes", "on")
 FUEL_TERRAIN_ENOC_FENETRE_J = int(os.getenv("FUEL_TERRAIN_ENOC_FENETRE_J", "3"))
 # Vols (VOL-…) et pertes / écarts de stock (PER-…) déclarés dans ENOC, demande de l'utilisateur du 28/12/2026 : copiés et montrés
-# dans tous les cas ; déduits de la variation de stock seulement si 1. DÉSACTIVÉ jusqu'à l'accord du Fuel Manager
+# dans tous les cas, et déduits de la variation de stock (ACTIVÉ le 28/12/2026 : décision du Fuel Manager). 0 = montrés seulement
 # (avant / après : comparer_declarations_pertes_enoc). Règles : services/declarations_pertes_enoc.
-FUEL_ENOC_DECLARATIONS_PERTES = os.getenv("FUEL_ENOC_DECLARATIONS_PERTES", "0").lower() in ("1", "true", "yes", "on")
+FUEL_ENOC_DECLARATIONS_PERTES = os.getenv("FUEL_ENOC_DECLARATIONS_PERTES", "1").lower() in ("1", "true", "yes", "on")
 # Propositions du Fuel Manager du 15/12/2026 (DÉSACTIVÉES, mesurées par simuler_variation_stock E8 à E10 avant décision) :
 #   C : hauteur en cm des tickets de refueling convertie avec la cuve quand les litres sont inutilisables ou = quantité livrée ;
 #   D : relevé ENOC du jour = le plus récent qui donne une valeur utilisable (gardiennage, gardien, refueling).

@@ -15,8 +15,8 @@ Une perte / écart appartient à son MOIS entier (datée du dernier jour), quell
 Doublons : même site, même mois, même quantité (± 1 L) qu'un vol / une vidange déjà présent dans les opérations ENOC, ou qu'une
 autre déclaration de même nature → comptée une seule fois.
 
-Calcul : FUEL_ENOC_DECLARATIONS_PERTES (DÉSACTIVÉ jusqu'à l'accord du Fuel Manager). Désactivé : déclarations copiées et montrées,
-sans effet sur les chiffres. Activé : déduites de la variation de stock (« Qté volée », « Qté vidangée / Fuite / Écart de stock ») ;
+Calcul : FUEL_ENOC_DECLARATIONS_PERTES (ACTIVÉ le 28/12/2026, décision du Fuel Manager). À 0 : déclarations copiées et montrées,
+sans effet sur les chiffres. À 1 : déduites de la variation de stock (« Qté volée », « Qté vidangée / Fuite / Écart de stock ») ;
 dans la chaîne comptable, seulement une fois validées, comme toute perte.
 """
 from __future__ import annotations
@@ -53,7 +53,7 @@ _RE_ISO = re.compile(r"(?<!\d)(20\d\d)[-_/.](0[1-9]|1[0-2])(?!\d)")
 
 def active() -> bool:
     from django.conf import settings
-    return bool(getattr(settings, "FUEL_ENOC_DECLARATIONS_PERTES", False))
+    return bool(getattr(settings, "FUEL_ENOC_DECLARATIONS_PERTES", True))
 
 
 def filtrer(qs):

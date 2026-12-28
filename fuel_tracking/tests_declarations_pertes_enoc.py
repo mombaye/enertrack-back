@@ -90,6 +90,7 @@ class CalculTests(Base):
         S.ravitaillement_closing([r], {})
         return r["ravitaillement"]
 
+    @override_settings(FUEL_ENOC_DECLARATIONS_PERTES=False)
     def test_desactive_montre_sans_compter(self):
         DP.importer([per(), vol()])
         rv = self.rav()
@@ -97,8 +98,7 @@ class CalculTests(Base):
         self.assertEqual((rv["declarations_enoc"]["active"], rv["declarations_enoc"]["comptees"], len(rv["declarations_enoc"]["lignes"])),
                          (False, False, 2))
 
-    @override_settings(FUEL_ENOC_DECLARATIONS_PERTES=True)
-    def test_active_deduit_en_novembre_jamais_en_decembre(self):
+    def test_active_par_defaut_deduit_en_novembre_jamais_en_decembre(self):
         DP.importer([per(), vol(), per("PER-9", q=33, fichier=None)])
         rv = self.rav()                                            # relevé final le 28/11, perte datée du 30/11 : bien en novembre
         self.assertEqual((rv["vole_retenu_l"], rv["vidange_retenu_l"], rv["pertes_source"]), (80.0, 120.0, S.PERTES_SRC_ENOC_APP))
@@ -111,6 +111,7 @@ class CalculTests(Base):
              "estimation_theorique": {"conso_retenue_l": 200}, "ravitaillement": rv}
         self.assertEqual(S.stock_vs_theoretical(r)["variation_l"], 200.0)
 
+    @override_settings(FUEL_ENOC_DECLARATIONS_PERTES=False)
     def test_chaine_comptable_et_validation(self):
         from fuel_tracking.services import chaine_comptable as CC, validation_v12 as V, validation_v12_inputs as I
 

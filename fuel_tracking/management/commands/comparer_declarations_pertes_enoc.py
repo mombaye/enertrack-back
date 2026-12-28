@@ -1,5 +1,5 @@
 """Comparaison LECTURE SEULE « avant / après » : vols, pertes et écarts de stock déclarés dans ENOC (codes VOL-… / PER-…) déduits
-de la variation de stock. À montrer au Fuel Manager avant d'activer FUEL_ENOC_DECLARATIONS_PERTES.
+de la variation de stock (FUEL_ENOC_DECLARATIONS_PERTES, activé le 28/12/2026 sur décision du Fuel Manager).
 
 Refait le calcul de l'écran Suivi Conso du mois deux fois, sur les mêmes données : règle à 0, puis à 1 (override_settings, le temps
 du calcul). Rien n'est écrit dans la base, ENOC ou Snowflake. Les déclarations viennent du registre : lancer d'abord

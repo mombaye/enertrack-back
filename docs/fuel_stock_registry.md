@@ -590,6 +590,6 @@ certifier » (stock en litres à 2 j) en « estimation » (estimation géométri
 - Mois : jour de détection (vol) ; pour une perte / un écart, champ `mois_concerne` s'il existe, sinon mois écrit dans le nom du fichier
   importé. La date de saisie n'est jamais utilisée. Mois illisible : déclaration montrée, non comptée.
 - Doublon (même site, même mois, même quantité à 1 L près) : compté une seule fois. Annulée dans ENOC : retirée.
-- Variable `FUEL_ENOC_DECLARATIONS_PERTES` (défaut `0`) : `1` = déduites de la variation de stock du Suivi Conso. À activer seulement
-  après l'accord du Fuel Manager. Dans la chaîne comptable, une perte ne compte qu'une fois validée.
+- Variable `FUEL_ENOC_DECLARATIONS_PERTES` (défaut `1`, décision du Fuel Manager du 28/12/2026) : déduites de la variation de stock du
+  Suivi Conso ; `0` = montrées seulement. Dans la chaîne comptable, une perte ne compte qu'une fois validée.
 - Avant / après, sans rien modifier : `python manage.py comparer_declarations_pertes_enoc --mois 2026-11 --csv data_imports/pertes_enoc_novembre.csv`.
