@@ -265,6 +265,6 @@ def du_tableau(rows: list[dict], bornes: dict) -> dict:
                 out.setdefault(r["site_id"], []).append({
                     "code": m.ticket_reference, "nature": NATURES.get(m.raw_operation_type, m.raw_operation_type), "litres": float(m.quantity_l),
                     "cle": "vole_l" if m.movement_type == "THEFT" else "fuite_l", "compte": bool(m.retained_in_stock), "motif": motif,
-                    "mois": f"{j:%Y-%m}" if j else None, "auteur": m.source_user, "saisie_le": saisie.isoformat() if saisie else None,
+                    "mois": f"{j:%Y-%m}" if j else None, "jour": j.isoformat() if j and m.movement_type == "THEFT" else None, "auteur": m.source_user, "saisie_le": saisie.isoformat() if saisie else None,
                     "commentaire": m.comment, "fichier": brut.get("import_file")})
     return out

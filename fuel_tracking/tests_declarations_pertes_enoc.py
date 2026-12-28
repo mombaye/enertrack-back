@@ -129,8 +129,8 @@ class CalculTests(Base):
         self.assertEqual([m["qte"] for m in a], [70.0])
 
     def test_commande_avant_apres(self):
-        DP.importer([per()])
-        base = [self.ligne()]
+        DP.importer([per(), per("PER-S2", site="SIM_02"), vol("VOL-D", jour="2026-12-01", q=10), vol("VOL-T", jour="2026-12-20")])
+        base = [self.ligne(final="2026-12-02")]
 
         def enrich(rows, fetch=None):
             self.assertFalse(fetch)                                # jamais de lecture Snowflake par défaut
@@ -143,8 +143,21 @@ class CalculTests(Base):
 
         out = StringIO()
         with mock.patch("fuel_tracking.views_comparison._cached_build", return_value={"rows": base}), mock.patch.object(S, "enrich", enrich), \
-                mock.patch.object(S, "_guard_readings", return_value=({}, None)), mock.patch.object(S, "missing_pairs", return_value={("SIM_01", date(2026, 11, 28))}):
+                mock.patch.object(S, "_guard_readings", return_value=({}, None)), mock.patch.object(S, "_cached", return_value=({("SIM_01", date(2026, 11, 28)): {"_err": "panne"}}, set())):
             call_command("comparer_declarations_pertes_enoc", mois="2026-11", stdout=out)
         t = out.getvalue()
-        for attendu in ("1 sur 1 sites, 120 L, dont comptées 1", "400 → 280", "se rapproche", "sans déclaration : 0", "pour 1 site(s), dont 1 avec"):
+        for attendu in ("2 sur 1 sites, 130 L, dont comptées 2", "400 → 270", "1 vol(s) détecté(s) après le 30/11 (10 L)", "vol du 01/12, relevés du 31/10 au 02/12",
+                        "absentes de ce tableau : 2", "site absent du tableau du mois : 1", "autre mois : 12/2026 : 1", "120 L → 10 L", "se rapproche", "sans déclaration : 0", "pour 1 site(s), dont 1 avec"):
             self.assertIn(attendu, t)
+
+    def test_option_snowflake_relit_les_echecs(self):
+        paire = ("SIM_01", date(2026, 11, 28))
+        S.cache.set(S._pkey(S.PREFIX_FIAB, *paire), {"_err": "panne"}, 60)
+        self.addCleanup(S.cache.delete, S._pkey(S.PREFIX_FIAB, *paire))
+        with mock.patch("fuel_tracking.views_comparison._cached_build", return_value={"rows": []}), mock.patch.object(S, "enrich", return_value=None), \
+                mock.patch.object(S, "row_pairs", return_value={paire}), mock.patch.object(S, "_guard_readings", return_value=({}, None)), \
+                mock.patch.object(S, "_fetch_fms_reliability", return_value=({paire: {"fiabilite_pct": 90}}, None)) as lu:
+            out = StringIO()
+            call_command("comparer_declarations_pertes_enoc", mois="2026-11", snowflake=True, stdout=out)
+        self.assertEqual(lu.call_count, 1)
+        self.assertNotIn("PROVISOIRES", out.getvalue())
