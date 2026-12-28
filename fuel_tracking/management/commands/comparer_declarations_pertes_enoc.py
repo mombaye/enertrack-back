@@ -5,6 +5,9 @@ Refait le calcul de l'écran Suivi Conso du mois deux fois, sur les mêmes donn�
 du calcul). Rien n'est écrit dans la base, ENOC ou Snowflake. Les déclarations viennent du registre : lancer d'abord
 sync_declarations_pertes_enoc.
 
+Rapide : comme l'écran, les valeurs Snowflake viennent du cache déjà rempli par les tâches de fond (seuls les relevés de gardien ENOC
+manquants sont relus). Les valeurs absentes du cache sont signalées ; --snowflake les relit (plusieurs minutes).
+
     python manage.py comparer_declarations_pertes_enoc --mois 2026-11
     python manage.py comparer_declarations_pertes_enoc --mois 2026-11 --csv data_imports/pertes_enoc_novembre.csv
 """
@@ -12,6 +15,7 @@ import calendar
 import copy
 import csv
 import os
+import time
 from datetime import date
 
 from django.core.management.base import BaseCommand, CommandError
@@ -39,6 +43,8 @@ class Command(BaseCommand):
         parser.add_argument("--exemples", type=int, default=60, help="Lignes affichées par liste")
         parser.add_argument("--csv", default=None, help="Chemin d'un CSV avec toutes les déclarations et les sites")
 
+        parser.add_argument("--snowflake", action="store_true", help="Relire aussi dans Snowflake les valeurs absentes du cache (lent)")
+
     def handle(self, *args, **o):
         from fuel_tracking.views_comparison import _cached_build
 
@@ -50,18 +56,28 @@ class Command(BaseCommand):
         w = self.stdout.write
         base = _cached_build(a, b, {"date_debut": a.isoformat(), "date_fin": b.isoformat()})["rows"]
         w(f"AVANT / APRÈS — pertes déclarées dans ENOC — {a:%m/%Y} — {len(base)} sites du tableau")
+        t0 = time.monotonic()
+        paires = S.row_pairs(base)
+        S._guard_readings(paires, True)   # relevés de gardien ENOC : ils entrent dans les stocks
+        manque = set() if o["snowflake"] else {s for s, _ in S.missing_pairs(paires)}
         res, decl = {}, {}
         for nom, actif in (("avant", False), ("apres", True)):
             rows = copy.deepcopy(base)
             with override_settings(FUEL_ENOC_DECLARATIONS_PERTES=actif):
-                S.enrich(rows, fetch=True)   # mêmes fonctions que l'écran, lectures seules
+                err = S.enrich(rows, fetch=o["snowflake"])   # mêmes fonctions que l'écran, lectures seules
+            w(f"  Calcul « {nom} » terminé ({time.monotonic() - t0:.0f} s)")
             res[nom] = extraire(rows)
             if actif:
                 decl = {r["site_id"]: r["ravitaillement"]["declarations_enoc"] for r in rows
                         if (r.get("ravitaillement") or {}).get("declarations_enoc")}
             del rows
+        if err:
+            w(f"  Avertissement des sources : {err}")
         av, ap = res["avant"], res["apres"]
         lignes = [(sid, x, d["comptees"]) for sid, d in sorted(decl.items()) for x in d["lignes"]]
+        if manque:   # sans ce taux, le niveau Fuel Sensor n'est pas retenu : stock d'une autre source, ou n.d.
+            w(f"  ATTENTION : fiabilité du Fuel Sensor pas encore lue pour {len(manque)} site(s), dont {len(manque & set(decl))} avec une déclaration : "
+              "leur stock peut encore changer. Relancer quand l'écran Suivi Conso du mois a fini de se charger.")
         etat = lambda x, mois_ok: ("comptée" if x["compte"] and mois_ok else x["motif"]  # noqa: E731
                                    or "non comptée : pertes de ce mois lues dans le fichier de clôture, ou site sans relevé")
         w(f"\nDéclarations du mois : {len(lignes)} sur {len(decl)} sites, {_l(sum(x['litres'] for _, x, _ in lignes))} L, dont comptées "

@@ -133,6 +133,7 @@ class CalculTests(Base):
         base = [self.ligne()]
 
         def enrich(rows, fetch=None):
+            self.assertFalse(fetch)                                # jamais de lecture Snowflake par défaut
             S.ravitaillement(rows)
             S.ravitaillement_closing(rows, {})
             for r in rows:
@@ -141,8 +142,9 @@ class CalculTests(Base):
                 r["analyse_variation"] = S.stock_vs_theoretical(r)
 
         out = StringIO()
-        with mock.patch("fuel_tracking.views_comparison._cached_build", return_value={"rows": base}), mock.patch.object(S, "enrich", enrich):
+        with mock.patch("fuel_tracking.views_comparison._cached_build", return_value={"rows": base}), mock.patch.object(S, "enrich", enrich), \
+                mock.patch.object(S, "_guard_readings", return_value=({}, None)), mock.patch.object(S, "missing_pairs", return_value={("SIM_01", date(2026, 11, 28))}):
             call_command("comparer_declarations_pertes_enoc", mois="2026-11", stdout=out)
         t = out.getvalue()
-        for attendu in ("1 sur 1 sites, 120 L, dont comptées 1", "400 → 280", "se rapproche", "sans déclaration : 0"):
+        for attendu in ("1 sur 1 sites, 120 L, dont comptées 1", "400 → 280", "se rapproche", "sans déclaration : 0", "pour 1 site(s), dont 1 avec"):
             self.assertIn(attendu, t)
