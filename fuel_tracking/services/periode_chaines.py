@@ -263,6 +263,7 @@ def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) 
     donnees = CC._donnees_terrain(actifs, lo, hi, au)
     mvts = CC._mouvements(actifs, t0, max(hi, d2), au)
     th = CC._th(actifs, min(t0, d1.replace(day=1)), min(hi, au - timedelta(days=1)))
+    cph = CC.cph_mois_sites(th, actifs, min(t0, d1), hi, au)
     caps = CC._capacites(actifs)
     out = {}
     for sid in actifs:
@@ -273,7 +274,7 @@ def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) 
             if m.nature in cs.PERTES:
                 m = cs.Mouvement(m.jour, m.litres, m.nature, qualifie_le=m.jour, ref=m.ref or str(pk))
             mv.append(CC.marquer_declarees(m, dems[sid], jdem))
-        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), cph_mois=CC.cph_mois(th.get(sid), min(t0, d1), hi, au))
+        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}))
         bil = [CC._bilan_engine(b) for b in bt.get(sid, [])]
         for x, b in zip(bil, bt.get(sid, [])):
             x.variation_retenue_l = None if b.variation_retenue_l is None else float(b.variation_retenue_l)

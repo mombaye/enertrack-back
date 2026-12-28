@@ -265,9 +265,89 @@ def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | Non
     return out
 
 
-def cph_mois(th: dict | None, a: date, b: date, au: date) -> dict:
-    """Cascade § 6, méthode 2 : CPH du mois = moyenne journalière des jours calculés du mois × jours du mois, quand quelques jours
-    manquent (ou ne sont pas encore passés). Au moins 5 jours et la moitié des jours écoulés doivent être calculés ; sinon rien."""
+MOIS_JOURS_MIN = 5   # en dessous, un mois commencé ne donne pas de taux : celui du mois précédent est repris
+
+
+def _theo_ecran(sites: set[str], lo: date, hi: date, au: date) -> dict[str, dict[tuple[int, int], float]]:
+    """Conso théorique de l'écran Suivi Conso (temps de marche GE retenu × CPH, `estimation_theorique`), ramenée au mois civil :
+    {site: {(année, mois): litres du mois entier}}. Elle couvre les sites que le calcul jour par jour ne couvre pas (un jour de
+    données manquant suffit à l'écarter). Taux = litres ÷ jours réellement vus par la source d'heures ; rien n'est inventé : un
+    site sans heures, sans puissance ou sans courbe reste absent. Lecture de la base seulement (ni Snowflake, ni ENOC)."""
+    from django.core.cache import cache
+    from django.db.models import Max
+
+    from fuel_tracking.models import DemarrageChaineStock as Dem, FuelImportBatch, FuelSiteDailyFacts as F
+
+    out: dict[str, dict] = {}
+    vus = F.objects.aggregate(d=Max("date"))["d"]
+    if not sites or vus is None:
+        return out
+    tous = {d.site_id for d in Dem.objects.all() if not sans_cuve(d)} | set(sites)
+    lot = FuelImportBatch.objects.aggregate(i=Max("id"))["i"]
+    x, m = lo.year, lo.month
+    while (x, m) <= (hi.year, hi.month):
+        deb, j1 = date(x, m, 1), cs.dernier_jour(x, m)
+        fin = min(j1, au - timedelta(days=1), vus)
+        if (fin - deb).days + 1 >= MOIS_JOURS_MIN:
+            cle = f"fuel-theo-ecran:v1:{x}-{m:02d}:{fin}:{au}:{lot}:{len(tous)}"
+            try:
+                vals = cache.get(cle)
+            except Exception:  # noqa: BLE001 — cache en panne : calcul direct
+                vals = None
+            if vals is None or not set(sites) <= set(vals):
+                try:
+                    vals = _theo_ecran_periode(tous, deb, fin)
+                except Exception:  # noqa: BLE001 — la théorique manquante laisse le site « non calculable », avec son motif
+                    logger.exception("Conso théorique de l'écran illisible (%s → %s)", deb, fin)
+                    vals = {}
+                else:
+                    try:
+                        cache.set(cle, vals, 6 * 3600)
+                    except Exception:  # noqa: BLE001
+                        pass
+            for s in sites:
+                if vals.get(s) is not None:
+                    out.setdefault(s, {})[(x, m)] = vals[s] * j1.day
+        x, m = cs.mois_suivant(x, m)
+    return out
+
+
+def _theo_ecran_periode(sites: set[str], deb: date, fin: date) -> dict[str, float | None]:
+    """{site: conso théorique en L/j sur [deb ; fin]}, None si l'écran ne peut pas la calculer. Mêmes fonctions que le tableau,
+    sur les dates exactes, sans relancer le moteur unique (c'est lui qui appelle ce calcul)."""
+    from fuel_tracking.services import conso_comparison as C
+    from fuel_tracking.services import moteur_unique as MU
+    from fuel_tracking.services import stock_initial_sources as S
+
+    n = (fin - deb).days + 1
+    rows = [C._row(None, None, deb, fin, n, None, {}, None, site_id=s) for s in sorted(sites)]
+    S.mark_custom_period(rows, deb, fin)
+    with MU.sans_moteur():
+        S.enrich(rows, fetch=False)
+    src = {k: x for k, _, x in S.TM_SOURCES}
+    jours_vus = {src["tm_dg_on"]: "tm_dg_on_jours", src["tm_rectifier"]: "tm_rectifier_jours"}   # compteurs : période entière
+    out = {}
+    for r in rows:
+        e = r.get("estimation_theorique") or {}
+        v = e.get("conso_theorique_l")
+        k = min(e.get(jours_vus.get(e.get("tm_source"), "")) or n, n)
+        out[str(r["site_id"]).upper()] = None if v is None else float(v) / k
+    return out
+
+
+def cph_mois_sites(th: dict, sites: set[str], a: date, b: date, au: date) -> dict[str, dict]:
+    """Méthode 2 du § 6 pour chaque site : jours calculés du mois ; à défaut, conso théorique de l'écran sur ce mois."""
+    manque = set()
+    x, m = a.year, a.month
+    while (x, m) <= (b.year, b.month):
+        if (min(cs.dernier_jour(x, m), au - timedelta(days=1)) - date(x, m, 1)).days + 1 >= MOIS_JOURS_MIN:
+            manque |= {s for s in sites if (x, m) not in _mois_calcules(th.get(s), date(x, m, 1), date(x, m, 1), au)}
+        x, m = cs.mois_suivant(x, m)
+    ecran = _theo_ecran(manque, a, b, au) if manque else {}
+    return {s: cph_mois(th.get(s), a, b, au, ecran.get(s)) for s in sites}
+
+
+def _mois_calcules(th: dict | None, a: date, b: date, au: date) -> dict:
     out: dict = {}
     if not th:
         return out
@@ -277,9 +357,17 @@ def cph_mois(th: dict | None, a: date, b: date, au: date) -> dict:
         fin = min(j1, au - timedelta(days=1))
         ecoules = (fin - date(x, m, 1)).days + 1
         vals = [v for v in (th.get(date(x, m, 1) + timedelta(days=i)) for i in range(max(ecoules, 0))) if v is not None]
-        if len(vals) >= 5 and 2 * len(vals) >= ecoules:
+        if len(vals) >= MOIS_JOURS_MIN and 2 * len(vals) >= ecoules:
             out[(x, m)] = sum(vals) / len(vals) * j1.day
         x, m = cs.mois_suivant(x, m)
+    return out
+
+
+def cph_mois(th: dict | None, a: date, b: date, au: date, ecran: dict | None = None) -> dict:
+    """Cascade § 6, méthode 2 : CPH du mois = moyenne journalière des jours calculés du mois × jours du mois, quand quelques jours
+    manquent (ou ne sont pas encore passés). Au moins 5 jours et la moitié des jours écoulés doivent être calculés ; sinon la conso
+    théorique de l'écran sur le même mois (`ecran`) ; sinon rien."""
+    out = {**(ecran or {}), **_mois_calcules(th, a, b, au)}
     # mois sans assez de jours calculés (ex. les premiers jours du mois suivant) : taux du mois précédent
     x, m = a.year, a.month
     while (x, m) <= (b.year, b.month):
@@ -420,6 +508,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         mvts.setdefault(sid, []).append((cs.Mouvement(fj, float(litres), cs.VOL if nat == "VOL" else cs.VIDANGE,
                                                       ref=f"qualification bilan {pk}"), f"BT{pk}", True))
     th = _th(actifs, min(d0, date(a, m, 1)), min(d1, au - timedelta(days=1)))
+    cph = cph_mois_sites(th, actifs, min(d0, j0), d1, au)
     caps = _capacites(actifs)
     deja = set()
     comptees: dict[str, dict[str, float]] = {}
@@ -458,7 +547,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
                 mo = marquer_declarees(mo, dem, jdem)
             mv.append(mo)
         ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), sans_cuve=sans_cuve(dem),
-                          cph_mois=cph_mois(th.get(sid), min(d0, j0), d1, au))
+                          cph_mois=cph.get(sid, {}))
         depart = borne_depart(dem)
         bilans = cs.chaine_terrain(depart, donnees.get(sid, []), ctx, [(a, m)], au=au, historique=hist.get(sid, []))
         sf_prec = figes.get(sid)

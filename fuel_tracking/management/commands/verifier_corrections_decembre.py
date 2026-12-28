@@ -52,6 +52,10 @@ class Command(BaseCommand):
         faux = [f"{k} {_l(c.get(noms[k]))} au lieu de {_l(v)}" for k, v in FINANCE_NOV.items() if c.get(noms[k]) is None or abs(c[noms[k]] - v) > 1]
         self.dire(not faux, "P1-1 ", "Novembre clôturé : 6 lignes de la Finance, verrouillées",
                   " ; ".join(faux) + (" → importer Import_S5_cloture_novembre_2026.xlsx (version du 28/12)" if faux else ""))
+        fb = [float(v) for v in Dem.objects.filter(mois_cloture=dem, conso_finance_l__isnull=False).values_list("conso_finance_l", flat=True)]
+        bon = bool(fb) and abs(sum(fb) - FINANCE_NOV["estimation_conso_mois_l"]) <= 1
+        self.dire(bon, "P1-1 ", "Conso de novembre par site (colonne K du fichier du 28/12)",
+                  f"{len(fb)} site(s), {_l(sum(fb))}" if fb else "absente : l'ancien fichier du 24/12 a été importé → importer la version du 28/12 (3 432 lignes)")
         fig = {s: float(v) for s, v in Fig.objects.filter(mois=dem).values_list("site_id", "stock_fin_l")}
         lf = {x.site_id: x for x in L.objects.filter(mois=o["mois"])}
         ec = [s for s, x in lf.items() if x.stock_debut_l is not None and s in fig and abs(float(x.stock_debut_l) - fig[s]) > .5]
@@ -80,6 +84,14 @@ class Command(BaseCommand):
                   f"bouclage {k['bouclage_ligne']['nb']}, continuité {k['continuite']['nb']}, cumul {k['cumul']['ecart_l']} L")
         nc = k["non_calculables"]
         sans = [x["site_id"] for x in r["lignes"] if x.get("statut_stock") == "NON_CALCULABLE" and not (x.get("phrase") or "").strip()]
+        cuves = [x for x in r["lignes"] if x.get("statut_stock") != "PAS_DE_BILAN"]
+        meth = {}
+        for x in cuves:
+            k_ = "non calculable" if x.get("statut_stock") == "NON_CALCULABLE" else (x.get("conso_theorique_methode") or "n.d.")
+            meth[k_] = meth.get(k_, 0) + 1
+        self.dire(bool(cuves) and 2 * nc["nb"] <= len(cuves), "P1-3 ", "Le stock au dernier jour est calculé pour la majorité des sites avec cuve",
+                  f"{len(cuves) - nc['nb']} sur {len(cuves)} ; méthode : {meth}" + ("" if 2 * nc["nb"] <= len(cuves) else
+                  f" → diagnose_conso_theorique --mois {o['mois']} donne le maillon qui bloque"))
         self.dire(bool(r["lignes"]) and not sans, "P1-3 ", "Stock au dernier jour : statut, confiance, et motif quand il n'est pas calculable",
                   f"{r['statuts_stock']} ; confiance {r['confiance']} ; non calculables {nc['nb']} {nc['sites'][:8]}")
         ok, motifs = CL.envoi_autorise(o["mois"])

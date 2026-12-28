@@ -171,6 +171,8 @@ def verrouiller_lignes_finance(mois: str, lignes: list[Ligne], user=None) -> dic
         sommes["estimation_conso_mois_l"] = sum(x.fb or 0 for x in lignes)
     ecarts = [f"{lib} : {v} L, somme des sites du fichier {sommes[c]:.1f} L" for c, lib, v in attendues
               if c in sommes and abs(sommes[c] - v) > 1]
+    if attendues and all(x.fb is None for x in lignes):
+        ecarts.append("conso de novembre par site absente du fichier (colonne K, FB) : ancienne version, importer celle du 28/12/2026")
     n = 0
     for i, (c, lib, v) in enumerate(attendues):
         if c not in deja:

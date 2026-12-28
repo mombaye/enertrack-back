@@ -438,3 +438,50 @@ class OrdreSourcesTests(TestCase):
             self.assertEqual(cs.ordre_sources(), (cs.GARDIENNAGE, cs.RELEVE_ENOC, cs.REFUELING))
             self.assertEqual(cs.choisir_fin(d, D(2026, 11, 30), j, 1000)[0].stock_l, 280.0)
             self.assertEqual(cs.premiere_donnee(d, D(2026, 11, 30), j, 1000)[0].stock_l, 280.0)
+
+
+class TheoriqueEcranTests(TestCase):
+    """§ 6 : la conso théorique de l'écran Suivi Conso sert quand le calcul jour par jour est incomplet (constat en prod du 28/12 :
+    567 sites « non calculables » alors que l'écran avait leur théorique)."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+        from fuel_tracking.services import ge_info as G
+
+        cache.clear()
+        Site.objects.create(site_id="SIM_01")
+        ge = {"type_ge": "J33", "prp_kva": [25.0], "prp_kw": [20.0], "courbes_cph": [(0.0, 4.0, 1.0)]}   # charge 50 % : 3 L/h
+        p = mock.patch.object(G, "sites_info", side_effect=lambda ids, c=None: {str(s).upper(): dict(ge) for s in ids})
+        p.start()
+        self.addCleanup(p.stop)
+        for m, n in ((11, 30), (12, 27)):
+            for j in range(1, n + 1):
+                if (m, j) != (12, 9):                          # un jour sans données : la somme jour par jour est impossible
+                    F.objects.create(country="Senegal", data_id=1, site_id="SIM_01", date=D(2026, m, j), dg_on_runtime_h=Decimal("2"),
+                                     load_dc_w=Decimal("10000"))
+
+    def test_theorique_ecran_en_litres_par_jour(self):
+        x = CC._theo_ecran_periode({"SIM_01", "SIM_02"}, D(2026, 12, 1), D(2026, 12, 27))
+        self.assertAlmostEqual(x["SIM_01"], 6.0, places=2)     # 26 jours vus, 2 h × 3 L/h : le jour manquant ne baisse pas le taux
+        self.assertIsNone(x["SIM_02"])                         # sans heures : rien d'inventé
+
+    def test_stock_calcule_mois_entier_et_analyse(self):
+        demarrage("SIM_01", cm=500, ck=500)
+        demarrage("SIM_02", cm=300, ck=300)
+        r = CC.calculer_mois("2026-12", au=D(2026, 12, 28))
+        x = {y["site_id"]: y for y in r["lignes"]}
+        self.assertAlmostEqual(x["SIM_01"]["conso_declaree_l"], 186.0, delta=0.5)        # 6 L/j × 31 j
+        self.assertAlmostEqual(x["SIM_01"]["stock_fin_l"], 314.0, delta=0.5)
+        self.assertIn("CPH", x["SIM_01"]["conso_theorique_methode"])
+        self.assertEqual(x["SIM_02"]["statut_stock"], cs.NON_CALCULABLE)
+        v = MU.calcul(D(2026, 12, 1), D(2026, 12, 20), D(2026, 12, 28))["sites"]         # pas de boucle écran ↔ moteur
+        self.assertAlmostEqual(v["SIM_01"]["conso_theorique_l"], 114.0, delta=0.5)       # du stock du 01/12 au 20/12 : 19 jours
+        self.assertTrue(v["SIM_01"]["conso_estimee"])
+
+    def test_jour_par_jour_prioritaire(self):
+        with mock.patch.object(CC, "_theo_ecran") as e:
+            c = CC.cph_mois_sites({"A": {D(2026, 12, j): 20.0 for j in range(1, 28)}}, {"A"}, D(2026, 12, 1), D(2026, 12, 31), D(2026, 12, 28))
+        e.assert_not_called()
+        self.assertEqual(c["A"][(2026, 12)], 620.0)

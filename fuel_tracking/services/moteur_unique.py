@@ -12,14 +12,27 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, timedelta
 
 from fuel_tracking.services import chaines_stock as cs
 
 logger = logging.getLogger(__name__)
-CACHE = "fuel-moteur-unique-v1:"
+CACHE = "fuel-moteur-unique-v2:"
 TTL = 6 * 3600
-SOURCE_THEO = "Chaînes de stock (heures GE × CPH, jour par jour)"
+SOURCE_THEO = "Chaînes de stock (heures GE × CPH)"
+_SUSPENDU: ContextVar[bool] = ContextVar("fuel_moteur_unique_suspendu", default=False)
+
+
+@contextmanager
+def sans_moteur():
+    """Tableau enrichi sans le moteur unique : utilisé par le moteur lui-même pour lire la conso théorique de l'écran."""
+    t = _SUSPENDU.set(True)
+    try:
+        yield
+    finally:
+        _SUSPENDU.reset(t)
 
 
 def concerne(d2: date | None) -> bool:
@@ -202,7 +215,7 @@ def perimetre(rows: list[dict], d1: date, d2: date) -> dict:
 def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
     """Remplace, dans chaque ligne enrichie, les stocks, les flux et la conso théorique par ceux du moteur unique. Renvoie False
     (rien n'est changé) quand la période relève encore de l'ancien calcul (novembre 2026 et avant)."""
-    if d1 is None or not concerne(d2):
+    if _SUSPENDU.get() or d1 is None or not concerne(d2):
         return False
     try:
         r = calcul(d1, d2)
