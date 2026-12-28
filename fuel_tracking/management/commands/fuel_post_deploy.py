@@ -161,6 +161,12 @@ class Command(BaseCommand):
                 w(f"  Relevés de terrain ENOC : {synchroniser()}")
             except Exception as e:  # ENOC injoignable : recalcul quand même, la tâche des 15 min rattrapera
                 w(f"  Relevés de terrain ENOC : synchro impossible ({e}).")
+            try:   # vols et pertes déclarés dans ENOC (28/12/2026)
+                from fuel_tracking.services import declarations_pertes_enoc as DP
+
+                w(f"  Vols et pertes déclarés ENOC : {DP.synchroniser()}")
+            except Exception as e:
+                w(f"  Vols et pertes déclarés ENOC : synchro impossible ({e}).")
             for s, e in sorted(stale, key=lambda p: p[1]):
                 rows = SB.compute_balances(s, e)
                 w(f"  Bilans {s:%d/%m/%Y} → {e:%d/%m/%Y} recalculés : {len(rows)} site(s).")

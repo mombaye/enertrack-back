@@ -127,6 +127,18 @@ def sync_releves_terrain_enoc(self):
         logger.exception("[fuel_tracking] Échec synchro des relevés de terrain ENOC")
 
 
+@shared_task(bind=True, name="fuel_tracking.sync_declarations_pertes_enoc", soft_time_limit=300, time_limit=420)
+@_exclusive("sync_declarations_pertes_enoc", 900)
+def sync_declarations_pertes_enoc(self):
+    """Vols, pertes et écarts déclarés dans ENOC (fuel_declarations, lecture seule) → registre des mouvements."""
+    from fuel_tracking.services.declarations_pertes_enoc import synchroniser
+
+    try:
+        return synchroniser()
+    except Exception:
+        logger.exception("[fuel_tracking] Échec synchro des vols et pertes déclarés ENOC")
+
+
 DAILY_FACTS_LOCK = "fuel_tracking:daily_facts_sync_lock"
 
 

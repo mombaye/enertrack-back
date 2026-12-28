@@ -307,6 +307,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'fuel_tracking.sync_releves_terrain_enoc',
         'schedule': crontab(minute='*/15'),
     },
+    # Vols, pertes et écarts de stock déclarés dans ENOC (même collection, lecture seule) → registre des mouvements (28/12/2026)
+    'fuel-enoc-declarations-pertes-15min': {
+        'task': 'fuel_tracking.sync_declarations_pertes_enoc',
+        'schedule': crontab(minute='7-59/15'),
+    },
     'fuel-daily-facts-sync-hourly': {
         'task': 'fuel_tracking.sync_fuel_daily_facts_recent',
         'schedule': crontab(minute=17),
@@ -608,6 +613,10 @@ FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "
 REFERENTIEL_SITES_SYNC_AUTO = os.getenv("REFERENTIEL_SITES_SYNC_AUTO", "0").lower() in ("1", "true", "yes", "on")
 FUEL_TERRAIN_ENOC_PRIORITE = os.getenv("FUEL_TERRAIN_ENOC_PRIORITE", "1").lower() in ("1", "true", "yes", "on")
 FUEL_TERRAIN_ENOC_FENETRE_J = int(os.getenv("FUEL_TERRAIN_ENOC_FENETRE_J", "3"))
+# Vols (VOL-…) et pertes / écarts de stock (PER-…) déclarés dans ENOC, demande de l'utilisateur du 28/12/2026 : copiés et montrés
+# dans tous les cas ; déduits de la variation de stock seulement si 1. DÉSACTIVÉ jusqu'à l'accord du Fuel Manager
+# (avant / après : comparer_declarations_pertes_enoc). Règles : services/declarations_pertes_enoc.
+FUEL_ENOC_DECLARATIONS_PERTES = os.getenv("FUEL_ENOC_DECLARATIONS_PERTES", "0").lower() in ("1", "true", "yes", "on")
 # Propositions du Fuel Manager du 15/12/2026 (DÉSACTIVÉES, mesurées par simuler_variation_stock E8 à E10 avant décision) :
 #   C : hauteur en cm des tickets de refueling convertie avec la cuve quand les litres sont inutilisables ou = quantité livrée ;
 #   D : relevé ENOC du jour = le plus récent qui donne une valeur utilisable (gardiennage, gardien, refueling).

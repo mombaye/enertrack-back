@@ -1437,6 +1437,9 @@ def ecarter_estime_incoherent(r: dict, seuil: str | None = None) -> None:
     from django.conf import settings
 
     v = (r.get("analyse_variation") or {}).get("variation_l")
+    d = (r.get("ravitaillement") or {}).get("declarations_enoc") or {}
+    if v is not None and d.get("comptees"):
+        v += d["litres_comptes"]   # négatif à cause d'une perte déclarée : le relevé de stock n'est pas en cause
     tol = float(getattr(settings, "FUEL_ESTIME_TOLERANCE_L", 50))
     if v is None or v >= -tol:
         return
@@ -1525,6 +1528,7 @@ def ravitaillement(rows: list[dict]) -> None:
     from django.utils import timezone
 
     from fuel_tracking.models import FuelEnocQualifiedMovement as EQ, FuelMovement as MV, FuelStockBalance as B
+    from fuel_tracking.services import declarations_pertes_enoc as DP
     from fuel_tracking.services.stock_enoc import check_transfer_balance
 
     ids = [r["stock"].get("bilan_id") for r in rows if r["stock"].get("bilan_id")]
@@ -1588,6 +1592,7 @@ def ravitaillement(rows: list[dict]) -> None:
         for sid, mtype, when, qty, impact, tid, st in (MV.objects.filter(source_type="ENOC", site_id__in=sites, movement_type__in=list(ENOC_MOVE_KEY),
                                                                           retained_in_stock=True, movement_datetime__gt=lo, movement_datetime__lte=hi)
                                                        .exclude(status="REJECTED")
+                                                       .exclude(source_event_id__startswith=DP.PREFIXE)   # déclarations : plus bas
                                                        .values_list("site_id", "movement_type", "movement_datetime", "quantity_l", "impact_stock_l",
                                                                     "transfer_id", "source_status")):
             if mtype.startswith("TRANSFERT") and tid in unbalanced:
@@ -1595,11 +1600,24 @@ def ravitaillement(rows: list[dict]) -> None:
             if faites and mtype.startswith("TRANSFERT") and str(st or "").strip().lower() not in PONCTION_FAITE:
                 continue   # option A : ponction seulement validée (pas encore faite) → ni retrait ni ajout
             add(sid, when, ENOC_MOVE_KEY[mtype], impact if mtype.startswith("TRANSFERT") and impact is not None else qty)
+    # Vols, pertes et écarts DÉCLARÉS dans ENOC (codes VOL-… / PER-…, 28/12/2026) : toujours montrés, comptés seulement si la règle
+    # est active ; une perte / un écart appartient à son mois, quelles que soient les dates de relevé du site.
+    decl = DP.du_tableau(rows, {s: (b[0].date(), b[1].date()) for s, b in bounds.items()})
+    if DP.active():
+        for sid, lignes in decl.items():
+            for x in lignes:
+                if x["compte"] and sid in tot:
+                    tot[sid][x["cle"]] += x["litres"]
+                    tot[sid]["n"] += 1
+                    tot[sid]["declarations_l"] = tot[sid].get("declarations_l", 0.0) + x["litres"]
     for r in rows:
         t = tot.get(r["site_id"])
         d0, d1 = (bounds[r["site_id"]][0].date(), bounds[r["site_id"]][1].date()) if t else (None, None)
         r["ravitaillement"] = {**({k: round(t[k], 3) for k in RAV_KEYS} if t else dict.fromkeys(RAV_KEYS)),
                                "nb_mouvements_enoc": t["n"] if t else None, "source": "ENOC" if t else None,
+                               **({"declarations_enoc": {"active": DP.active(), "comptees": False, "lignes": decl[r["site_id"]],
+                                                         "litres_comptes": round((t or {}).get("declarations_l", 0.0), 3)}}
+                                  if decl.get(r["site_id"]) else {}),
                                # Part des entrées venant de tickets validés non clôturés (quantité approuvée)
                                **({"dont_validees_non_cloturees_l": round(t["validees_l"], 3),
                                    "nb_validees_non_cloturees": t["validees_n"]} if t and t.get("validees_n") else {}),
@@ -1640,6 +1658,8 @@ def ravitaillement_closing(rows: list[dict], lines: dict) -> None:
             src = (tuple(CLOSING_LOSS_KEYS), PERTES_SRC_CLOSING)
         rv["vole_retenu_l"], rv["vidange_retenu_l"] = rv.get(src[0][0]), rv.get(src[0][1])
         rv["pertes_source"] = src[1]
+        if rv.get("declarations_enoc"):   # déduites de la variation : règle active et pertes du mois lues dans ENOC
+            rv["declarations_enoc"]["comptees"] = bool(src[0] == RAV_PERTES_ENOC and rv["declarations_enoc"]["litres_comptes"])
 
 
 def _file_line_values(rows) -> dict:

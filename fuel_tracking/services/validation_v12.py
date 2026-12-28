@@ -321,7 +321,8 @@ def admit_movements(movements: list[dict], t0: datetime, t1: datetime, tanks: di
         ref = m.get("ticket") or m.get("movement_id")
         statut = (m.get("statut") or "").upper()
         if typ in ("VOL", "PERTE"):
-            if t0 < ts <= t1:
+            milieu = t0 + (t1 - t0) / 2   # perte déclarée pour un mois (ENOC PER-…) : celui que couvre l'intervalle de relevés
+            if (milieu.year, milieu.month) == (ts.year, ts.month) if m.get("mois_entier") else t0 < ts <= t1:
                 admitted.append({**m, "qte": float(m.get("qte_reelle_l") or m.get("qte_l") or 0)})
             continue
         if not (t0 < ts <= t1):

@@ -133,7 +133,7 @@ def build_registry_rows(now=None) -> tuple[list[dict], dict]:
                 conflict_sites.add(sid)
 
     last_validated, last_any = {}, {}
-    for mv in (FuelMovement.objects.exclude(status="REJECTED").order_by("site_id", "-movement_datetime")
+    for mv in (FuelMovement.objects.exclude(status="REJECTED").exclude(source_event_id__startswith="DECL:").order_by("site_id", "-movement_datetime")
                .values("id", "site_id", "movement_type", "movement_datetime", "quantity_l", "requested_quantity_l", "status",
                        "proof_reference", "ticket_reference", "source_type", "source_category", "retained_in_stock")):
         last_any.setdefault(mv["site_id"], mv)

@@ -582,3 +582,14 @@ de ses dates est signalée (`summary.feuilles_suspectes`, analyse) ; `FUEL_PRIOR
 Sélection du stock (correctif de recette) : à fraîcheur équivalente (0-3 j, relevé exact ou frais), une valeur CERTIFIABLE (litre direct, cm sur cuve validée) prime sur une
 estimation même plus récente ; le relevé exact précède ensuite le frais. Sans cela, activer l'estimation sur cuve sans plaque faisait passer des bilans « prêts à
 certifier » (stock en litres à 2 j) en « estimation » (estimation géométrique du jour).
+
+## Vols, pertes et écarts de stock déclarés dans ENOC (28/12/2026)
+
+- Source : collection ENOC `fuel_declarations` (lecture seule), codes `VOL-…` et `PER-…`. Copie toutes les 15 min dans
+  `fuel_movement` (`source_event_id` = `DECL:<code>`), ou à la main : `python manage.py sync_declarations_pertes_enoc`.
+- Mois : jour de détection (vol) ; pour une perte / un écart, champ `mois_concerne` s'il existe, sinon mois écrit dans le nom du fichier
+  importé. La date de saisie n'est jamais utilisée. Mois illisible : déclaration montrée, non comptée.
+- Doublon (même site, même mois, même quantité à 1 L près) : compté une seule fois. Annulée dans ENOC : retirée.
+- Variable `FUEL_ENOC_DECLARATIONS_PERTES` (défaut `0`) : `1` = déduites de la variation de stock du Suivi Conso. À activer seulement
+  après l'accord du Fuel Manager. Dans la chaîne comptable, une perte ne compte qu'une fois validée.
+- Avant / après, sans rien modifier : `python manage.py comparer_declarations_pertes_enoc --mois 2026-11 --csv data_imports/pertes_enoc_novembre.csv`.

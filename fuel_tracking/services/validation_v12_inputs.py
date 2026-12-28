@@ -271,6 +271,7 @@ def movements(sites: set[str], lo: date, hi: date) -> dict:
     """site → [mouvement] au format du moteur (R-14 à R-17). Statut : CLOTURE (opération enregistrée ou statut terminé),
     VALIDEE (approuvée non clôturée), autre (ignoré). Ponction : AJOUT au destinataire, RETRAIT à la source (même ticket)."""
     from fuel_tracking.models import FuelMovement
+    from fuel_tracking.services import declarations_pertes_enoc as DP
     from fuel_tracking.services import stock_initial_sources as S
 
     out: dict = {}
@@ -306,14 +307,17 @@ def movements(sites: set[str], lo: date, hi: date) -> dict:
             out.setdefault(m["site_id_resolved"], []).append({
                 **base, "movement_id": str(m["id"]), "type": "LIVRAISON", "site_id": m["site_id_resolved"],
                 "niveau_avant_l": _f(m["tank_level_before_l"]), "niveau_apres_l": _f(m["tank_level_after_l"])})
-    for fm in (FuelMovement.objects.filter(site_id__in=sites, movement_type__in=("THEFT", "DRAIN"), movement_datetime__date__gte=lo,
+    for fm in (DP.filtrer(FuelMovement.objects).filter(site_id__in=sites, movement_type__in=("THEFT", "DRAIN"), movement_datetime__date__gte=lo,
                                            movement_datetime__date__lte=hi)
-               .exclude(status="REJECTED").values("id", "site_id", "movement_type", "movement_datetime", "quantity_l", "source_event_id")):
-        if fm["quantity_l"] is None:
+               .exclude(status="REJECTED").values("id", "site_id", "movement_type", "movement_datetime", "quantity_l", "source_event_id",
+                                                  "retained_in_stock")):
+        decl = fm["source_event_id"].startswith(DP.PREFIXE)
+        if fm["quantity_l"] is None or (decl and not fm["retained_in_stock"]):   # déclaration en double : comptée une seule fois
             continue
         out.setdefault(fm["site_id"], []).append({
             "movement_id": f"FM-{fm['id']}", "ticket": fm["source_event_id"], "type": "VOL" if fm["movement_type"] == "THEFT" else "PERTE",
-            "ts": _naive(fm["movement_datetime"]), "statut": "CLOTURE", "qte_reelle_l": float(fm["quantity_l"]), "site_id": fm["site_id"]})
+            "ts": _naive(fm["movement_datetime"]), "statut": "CLOTURE", "qte_reelle_l": float(fm["quantity_l"]), "site_id": fm["site_id"],
+            **({"mois_entier": True} if decl and fm["movement_type"] == "DRAIN" else {})})
     return out
 
 

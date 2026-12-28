@@ -143,6 +143,7 @@ def _donnees_terrain(sites: set[str], d0: date, d1: date) -> dict[str, list[cs.D
 def _mouvements(sites: set[str], d0: date, d1: date) -> dict[str, list[tuple[cs.Mouvement, int | None, bool]]]:
     """site → [(mouvement, id du mouvement registre pour une perte, perte validée ?)]."""
     from fuel_tracking.models import FuelEnocQualifiedMovement as EQ, FuelMovement as MV
+    from fuel_tracking.services import declarations_pertes_enoc as DP
     from fuel_tracking.services import stock_initial_sources as SI
     from fuel_tracking.services.stock_enoc import check_transfer_balance
 
@@ -174,14 +175,18 @@ def _mouvements(sites: set[str], d0: date, d1: date) -> dict[str, list[tuple[cs.
     except Exception:  # noqa: BLE001
         desequilibres = set()
     faites = SI.ponctions_faites_seulement()
+    dem = mois_demarrage()
+    jdem = cs.dernier_jour(*_am(dem)) if dem else None
     lo = timezone.make_aware(datetime.combine(d0, datetime.min.time()))
     hi = timezone.make_aware(datetime.combine(d1 + timedelta(days=1), datetime.min.time()))
-    for pk, sid, mtype, when, qty, impact, tid, st, statut in (
-            MV.objects.filter(source_type="ENOC", site_id__in=list(sites), movement_type__in=list(MOVE_NATURE), retained_in_stock=True,
+    for pk, sid, mtype, when, qty, impact, tid, st, statut, evt in (
+            DP.filtrer(MV.objects).filter(source_type="ENOC", site_id__in=list(sites), movement_type__in=list(MOVE_NATURE), retained_in_stock=True,
                               movement_datetime__gte=lo, movement_datetime__lt=hi).exclude(status="REJECTED")
             .values_list("pk", "site_id", "movement_type", "movement_datetime", "quantity_l", "impact_stock_l", "transfer_id",
-                         "source_status", "status")):
+                         "source_status", "status", "source_event_id")):
         nat, j, s = MOVE_NATURE[mtype], _jour(when), (sid or "").upper()
+        if evt.startswith(DP.PREFIXE) and nat == cs.VIDANGE and jdem and j and j <= jdem:
+            continue   # perte / écart d'un mois antérieur à la chaîne : déjà dans le stock de clôture de démarrage
         if s not in out or j is None:
             continue
         if nat in (cs.RAJOUT, cs.RETRAIT):
