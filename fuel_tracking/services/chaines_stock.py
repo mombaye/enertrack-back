@@ -473,6 +473,14 @@ def chaine_terrain(depart: Borne, donnees: Sequence[Donnee], ctx: Contexte, mois
 # =====================================================================================================================
 # Conso estimée (§ 6) et confiance (§ 4.4)
 # =====================================================================================================================
+LIBELLE_CPH_PRECEDENT = "CPH du mois précédent au prorata des jours (aucune théorique sur une partie de la période)"
+
+
+class CphMois(dict):
+    """{(année, mois): litres du mois} ; `repris` : mois sans donnée, dont le taux vient du mois précédent."""
+    repris: frozenset = frozenset()
+
+
 def conso_estimee(t: date, j: date, ctx: Contexte, bilans: Sequence[Bilan] = ()) -> dict:
     """Cascade § 6 sur ]t ; J] : 1 conso théorique Σ th(d) ; 2 CPH complète du mois × jours ÷ jours du mois ;
     3 taux du dernier bilan mesuré certifié (≥ 20 jours, conso ≥ 0) ; 4 non estimable."""
@@ -490,7 +498,9 @@ def conso_estimee(t: date, j: date, ctx: Contexte, bilans: Sequence[Bilan] = ())
             break
         s += c / calendar.monthrange(d.year, d.month)[1]
     if ok:
-        return {"methode": 2, "litres": s, "jours": n, "taux_l_j": s / n, "libelle": "CPH complète du mois au prorata des jours"}
+        repris = getattr(ctx.cph_mois, "repris", ())    # mois sans données : taux du mois précédent, dit dans le libellé
+        lib = (LIBELLE_CPH_PRECEDENT if any((d.year, d.month) in repris for d in jours(t, j)) else "CPH complète du mois au prorata des jours")
+        return {"methode": 2, "litres": s, "jours": n, "taux_l_j": s / n, "libelle": lib}
     for b in reversed(bilans):
         if b.ferme and b.certifie and b.fin.jour <= t:
             nj = (b.fin.jour - b.debut.jour).days

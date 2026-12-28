@@ -256,7 +256,7 @@ def _cached_totals(d_from, d_to, p, rows):
         vchaine = None
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), vchaine],
                      default=str)
-    key = "fuel-conso-totaux-v36:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v37:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001

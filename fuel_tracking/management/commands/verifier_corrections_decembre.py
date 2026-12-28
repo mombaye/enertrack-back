@@ -92,6 +92,13 @@ class Command(BaseCommand):
         self.dire(bool(cuves) and 2 * nc["nb"] <= len(cuves), "P1-3 ", "Le stock au dernier jour est calculé pour la majorité des sites avec cuve",
                   f"{len(cuves) - nc['nb']} sur {len(cuves)} ; méthode : {meth}" + ("" if 2 * nc["nb"] <= len(cuves) else
                   f" → diagnose_conso_theorique --mois {o['mois']} donne le maillon qui bloque"))
+        from fuel_tracking.models import DemarrageChaineStock as Dem
+
+        nov = {s: float(v) for s, v in Dem.objects.filter(conso_finance_l__gt=0).values_list("site_id", "conso_finance_l")}
+        zero = sorted((x["site_id"] for x in cuves if x.get("conso_theorique_mois_l") == 0 and nov.get(x["site_id"], 0) > 50),
+                      key=lambda s: -nov[s])
+        self.dire(None, "P1-3 ", "À regarder : GE à 0 h de marche ce mois-ci alors que le site a consommé plus de 50 L en novembre",
+                  f"{len(zero)} site(s), {_l(sum(nov[s] for s in zero))} consommés en novembre {[(s, round(nov[s])) for s in zero[:10]]}")
         self.dire(bool(r["lignes"]) and not sans, "P1-3 ", "Stock au dernier jour : statut, confiance, et motif quand il n'est pas calculable",
                   f"{r['statuts_stock']} ; confiance {r['confiance']} ; non calculables {nc['nb']} {nc['sites'][:8]}")
         ok, motifs = CL.envoi_autorise(o["mois"])

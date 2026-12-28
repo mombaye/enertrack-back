@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from fuel_tracking.services import chaines_stock as cs
 
 logger = logging.getLogger(__name__)
-CACHE = "fuel-moteur-unique-v2:"
+CACHE = "fuel-moteur-unique-v3:"
 TTL = 6 * 3600
 SOURCE_THEO = "Chaînes de stock (heures GE × CPH)"
 _SUSPENDU: ContextVar[bool] = ContextVar("fuel_moteur_unique_suspendu", default=False)
@@ -265,8 +265,9 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
 
 
 def lignes_hors_tableau(rows: list[dict], d1: date, d2: date) -> list[dict]:
-    """Sites suivis par la chaîne de stock mais absents du tableau (GE mobiles, sites sortis du parc…) : sans filtre, ils comptent
-    dans les totaux, pour que le stock au 1er soit le même dans toutes les vues (T14, T20)."""
+    """Sites suivis par la chaîne de stock mais absents des totaux du tableau (GE mobiles, sites sortis du parc, sites sans GE fixe
+    dépannés par GE mobile qui ont pourtant un stock dans la clôture) : sans filtre, ils comptent dans les totaux, pour que le
+    stock au 1er et la conso soient les mêmes dans toutes les vues (T14, T15, T20)."""
     from fuel_tracking.services import stock_initial_sources as S
 
     if not concerne(d2):
@@ -275,7 +276,7 @@ def lignes_hors_tableau(rows: list[dict], d1: date, d2: date) -> list[dict]:
         r = calcul(d1, d2)
     except Exception:  # noqa: BLE001 — déjà signalé dans les lignes du tableau
         return []
-    ids = {str(x.get("site_id") or "").upper() for x in rows}
+    ids = {str(x.get("site_id") or "").upper() for x in rows if not x.get("boost")}
     out = [{"site_id": s, "site_name": v.get("site_name"), "zone": v.get("region"), "hors_tableau": True, "stock": {},
             "periode": {"debut": d1.isoformat(), "fin": d2.isoformat()}} for s, v in sorted(r["sites"].items()) if s not in ids]
     appliquer(out, d1, d2)

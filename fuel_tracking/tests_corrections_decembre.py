@@ -485,3 +485,20 @@ class TheoriqueEcranTests(TestCase):
             c = CC.cph_mois_sites({"A": {D(2026, 12, j): 20.0 for j in range(1, 28)}}, {"A"}, D(2026, 12, 1), D(2026, 12, 31), D(2026, 12, 28))
         e.assert_not_called()
         self.assertEqual(c["A"][(2026, 12)], 620.0)
+
+    def test_taux_du_mois_precedent_est_dit(self):
+        c = CC.cph_mois({D(2026, 11, j): 10.0 for j in range(1, 31)}, D(2026, 11, 1), D(2026, 12, 31), D(2026, 12, 28))
+        self.assertEqual((round(c[(2026, 12)]), set(c.repris)), (310, {(2026, 12)}))
+        x = cs.conso_estimee(D(2026, 11, 30), D(2026, 12, 31), cs.Contexte(cph_mois=c))
+        self.assertEqual((round(x["litres"]), x["libelle"]), (310, cs.LIBELLE_CPH_PRECEDENT))
+        self.assertNotEqual(cs.conso_estimee(D(2026, 11, 1), D(2026, 11, 30), cs.Contexte(cph_mois=c))["libelle"], cs.LIBELLE_CPH_PRECEDENT)
+
+    def test_site_booste_avec_stock_compte_une_fois(self):
+        demarrage("SIM_01", cm=500, ck=500)
+        d1, d2 = D(2026, 12, 1), D(2026, 12, 9)
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            bloc = PC.analyse(d1, d2)["totaux"]["conso_l"]
+            for rows in ([{"site_id": "SIM_01", "boost": {"sous_palier": "Pure Solar boosté"}}], []):
+                hors = MU.lignes_hors_tableau(rows, d1, d2)
+                self.assertEqual([x["site_id"] for x in hors], ["SIM_01"])
+                self.assertAlmostEqual(analyse_synthese(rows + hors)["total"]["variation_l"], bloc, delta=0.2)   # T15

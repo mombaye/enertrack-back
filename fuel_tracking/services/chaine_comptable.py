@@ -367,7 +367,8 @@ def cph_mois(th: dict | None, a: date, b: date, au: date, ecran: dict | None = N
     """Cascade § 6, méthode 2 : CPH du mois = moyenne journalière des jours calculés du mois × jours du mois, quand quelques jours
     manquent (ou ne sont pas encore passés). Au moins 5 jours et la moitié des jours écoulés doivent être calculés ; sinon la conso
     théorique de l'écran sur le même mois (`ecran`) ; sinon rien."""
-    out = {**(ecran or {}), **_mois_calcules(th, a, b, au)}
+    out = cs.CphMois({**(ecran or {}), **_mois_calcules(th, a, b, au)})
+    propres = set(out)
     # mois sans assez de jours calculés (ex. les premiers jours du mois suivant) : taux du mois précédent
     x, m = a.year, a.month
     while (x, m) <= (b.year, b.month):
@@ -375,6 +376,7 @@ def cph_mois(th: dict | None, a: date, b: date, au: date, ecran: dict | None = N
         if (x, m) not in out and p in out:
             out[(x, m)] = out[p] / cs.dernier_jour(*p).day * cs.dernier_jour(x, m).day
         x, m = cs.mois_suivant(x, m)
+    out.repris = frozenset(set(out) - propres)
     return out
 
 
