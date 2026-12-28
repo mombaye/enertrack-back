@@ -144,6 +144,11 @@ def synchroniser() -> dict:
 
 # ── Lecture pour le Suivi Conso ──────────────────────────────────────────────────────────────────────────────────────────
 
+def est_estimation(*textes) -> bool:
+    """Relevé saisi comme « Estimation Energy Desk » (P1-10) : valeur estimée au bureau, jamais un relevé mesuré."""
+    return any("estimation energy desk" in " ".join(str(t or "").lower().split()) for t in textes)
+
+
 def releves(sites, d0: date, d1: date) -> dict:
     """(site, jour) → relevé de terrain ENOC du jour {litres, compteur, estime, ref, cm} pour des jours dans [d0, d1].
     Litres : valeur convertie / déclarée ; sinon estimation avec réserve (cm + cuve proposée ou géométrique) ; 0 L reste 0 L.
@@ -159,7 +164,7 @@ def releves(sites, d0: date, d1: date) -> dict:
     qs = (Obs.objects.filter(source_type=SOURCE, site_id__in=sites, observation_datetime__date__gte=d0, observation_datetime__date__lte=d1)
           .exclude(validation_status="REJECTED").order_by("created_at", "pk")
           .values("site_id", "observation_datetime", "level_liters", "declared_liters", "estimated_liters", "estimation_mode",
-                  "level_cm", "hour_meter", "source_reference", "level_unit"))
+                  "level_cm", "hour_meter", "source_reference", "level_unit", "comment", "source_user", "estimation_detail"))
     for o in qs:
         j = timezone.localtime(o["observation_datetime"]).date()
         if o["level_liters"] is not None:
@@ -174,6 +179,8 @@ def releves(sites, d0: date, d1: date) -> dict:
         if litres is None and cpt is None:
             continue
         out[(o["site_id"].upper(), j)] = {"litres": litres, "compteur": cpt, "estime": estime, "ref": o["source_reference"],
+                                          "estimation": est_estimation(o["comment"], o["source_user"], o["source_reference"],
+                                                                       (o["estimation_detail"] or {}).get("source")),
                                           "cm": float(o["level_cm"]) if o["level_cm"] is not None else None}
     return out
 

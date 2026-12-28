@@ -155,7 +155,10 @@ def _parse_guard_doc(doc) -> dict:
         if t and t.date() == day and (k == "submitted_at" or t.time() != datetime.min.time()):
             heure = t.isoformat(timespec="minutes")
             break
-    return {"litres": _f(sum(litres)) if litres else None, "compteur": _f(hours), "heure": heure}
+    from fuel_tracking.services.releves_terrain_enoc import est_estimation
+
+    return {"litres": _f(sum(litres)) if litres else None, "compteur": _f(hours), "heure": heure,
+            "estimation": est_estimation(*(v for v in doc.values() if isinstance(v, str)))}
 
 
 def _fetch_guard(pairs: set[tuple[str, date]]) -> tuple[dict[tuple[str, date], dict], str | None]:
@@ -2914,7 +2917,10 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     theo_motif = None if theo is not None else (e.get("conso_retenue_motif") or "Consommation théorique n.d.")
     nj = _interval_days(r)
     jmin, jmax = interval_bounds()
-    if ini is None or fin is None:
+    mu = r.get("moteur")
+    if mu is not None:   # moteur unique (P1-11) : conso du bilan, jamais recalculée ici
+        var, var_motif = f(mu.get("conso_l")), None if mu.get("conso_l") is not None else (mu.get("motif") or "conso non calculable")
+    elif ini is None or fin is None:
         var, var_motif = None, " et ".join(m for m, v in (("stock initial retenu n.d.", ini), ("stock final retenu n.d.", fin)) if v is None)
     elif _app_month(r) and not _custom(r) and nj is not None and not jmin <= nj <= jmax:
         # R-10 (spec v1.2) : intervalle hors [10 ; 45] j → prorata non fiable, variation non validable
@@ -2935,6 +2941,8 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     if theo is None or var is None:
         delta, grand = None, None
         motif = " ; ".join(m for m in (theo_motif and f"Conso théorique : {theo_motif}", var_motif and f"Variation de stock : {var_motif}") if m)
+    elif mu is not None and not mu.get("mesurable"):   # P1-14 : fin estimée → rien n'est mesuré
+        delta, grand, motif = None, None, "écart non mesurable : " + (mu.get("motif") or "fin de période estimée")
     else:
         delta = round(theo - var, 3)
         grand, motif = ("Oui" if abs(delta) > SEUIL_GRANDE_DIFFERENCE_L else "Non"), None
@@ -2955,7 +2963,7 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
             alerte_detail = (f"Le stock a baissé de {_l0(var)} alors que le GE aurait dû consommer {_l0(theo)} : "
                              f"{_l0(abs(delta))} de moins que prévu ({tol_txt}). À vérifier sur site : stock relevé faux, "
                              "mouvement mal saisi dans ENOC, ou site qui fonctionne anormalement.")
-    if var is not None and var < 0:
+    if var is not None and var < 0 and (mu is None or mu.get("mesurable")):
         alerte = ALERTE_VAR_NEGATIVE
         alerte_motif = f"variation de stock négative ({_l0(var)}) : stock ou mouvement à corriger avant comparaison"
         alerte_detail = (f"Le stock a augmenté de {_l0(abs(var))} de plus que les livraisons enregistrées : c'est impossible. "
@@ -2965,8 +2973,13 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
 
     # Lot R1 (addendum PO-1, 17/12/2026) : statut de la règle UNIQUE du module Fuel, sur la conso retenue (variation nette des
     # pertes qualifiées) ; règle en vigueur à la fin de la période. L'ancienne « Alerte App Fuel » reste à côté (§ 1.4).
-    cert = certifier(theo, var, jour=(r.get("periode") or {}).get("fin"))
-    if cert["statut"] == "NON_CALCULABLE" and (theo is None or var is None):
+    if mu is not None:
+        from fuel_tracking.services import moteur_unique as MU
+
+        cert = MU.certification(r)   # bilans terrain (§ 15.3) ; période d'analyse : jamais certifiée
+    else:
+        cert = certifier(theo, var, jour=(r.get("periode") or {}).get("fin"))
+    if mu is None and cert["statut"] == "NON_CALCULABLE" and (theo is None or var is None):
         cert["motif"] = motif or cert["motif"]
     return {"conso_theorique_retenue_l": theo, "conso_theorique_motif": theo_motif, "variation_l": var, "variation_motif": var_motif,
             "certification": cert, "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": SEUIL_GRANDE_DIFFERENCE_L,
@@ -3424,6 +3437,20 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             tsf[mk] = (*targets_sf(mk), targets_for(mk))
         r["analyse_target"] = target_analysis(r, lines, *tsf[mk], seuil=seuil_target)
         r["estimation_stock"] = stock_estimate(r, lines)
+    # P1-11 (28/12/2026) : période qui finit après novembre 2026 → un seul moteur ; l'ancienne règle ci-dessus ne sert plus qu'aux
+    # colonnes d'information (compteurs, puissances). Stocks, flux, conso et certification viennent des chaînes de stock.
+    from fuel_tracking.services import moteur_unique as MU
+
+    if MU.appliquer(rows, *MU.periode_des_lignes(rows)):
+        for r in rows:
+            if not r.get("moteur"):
+                continue
+            pm = period_month(r)
+            mk = pm.strftime("%Y-%m") if pm else None
+            r["analyse_variation"] = stock_vs_theoretical(r, seuil)
+            r["analyse_mensuelle"] = MU.analyse_mensuelle(r, monthly_analysis(r, lines, seuil=seuil_mensuel))
+            r["analyse_target"] = target_analysis(r, lines, *tsf[mk], seuil=seuil_target)
+            r["estimation_stock"] = MU.estimation_stock(r, stock_estimate(r, lines))
     return err
 
 

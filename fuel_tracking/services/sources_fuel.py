@@ -59,6 +59,16 @@ def couverture_enoc(aujourd_hui: date | None = None) -> dict:
             "regle": "le closing reste la référence des stocks de clôture tant que la couverture ENOC < 95 %"}
 
 
+def _cloture_importee():
+    """(mois, fichier) de la clôture importée pour le démarrage de la chaîne comptable (import S5), sinon None."""
+    from fuel_tracking.models import DemarrageChaineStock as Dem
+    from fuel_tracking.services.chaine_comptable import mois_demarrage
+
+    m = mois_demarrage()
+    d = Dem.objects.filter(mois_cloture=m).order_by("-importe_le").first() if m else None
+    return (m, {"fichier": d.fichier or "clôture importée", "recu_le": d.importe_le, "id": None}) if d else None
+
+
 def closings_par_mois() -> dict[str, dict]:
     """Mois couverts par un closing accepté (période déclarée du fichier), avec le dernier fichier."""
     from fuel_tracking.models import FuelImportBatch as B
@@ -114,6 +124,9 @@ def sources(journal: int = 30) -> dict:
                   "message": (b.status_message or "")[:300] or None})
     today = timezone.localdate()
     cl = closings_par_mois()
+    s5 = _cloture_importee()       # P1-1 : un mois clôturé importé (fichier S5) n'est plus « à importer »
+    if s5:
+        cl.setdefault(*s5)
     attendus = mois_attendus(today)
     return {"genere_le": now, "alerte_jours": ALERTE_JOURS, "sources": lignes,
             "nb_alertes": sum(1 for x in lignes if x["alerte"]), "journal": j,

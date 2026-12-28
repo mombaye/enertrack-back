@@ -6,7 +6,9 @@ ENOC les range dans la collection MongoDB `fuel_declarations` (types « vol » e
 est annulée dans ENOC.
 
 Mois d'une déclaration :
-  - vol : jour probable de détection saisi ;
+  - vol : jour probable de détection saisi ; MAIS un vol importé d'un fichier de clôture (« … clôture de Nov 2026 ») appartient au
+    mois de cette clôture, quelle que soit sa date de détection (P1-8, P1-15, 28/12/2026) : daté au plus tard du dernier jour de
+    ce mois, la date de détection reste visible ;
   - perte / écart : ENOC ne donne PAS sa date (seulement celle de la saisie). Mois = champ « mois_concerne » d'ENOC s'il existe,
     sinon mois écrit dans le nom du fichier importé (« … clôture de Nov 2026.xlsx » → novembre). Rien de lisible : « mois à
     préciser », la déclaration n'est comptée dans aucun mois (jamais le mois de la saisie).
@@ -77,6 +79,11 @@ def dernier_jour(am: tuple[int, int]) -> date:
 def _date_declaration(doc: dict) -> tuple[date | None, str]:
     if doc.get("type") == "vol":
         j = _jour(doc.get("detection_date"))
+        am = mois_du_texte(doc.get("mois_concerne")) or mois_du_texte(doc.get("import_file"))
+        if am is not None:
+            fin = dernier_jour(am)
+            if j is None or (j.year, j.month) != am:
+                return (fin if j is None or j > fin else fin.replace(day=1)), SRC_FICHIER
         return (j, SRC_DETECTION) if j else (None, SRC_AUCUNE)
     saisie = _jour(doc.get("submitted_at"))
     for champ, src in (("mois_concerne", SRC_CHAMP), ("import_file", SRC_FICHIER)):
@@ -242,7 +249,7 @@ def du_tableau(rows: list[dict], bornes: dict) -> dict:
 
     sites = {r["site_id"] for r in rows}
     qs = (MV.objects.filter(source_type="ENOC", source_event_id__startswith=PREFIXE, site_id__in=sites).exclude(status="REJECTED")
-          .select_related("import_row").order_by("source_event_id"))
+          .select_related("import_row", "validated_by").order_by("source_event_id"))
     par_site: dict = {}
     for m in qs:
         par_site.setdefault(m.site_id, []).append(m)
@@ -257,7 +264,7 @@ def du_tableau(rows: list[dict], bornes: dict) -> dict:
             motif = (m.alerts or [{}])[0].get("message") if not m.retained_in_stock else None
             if j is None:       # mois à préciser : montrée sur la période où elle a été saisie (ou la clôture qui précède)
                 dans = bool(saisie and d0 and d1 and d0 <= saisie <= d1 + timedelta(days=31))
-            elif m.movement_type == "THEFT":
+            elif m.movement_type == "THEFT" and m.date_source_used != SRC_FICHIER:
                 dans = bool(b0 and b1 and b0 < j <= b1)
             else:
                 dans = bool(d0 and d1 and d0 <= j <= d1)
@@ -265,6 +272,8 @@ def du_tableau(rows: list[dict], bornes: dict) -> dict:
                 out.setdefault(r["site_id"], []).append({
                     "code": m.ticket_reference, "nature": NATURES.get(m.raw_operation_type, m.raw_operation_type), "litres": float(m.quantity_l),
                     "cle": "vole_l" if m.movement_type == "THEFT" else "fuite_l", "compte": bool(m.retained_in_stock), "motif": motif,
-                    "mois": f"{j:%Y-%m}" if j else None, "jour": j.isoformat() if j and m.movement_type == "THEFT" else None, "auteur": m.source_user, "saisie_le": saisie.isoformat() if saisie else None,
+                    "mois": f"{j:%Y-%m}" if j else None, "jour": (_jour(brut.get("detection_date")) or j).isoformat() if j and m.movement_type == "THEFT" else None, "auteur": m.source_user,
+                    "id": m.pk, "saisi_par": m.source_user, "statut": m.status,
+                    "valide_par": (m.validated_by.get_full_name() or m.validated_by.username) if m.status == "VALIDATED" and m.validated_by_id else None, "saisie_le": saisie.isoformat() if saisie else None,
                     "commentaire": m.comment, "fichier": brut.get("import_file")})
     return out

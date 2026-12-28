@@ -5,8 +5,8 @@
   non envoyé est « PROVISOIRE » ; chaîne terrain = liste des bilans mesurés qui touchent la période, avec trois totaux.
 * Toute autre période [D1 ; D2] (§ 5.2) : bilan d'analyse, jamais certifié, jamais exporté, jamais enregistré.
   Début = dernière borne terrain certifiée ≤ D1 (ou la borne de démarrage), reportée à D1 (« CERTIFIÉ REPORTÉ (n j) ») ;
-  fin = recherche du § 3.1 avec J = D2 parmi les données postérieures à D1, reportée à D2 ; sans donnée : « ESTIMÉ ».
-  Sans borne antérieure : NON CALCULABLE avec son motif (plus jamais « 0 bilan »)."""
+  fin = recherche du § 3.1 avec J = D2 parmi les données postérieures à D1, reportée à D2 ; sans donnée : « ESTIMÉ », conso
+  « estimée = théorique », écart non mesurable (P1-14). Relevé de départ après D1 : le bilan part de ce relevé (P1-12)."""
 from __future__ import annotations
 
 from datetime import date, timedelta
@@ -40,7 +40,7 @@ def type_periode(d1: date, d2: date) -> tuple[str, list[str]]:
 
 # ── § 5.1 : plusieurs mois pleins ───────────────────────────────────────────────────────────────────────────────────────
 SOMMES = ("livraisons_l", "rajouts_retraits_l", "pertes_l", "pertes_regularisees_l", "pertes_sites_solaires_l", "conso_courante_l",
-          "regularisation_cloture_l", "reclassement_l", "conso_declaree_l")
+          "regularisation_cloture_l", "reclassement_l", "regularisation_livraisons_l", "ecart_inventaire_l", "conso_declaree_l")
 
 
 def agreger(mois: list[str], site_ids: set[str] | None = None) -> dict:
@@ -113,13 +113,17 @@ def terrain(d1: date, d2: date, site_ids: set[str] | None = None, limite: int = 
 
 
 # ── § 5.2 : autre période, analyse seulement ────────────────────────────────────────────────────────────────────────────
+NON_MESURABLE = "non mesurable"
+
+
 def _borne_certifiee(site_id: str, d1: date, dem, bilans) -> cs.Borne | None:
     """Dernière borne terrain certifiée au plus tard D1 : bornes des bilans certifiés, ou la borne de démarrage (CK/CE)."""
     from fuel_tracking.services import certification_terrain as CT
 
+    CC = _cc()
     cands = []
     if dem is not None and dem.date_releve <= d1:
-        cands.append(cs.Borne(dem.date_releve, float(dem.stock_releve_l), "CLOTURE_NOV", "colonne CK"))
+        cands.append(CC.borne_depart(dem))
     for b in bilans:
         if CT.statut_effectif(b) not in CT.CERTIFIES:
             continue
@@ -130,7 +134,7 @@ def _borne_certifiee(site_id: str, d1: date, dem, bilans) -> cs.Borne | None:
     return max(cands, key=lambda x: x.jour, default=None)
 
 
-def _reporter(borne: cs.Borne, cible: date, ctx: cs.Contexte, au: date) -> dict:
+def _reporter(borne: cs.Borne, cible: date, ctx: cs.Contexte, au: date, bilans=()) -> dict:
     """Stock à `cible` depuis une borne réelle : en avant (entrées − pertes − conso estimée) ou en arrière (+ conso − entrées)."""
     if borne.jour == cible:
         return {"valeur_l": borne.stock_l, "jours": 0, "methode": None, "phrase": f"{borne.libelle}"}
@@ -138,10 +142,11 @@ def _reporter(borne: cs.Borne, cible: date, ctx: cs.Contexte, au: date) -> dict:
         a, b, sens = borne.jour, cible, 1
     else:
         a, b, sens = cible, borne.jour, -1
-    ce = cs.conso_estimee(a, b, ctx)
+    ce = cs.conso_estimee(a, b, ctx, bilans)
     if ce["litres"] is None:
         return {"valeur_l": None, "jours": (cible - borne.jour).days, "methode": 4,
-                "phrase": f"{borne.libelle} : conso non estimable entre le {a:%d/%m} et le {b:%d/%m}"}
+                "phrase": f"{borne.libelle} : conso non estimable entre le {a:%d/%m} et le {b:%d/%m} (ni théorique, ni CPH du mois, ni "
+                          "taux d'un bilan certifié)"}
     e, p = ctx.entrees(a, b), ctx.pertes(a, b, au)
     v = borne.stock_l + sens * (e - p - ce["litres"])
     n = (cible - borne.jour).days
@@ -150,70 +155,153 @@ def _reporter(borne: cs.Borne, cible: date, ctx: cs.Contexte, au: date) -> dict:
     return {"valeur_l": v, "jours": n, "methode": ce["methode"], "phrase": phrase}
 
 
-def analyse(d1: date, d2: date, site_ids: set[str] | None = None, page: int = 1, limite: int = 50,
-            au: date | None = None) -> dict:
-    """Bilans d'analyse § 5.2 sur une page de sites (données ENOC lues pour ces sites seulement) ; compteurs sur tous."""
-    from django.utils import timezone
+def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, au: date, bilans=()) -> dict:
+    """Bilan d'analyse d'un site (fonction pure). Départ : la borne reportée à D1 ; relevé de départ postérieur à D1 : le bilan
+    part de ce relevé, à sa date (P1-12). Fin : § 3.1 avec J = D2 ; sans donnée : fin ESTIMÉE, donc conso « estimée = théorique »
+    et écart non mesurable (P1-14). Jamais certifié."""
+    d0 = max(d1, dep.jour)
+    deb = _reporter(dep, d0, ctx, au, bilans)
+    fin_b, refus = cs.choisir_fin(donnees, d0, d2, ctx.capacite_l) if d2 > d0 else (None, [])
+    if fin_b is not None:
+        fin = _reporter(fin_b, d2, ctx, au, bilans)
+        ecart_j = (fin_b.jour - d2).days
+        st_fin = cs.RELEVE if ecart_j == 0 else (cs.RELEVE_REPORTE if ecart_j > 0 else cs.ESTIME_PROJETE)
+        lib_fin = {cs.RELEVE: "RELEVÉ", cs.RELEVE_REPORTE: f"RELEVÉ REPORTÉ (+{ecart_j} j)", cs.ESTIME_PROJETE: f"ESTIMÉ PROJETÉ (−{-ecart_j} j)"}[st_fin]
+        n_fin = abs(ecart_j)
+    else:
+        fin = _reporter(dep, d2, ctx, au, bilans)
+        st_fin, lib_fin, n_fin = ESTIME, "ESTIMÉ", (d2 - dep.jour).days
+    e, p = ctx.entrees(d0, d2), ctx.pertes(d0, d2, au)
+    theo = cs.conso_estimee(d0, d2, ctx, bilans)
+    conso = None if deb["valeur_l"] is None or fin["valeur_l"] is None else deb["valeur_l"] + e - p - fin["valeur_l"]
+    nc = sorted({m.ref for m in ctx.mouvements if not m.confirmee and d0 < m.jour <= d2})
+    mesurable = fin_b is not None and conso is not None and theo["litres"] is not None
+    ecart = conso - theo["litres"] if mesurable else None
+    seuil = None if theo["litres"] is None else max(ctx.seuil_fixe_l, ctx.seuil_pct / 100 * abs(theo["litres"]))
+    n = (d0 - dep.jour).days
+    reserves = []
+    if dep.motif_non_certifiable:
+        reserves.append(f"départ : {dep.motif_non_certifiable}")
+    if fin_b is not None and fin_b.motif_non_certifiable:
+        reserves.append(f"fin : {fin_b.motif_non_certifiable}")
+    if nc:
+        reserves.append("livraison non confirmée : " + ", ".join(nc))
+    alertes = [f"relevé de départ vieux de {n} jours : confiance très faible"] if n > cs.CK_AGE_ALERTE_J else []
+    if fin_b is None and n_fin > cs.CK_AGE_ALERTE_J:
+        alertes.append(f"fin projetée sur {n_fin} jours : confiance très faible")
+    for nom, x in (("début", deb), ("fin", fin)):
+        if x["valeur_l"] is not None and (x["valeur_l"] < 0 or (ctx.capacite_l and x["valeur_l"] > ctx.capacite_l)):
+            alertes.append(f"stock de {nom} {cs._fmt(x['valeur_l'])} hors des bornes physiques [0 ; {cs._fmt(ctx.capacite_l)}]")
+    motif = None
+    if conso is None:
+        motif = deb["phrase"] if deb["valeur_l"] is None else fin["phrase"]
+    elif fin_b is None:
+        motif = "aucun relevé de fin : conso estimée = théorique, écart non mesurable"
+    elif theo["litres"] is None:
+        motif = "conso théorique non estimable sur la période"
+    pref = "ESTIMÉ REPORTÉ" if dep.motif_non_certifiable else "CERTIFIÉ REPORTÉ"
+    depuis_ce = dep.jour > d1
+    return {
+        "statut": "ANALYSE" if conso is not None else cs.NON_CALCULABLE, "motif": motif, "reserves": reserves, "alertes": alertes,
+        "livraison_non_confirmee": bool(nc) or bool(fin_b and not fin_b.confirmee),
+        "debut": {"jour": d0.isoformat(), "stock_l": cs._r(deb["valeur_l"]), "borne": dep.libelle,
+                  "statut": CERTIFIE_REPORTE if n else cs.CERTIFIE, "confiance": cs.confiance(n), "depuis_releve": depuis_ce,
+                  "libelle": (f"{pref} ({n} j)" if n else ("ESTIMÉ" if dep.motif_non_certifiable else "CERTIFIÉ"))
+                             + (f" · départ au {d0:%d/%m}" if depuis_ce else ""), "phrase": deb["phrase"]},
+        "fin": {"jour": d2.isoformat(), "stock_l": cs._r(fin["valeur_l"]), "statut": st_fin, "libelle": lib_fin,
+                "confiance": cs.confiance(n_fin, fin["methode"]), "source": cs.LIBELLE_SOURCE.get(fin_b.source, fin_b.source) if fin_b else None,
+                "ref": fin_b.ref if fin_b else None, "phrase": fin["phrase"],
+                "donnees_refusees": [{**x, "jour": x["jour"].isoformat()} for x in refus]},
+        "entrees_l": cs._r(e), "pertes_l": cs._r(p), "conso_l": cs._r(conso),
+        "conso_theorique_l": cs._r(theo["litres"]), "conso_theorique_methode": theo["libelle"],
+        "conso_estimee": fin_b is None and conso is not None, "mesurable": mesurable,
+        "ecart_l": cs._r(ecart), "seuil_l": cs._r(seuil),
+        "ecart_libelle": NON_MESURABLE if not mesurable else ("dans le seuil" if abs(ecart) <= seuil else "hors seuil"),
+        "livraisons_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.LIVRAISON)),
+        "rajouts_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.RAJOUT)),
+        "retraits_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.RETRAIT)),
+        "vols_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.VOL and m.qualifiee(au))),
+        "vidanges_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.VIDANGE and m.qualifiee(au))),
+        "mouvements": _cc().detail_mouvements(ctx.mouvements, d0, d2),
+    }
 
+
+def _plan(d1: date, d2: date, site_ids: set[str] | None):
+    """(sites du démarrage, départ de chaque site calculable, motif des non calculables, sites sans cuve, bilans en base)."""
     from fuel_tracking.models import BilanTerrain, DemarrageChaineStock as Dem
 
     CC = _cc()
-    au = au or timezone.localdate()
     dems = {d.site_id: d for d in Dem.objects.all() if site_ids is None or d.site_id in site_ids}
     bt: dict[str, list] = {}
     for b in BilanTerrain.objects.filter(site_id__in=list(dems), debut_jour__lte=d1).order_by("site_id", "debut_jour"):
         bt.setdefault(b.site_id, []).append(b)
-    departs = {sid: _borne_certifiee(sid, d1, dem, bt.get(sid, [])) for sid, dem in dems.items() if not CC.sans_cuve(dem)}
-    sans_cuve = sorted(sid for sid, dem in dems.items() if CC.sans_cuve(dem))
-    calculables = sorted(s for s, b in departs.items() if b is not None)
-    non_calc = sorted(s for s, b in departs.items() if b is None)
-    ordre = calculables + non_calc
-    lo = (max(page, 1) - 1) * limite
-    page_sites = ordre[lo:lo + limite]
-    lignes = []
-    actifs = {s for s in page_sites if departs.get(s) is not None}
-    if actifs:
-        t0 = min(departs[s].jour for s in actifs)
-        hi = min(d2 + timedelta(days=cs.FENETRE_APRES_J), au)
-        donnees = CC._donnees_terrain(actifs, d1, hi)
-        mvts = CC._mouvements(actifs, t0, max(hi, d2))
-        th = CC._th(actifs, t0, min(hi, au - timedelta(days=1)))
-        caps = CC._capacites(actifs)
-    for sid in page_sites:
-        dem, dep = dems[sid], departs.get(sid)
-        base = {"site_id": sid, "site_name": dem.site_name, "region": dem.region, "certifiable": False, "exporte": False}
-        if dep is None:
-            lignes.append({**base, "statut": cs.NON_CALCULABLE, "libelle": "NON CALCULABLE",
-                           "motif": f"aucun stock certifié avant le {d1:%d/%m/%Y}"})
+    departs, motifs, sans_cuve = {}, {}, []
+    for sid, dem in dems.items():
+        if CC.sans_cuve(dem):
+            sans_cuve.append(sid)
             continue
-        mv = [m for m, _pk, valide in mvts.get(sid, []) if m.nature not in cs.PERTES or valide]
-        mv = [cs.Mouvement(m.jour, m.litres, m.nature, qualifie_le=m.jour if m.nature in cs.PERTES else None, ref=m.ref) for m in mv]
-        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid))
-        deb = _reporter(dep, d1, ctx, au)
-        fin_b, refus = cs.choisir_fin([d for d in donnees.get(sid, []) if d.jour > d1], d1, d2, ctx.capacite_l)
-        if fin_b is not None:
-            fin = _reporter(fin_b, d2, ctx, au)
-            st_fin = cs.RELEVE if fin_b.jour == d2 else (cs.RELEVE_REPORTE if fin_b.jour > d2 else cs.ESTIME_PROJETE)
+        dep = _borne_certifiee(sid, d1, dem, bt.get(sid, []))
+        if dep is None and dem.date_releve < d2:
+            dep = CC.borne_depart(dem)     # relevé de départ après D1 : le bilan part de CE, à sa date (P1-12)
+        if dep is None:
+            motifs[sid] = f"relevé de départ du {dem.date_releve:%d/%m/%Y}, à la fin de la période ou après"
         else:
-            fin = _reporter(dep, d2, ctx, au)
-            st_fin = ESTIME
-        e, p = ctx.entrees(d1, d2), ctx.pertes(d1, d2, au)
-        conso = None if deb["valeur_l"] is None or fin["valeur_l"] is None else deb["valeur_l"] + e - p - fin["valeur_l"]
-        n = deb["jours"]
-        lignes.append({**base, "statut": "ANALYSE",
-                       "debut": {"jour": d1.isoformat(), "stock_l": cs._r(deb["valeur_l"]), "borne": dep.libelle,
-                                 "statut": CERTIFIE_REPORTE if n else cs.CERTIFIE,
-                                 "libelle": f"CERTIFIÉ REPORTÉ ({n} j)" if n else "CERTIFIÉ", "phrase": deb["phrase"]},
-                       "fin": {"jour": d2.isoformat(), "stock_l": cs._r(fin["valeur_l"]), "statut": st_fin,
-                               "libelle": {cs.RELEVE: "RELEVÉ", cs.RELEVE_REPORTE: f"RELEVÉ REPORTÉ ({fin['jours']} j)",
-                                           cs.ESTIME_PROJETE: f"RELEVÉ REPORTÉ ({fin['jours']} j)", ESTIME: "ESTIMÉ"}[st_fin],
-                               "phrase": fin["phrase"],
-                               "donnees_refusees": [{**x, "jour": x["jour"].isoformat()} for x in refus]},
-                       "entrees_l": cs._r(e), "pertes_l": cs._r(p), "conso_l": cs._r(conso),
-                       "conso_theorique_l": cs._r(ctx.th_periode(d1, d2))})
+            departs[sid] = dep
+    return dems, departs, motifs, sorted(sans_cuve), bt
+
+
+def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) -> dict[str, dict]:
+    """Bilans d'analyse des sites de `departs` (lecture seule des sources)."""
+    CC = _cc()
+    actifs = set(departs)
+    if not actifs:
+        return {}
+    jdem = cs.dernier_jour(*CC._am(CC.mois_demarrage()))
+    t0 = min(departs[s].jour for s in actifs)
+    hi = min(d2 + timedelta(days=cs.FENETRE_APRES_J), au)
+    lo = max(min(d1, d2), d2 - timedelta(days=cs.FENETRE_AVANT_J))
+    donnees = CC._donnees_terrain(actifs, lo, hi, au)
+    mvts = CC._mouvements(actifs, t0, max(hi, d2), au)
+    th = CC._th(actifs, min(t0, d1.replace(day=1)), min(hi, au - timedelta(days=1)))
+    caps = CC._capacites(actifs)
+    out = {}
+    for sid in actifs:
+        mv = []
+        for m, pk, valide in mvts.get(sid, []):
+            if m.nature == cs.ECART_INVENTAIRE or (m.nature in cs.PERTES and not valide):
+                continue
+            if m.nature in cs.PERTES:
+                m = cs.Mouvement(m.jour, m.litres, m.nature, qualifie_le=m.jour, ref=m.ref or str(pk))
+            mv.append(CC.marquer_declarees(m, dems[sid], jdem))
+        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), cph_mois=CC.cph_mois(th.get(sid), min(t0, d1), hi, au))
+        bil = [CC._bilan_engine(b) for b in bt.get(sid, [])]
+        for x, b in zip(bil, bt.get(sid, [])):
+            x.variation_retenue_l = None if b.variation_retenue_l is None else float(b.variation_retenue_l)
+        out[sid] = analyser_site(d1, d2, departs[sid], donnees.get(sid, []), ctx, au, [x for x in bil if x.variation_retenue_l is not None])
+    return out
+
+
+def analyse(d1: date, d2: date, site_ids: set[str] | None = None, page: int = 1, limite: int = 50,
+            au: date | None = None) -> dict:
+    """Bilans d'analyse § 5.2 : mêmes valeurs que les indicateurs de la page (moteur unique, P1-11), page par page."""
+    from fuel_tracking.services import moteur_unique as MU
+
+    r = MU.calcul(d1, d2, au)
+    vals = {s: v for s, v in r["sites"].items() if site_ids is None or s in site_ids}
+    ordre = sorted(vals, key=lambda s: (vals[s]["statut"] == cs.NON_CALCULABLE, s))
+    lo = (max(page, 1) - 1) * limite
+    lignes = [{"site_id": s, "certifiable": False, "exporte": False, **vals[s],
+               **({"libelle": "NON CALCULABLE"} if vals[s]["statut"] == cs.NON_CALCULABLE else {})} for s in ordre[lo:lo + limite]]
+    nc = [s for s in ordre if vals[s]["statut"] == cs.NON_CALCULABLE]
+    sc = [s for s in r["sans_cuve"] if site_ids is None or s in site_ids]
+    motifs: dict[str, int] = {}
+    for s in nc:
+        k = MU.motif_court(vals[s]["motif"])
+        motifs[k] = motifs.get(k, 0) + 1
     return {"type": ANALYSE, "debut": d1.isoformat(), "fin": d2.isoformat(),
-            "compteurs": {"sites": len(dems), "analyses": len(calculables), "non_calculables": len(non_calc), "sans_cuve": len(sans_cuve)},
-            "page": page, "limite": limite, "total": len(ordre), "lignes": lignes,
+            "compteurs": {"sites": len(vals) + len(sc), "analyses": len(ordre) - len(nc), "non_calculables": len(nc), "sans_cuve": len(sc),
+                          "estimes": sum(1 for v in vals.values() if v.get("conso_estimee")), "motifs": motifs},
+            "totaux": MU.totaux(vals.values()), "page": page, "limite": limite, "total": len(ordre), "lignes": lignes,
             "note": "Bilan d'analyse (§ 5.2) : jamais certifié, jamais envoyé à la Finance, jamais enregistré."}
 
 

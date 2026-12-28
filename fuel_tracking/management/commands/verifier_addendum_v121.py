@@ -141,6 +141,7 @@ class Command(BaseCommand):
         if r and r["lignes"]:
             faux = [x["site_id"] for x in r["lignes"] if x.get("conso_declaree_l") is not None and abs(
                 (x.get("stock_debut_l") or 0) + (x.get("livraisons_l") or 0) + (x.get("rajouts_retraits_l") or 0) - (x.get("pertes_l") or 0)
+                + (x.get("regularisation_livraisons_l") or 0) - (x.get("ecart_inventaire_l") or 0)      # corrections du 28/12
                 - (x.get("pertes_regularisees_l") or 0) - x["conso_declaree_l"] - (x.get("stock_fin_l") or 0)) > 0.5]
             self._test(not faux, "E4 R3 T13", "Conso déclarée = stock au 1er + entrées − pertes − stock au dernier jour (jamais taux × jours)",
                        f"{len(r['lignes'])} ligne(s) ; {len(faux)} en écart")

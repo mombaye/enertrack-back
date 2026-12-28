@@ -59,11 +59,19 @@ def ligne_site(r: dict) -> dict:
         return out
     sorties = round(out["stock_debut_l"] + out["livre_l"] + out["transferts_l"] - out["stock_fin_l"], 3)
     theo = out["conso_theorique_l"]
+    mu = r.get("moteur")
+    if mu is not None:   # moteur unique : régularisations et écart d'inventaire du mois dans la ventilation
+        g = lambda k: _f(mu.get(k)) or 0  # noqa: E731
+        out["transferts_l"] = round(out["transferts_l"] + g("regularisation_livraisons_l"), 3)
+        out["pertes_qualifiees_l"] = round(out["pertes_qualifiees_l"] + g("pertes_regularisees_l") + g("ecart_inventaire_l"), 3)
+        sorties = round(out["stock_debut_l"] + out["livre_l"] + out["transferts_l"] - out["stock_fin_l"], 3)
+        if not mu.get("mesurable"):
+            theo = None
     ecart = None if theo is None else round(out["conso_retenue_l"] - theo, 3)
     cert = av.get("certification") or {}
     out.update({"dans_bilan": True, "sorties_cuve_l": sorties, "ecart_non_explique_l": ecart,
                 "statut": cert.get("statut"), "seuil_l": cert.get("seuil_l"),
-                "motif": None if theo is not None else (av.get("conso_theorique_motif") or "conso théorique n.d."),
+                "motif": None if theo is not None else (av.get("motif") if mu is not None else None) or (av.get("conso_theorique_motif") or "conso théorique n.d."),
                 "ticket": cert.get("statut") == "NON_CERTIFIE"})
     return out
 

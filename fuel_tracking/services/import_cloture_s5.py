@@ -30,7 +30,19 @@ COLONNES = {  # clé → fragments d'en-tête (sans accents, minuscules), tous r
     "posterieur": ("posterieur",),
     "declarees": ("deja declarees",),
     "etat": ("fiabilisation",),
+    "fb": ("(fb)",),
 }
+# Bloc Finance du fichier reçu par la Finance (« Esco Senegal - Synthèse Conso Fuel Novembre 2026_Final »), donné par l'Energy
+# Desk dans la demande de corrections du 28/12/2026 (P1-1). Conso et stock de fin sont recoupés avec les colonnes FB et CM.
+SOURCE_FINANCE = "Esco Senegal - Synthèse Conso Fuel Novembre 2026_Final (demande de corrections du 28/12/2026, P1-1)"
+LIGNES_FINANCE_CLOTUREES = {"2026-11": (
+    ("estimation_conso_mois_l", "Estimation Conso Fuel NOVEMBRE 2026 Sites ESCO", 123054),
+    ("estimation_stock_fin_l", "Estimation Stock fin NOVEMBRE 2026", 215457),
+    ("estimation_stock_fin_prec_l", "Estimation Stock fin OCTOBRE 2026", 221298),
+    ("estimation_livraison_l", "Estimation Livraison Fuel NOVEMBRE 2026", 192625),
+    ("ecart_theorique_l", "Écart d'inventaire (Ecart Conso Théorique Vs Conso Variation de Stock)", 31584),
+    ("vol_probable_l", "Probable Quantité volée (investigations à mener)", 35403))}
+A_FIABILISER = "stock de fuel a fiabiliser"
 OBLIGATOIRES = ("site_id", "ce", "ck", "cm")
 SANS_CUVE = "site sans ge et sans cuve"
 
@@ -85,6 +97,7 @@ class Ligne:
     posterieur: bool
     declarees: float
     etat: str
+    fb: float | None = None
 
     @property
     def sans_cuve(self) -> bool:
@@ -138,8 +151,32 @@ def lire(chemin: str) -> Lecture:
             continue
         out.lignes.append(Ligne(sid, str(g("site_name") or "").strip(), str(g("region") or "").strip(), ce, ck, cm,
                                 _num(g("bg")), _norm(g("posterieur")) == "oui", _num(g("declarees")) or 0.0,
-                                str(g("etat") or "").strip()))
+                                str(g("etat") or "").strip(), _num(g("fb"))))
     return out
+
+
+def ck_estimee(dem) -> bool:
+    """CK d'un site « Stock de Fuel à fiabiliser » : stock non confirmé dans la clôture, donc borne estimée (P1-10)."""
+    return _norm(getattr(dem, "etat_fiabilisation", "")) == A_FIABILISER
+
+
+def verrouiller_lignes_finance(mois: str, lignes: list[Ligne], user=None) -> dict:
+    """Enregistre une fois le bloc Finance du mois clôturé. Une ligne déjà enregistrée n'est jamais modifiée."""
+    from fuel_tracking.models import LigneFinanceCloture as LC
+
+    attendues = LIGNES_FINANCE_CLOTUREES.get(mois, ())
+    deja = set(LC.objects.filter(mois=mois).values_list("cle", flat=True))
+    sommes = {"estimation_stock_fin_l": sum(x.cm for x in lignes)}
+    if any(x.fb is not None for x in lignes):
+        sommes["estimation_conso_mois_l"] = sum(x.fb or 0 for x in lignes)
+    ecarts = [f"{lib} : {v} L, somme des sites du fichier {sommes[c]:.1f} L" for c, lib, v in attendues
+              if c in sommes and abs(sommes[c] - v) > 1]
+    n = 0
+    for i, (c, lib, v) in enumerate(attendues):
+        if c not in deja:
+            LC.objects.create(mois=mois, cle=c, libelle=lib, valeur_l=Decimal(v), source=SOURCE_FINANCE, ordre=i, importe_par=user)
+            n += 1
+    return {"creees": n, "deja_verrouillees": len(deja), "ecarts": ecarts}
 
 
 def sha256(chemin: str) -> str:
@@ -226,6 +263,8 @@ def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = Fals
                        "stock_releve_l": _dec(x.ck), "stock_fige_l": _dec(x.cm), "livraisons_mois_l": _dec(x.bg),
                        "releve_posterieur": x.ce > j, "livraisons_declarees_l": _dec(x.declarees),
                        "etat_fiabilisation": x.etat[:64], "sans_cuve": x.sans_cuve}
+            if x.fb is not None:     # colonne absente d'une ancienne version du fichier : la valeur déjà lue est gardée
+                valeurs["conso_finance_l"] = _dec(x.fb)
             d = existants.get(x.site_id)
             if d is None:
                 Dem.objects.create(site_id=x.site_id, fichier=chemin.rsplit("/", 1)[-1][:255], fichier_sha256=empreinte,
@@ -244,12 +283,15 @@ def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = Fals
                                    origine=Fig.Origine.IMPORT_CLOTURE, fige_par=user,
                                    phrase=f"Stock au {j:%d/%m/%Y} envoyé à la Finance (clôture Excel, colonne CM)")
                 cr["figes_crees"] += 1
+        finance = verrouiller_lignes_finance(mois, lu.lignes, user) if len(lu.lignes) >= 1000 else {}   # fichier complet seulement
         if dry_run:
             transaction.set_rollback(True)
     L = lu.lignes
     rapport = {
         "mois": mois, "dry_run": dry_run, "fichier_sha256": empreinte, "lignes": len(L), **cr,
         "total_cm_l": round(sum(x.cm for x in L), 1), "total_ck_l": round(sum(x.ck for x in L), 1),
+        "total_fb_l": round(sum(x.fb or 0 for x in L), 1) if any(x.fb is not None for x in L) else None,
+        "lignes_finance": finance, "sites_ck_a_fiabiliser": sum(_norm(x.etat) == A_FIABILISER for x in L),
         "total_bg_l": round(sum(x.bg or 0 for x in L), 1), "total_declarees_l": round(sum(x.declarees for x in L), 1),
         "releves_avant_j": sum(x.ce < j for x in L), "releves_au_j": sum(x.ce == j for x in L),
         "releves_apres_j": sum(x.ce > j for x in L),
@@ -266,7 +308,7 @@ def annuler(mois: str = "2026-11") -> dict:
     """Retire l'import de démarrage du mois, tant que le mois suivant n'est pas envoyé à la Finance."""
     from django.db import transaction
 
-    from fuel_tracking.models import ClotureCarburantMois, DemarrageChaineStock as Dem, StockComptableFige as Fig
+    from fuel_tracking.models import LigneFinanceCloture, ClotureCarburantMois, DemarrageChaineStock as Dem, StockComptableFige as Fig
 
     a, m = int(mois[:4]), int(mois[5:7])
     if ClotureCarburantMois.objects.filter(mois="%04d-%02d" % mois_suivant(a, m)).exists():
@@ -274,4 +316,5 @@ def annuler(mois: str = "2026-11") -> dict:
     with transaction.atomic():
         nf = Fig.objects.filter(mois=mois, origine=Fig.Origine.IMPORT_CLOTURE).delete()[0]
         nd = Dem.objects.filter(mois_cloture=mois).delete()[0]
+        LigneFinanceCloture.objects.filter(mois=mois).delete()
     return {"figes_supprimes": nf, "demarrages_supprimes": nd}

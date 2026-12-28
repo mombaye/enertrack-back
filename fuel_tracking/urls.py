@@ -70,7 +70,7 @@ from fuel_tracking.views_cph import (
     CphSiteDetailView,
 )
 
-from fuel_tracking.views_cloture import (BilanTerrainDecisionView, ComparaisonClotureView, BilansTerrainView, ChainesPeriodeView, JournalEstimationsView, RelancesPeriodesOuvertesView, ChaineComptableCommentaireView, ChaineComptableRecalculerView, ChaineComptableView,
+from fuel_tracking.views_cloture import (BilanTerrainDecisionView, CalculTestView, ControleEnocView, DeclarationsClotureView, ComparaisonClotureView, BilansTerrainView, ChainesPeriodeView, JournalEstimationsView, RelancesPeriodesOuvertesView, ChaineComptableCommentaireView, ChaineComptableRecalculerView, ChaineComptableView,
                                          ClotureEnvoyerView, ClotureEtatView, ClotureExportErpView, ClotureExportFinanceView)
 
 urlpatterns = [
@@ -193,6 +193,9 @@ path("cph/file-plaques/", CphFilePlaquesView.as_view(), name="fuel-cph-file-plaq
     path("chaine-comptable/commentaire/", ChaineComptableCommentaireView.as_view(), name="fuel-chaine-comptable-commentaire"),
     path("chaine-comptable/periode/", ChainesPeriodeView.as_view(), name="fuel-chaine-periode"),
     path("chaine-comptable/relances/", RelancesPeriodesOuvertesView.as_view(), name="fuel-chaine-relances"),
+    path("chaine-comptable/controle-enoc/", ControleEnocView.as_view(), name="fuel-chaine-controle-enoc"),
+    path("chaine-comptable/declarations/", DeclarationsClotureView.as_view(), name="fuel-chaine-declarations"),
+    path("chaine-comptable/calcul-test/", CalculTestView.as_view(), name="fuel-chaine-calcul-test"),
     path("chaine-comptable/journal/", JournalEstimationsView.as_view(), name="fuel-chaine-journal"),
     path("chaine-comptable/comparaison/", ComparaisonClotureView.as_view(), name="fuel-chaine-comparaison"),
 ]

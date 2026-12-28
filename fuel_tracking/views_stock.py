@@ -473,7 +473,13 @@ class MovementValidateView(_ActionView):
         return FuelMovement
 
     def act(self, obj, user, reason):
-        return R.validate_movement(obj, user, reason, validate=self.validate)
+        mv = R.validate_movement(obj, user, reason, validate=self.validate)
+        from fuel_tracking.services import certification_terrain as CT
+        from fuel_tracking.services.declarations_pertes_enoc import PREFIXE
+
+        if str(mv.source_event_id or "").startswith(PREFIXE):   # vol déclaré : le mois ouvert est recalculé pour ce site (P1-8)
+            CT._recalculer_site(mv.site_id)
+        return mv
 
     def serialize(self, obj):
         return _movement(obj)

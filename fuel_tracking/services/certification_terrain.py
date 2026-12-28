@@ -25,11 +25,12 @@ A_RECERTIFIER = "A_RECERTIFIER"
 REFUSE, CONTESTE, QUALIFIE = "REFUSE", "CONTESTE", "QUALIFIE"
 NATURES_ECART = {"VOL": "Vol", "VIDANGE": "Vidange", "FUITE": "Fuite", "ERREUR_RELEVE": "Erreur de relevé"}
 NATURES_PERTE = ("VOL", "VIDANGE", "FUITE")   # litres comptés en pertes qualifiées ; erreur de relevé : aucune perte
+FERMES_A_LA_DECISION = (cs.PERIODE_OUVERTE, cs.NON_CALCULABLE, cs.NON_CERTIFIABLE)   # jamais certifiables, même par un administrateur
 CERTIFIES = (cs.CERTIFIE, cs.CERTIFIE_ECART_QUALIFIE, CERTIFIE_AVEC_RESERVE)
 LIBELLES = {
     cs.CERTIFIE: "Certifié", cs.CERTIFIE_ECART_QUALIFIE: "Certifié, écart qualifié", CERTIFIE_AVEC_RESERVE: "Certifié avec réserve",
     cs.A_QUALIFIER: "À qualifier", cs.A_VALIDER_RESERVE: "Avec réserve, à valider", NON_CERTIFIE: "Non certifié",
-    A_RECERTIFIER: "À recertifier", cs.PERIODE_OUVERTE: "Période ouverte", cs.NON_CALCULABLE: "Non calculable",
+    A_RECERTIFIER: "À recertifier", cs.NON_CERTIFIABLE: "Non certifiable", cs.PERIODE_OUVERTE: "Période ouverte", cs.NON_CALCULABLE: "Non calculable",
 }
 
 
@@ -46,7 +47,7 @@ def empreinte(b) -> dict:
 
 
 def statut_effectif(b) -> str:
-    if b.statut in (cs.PERIODE_OUVERTE, cs.NON_CALCULABLE):
+    if b.statut in FERMES_A_LA_DECISION:
         return b.statut
     if b.decision == QUALIFIE:
         if b.qualification_nature in NATURES_PERTE:
@@ -71,7 +72,7 @@ def actions(b, user=None) -> list[str]:
     if user is not None and not peut_valider(user):
         return []
     st, auto = statut_effectif(b), b.statut
-    if auto in (cs.PERIODE_OUVERTE, cs.NON_CALCULABLE):
+    if auto in FERMES_A_LA_DECISION:
         return []
     out = []
     if b.decision:
@@ -96,7 +97,7 @@ def decider(bilan_id: int, action: str, motif: str, user, nature: str = "", litr
     if b is None:
         raise DecisionRefusee("Bilan introuvable.", 404)
     action, motif = (action or "").upper(), (motif or "").strip()
-    if b.statut in (cs.PERIODE_OUVERTE, cs.NON_CALCULABLE):
+    if b.statut in FERMES_A_LA_DECISION:
         raise DecisionRefusee("Bilan non certifiable : une borne n'est pas un relevé réel (période ouverte).")
     if action == "CERTIFIER" and b.statut == cs.A_QUALIFIER:
         raise DecisionRefusee("Écart au-delà du seuil : qualifier l'écart (vol, vidange, fuite, erreur de relevé) avant de certifier.")
@@ -155,7 +156,7 @@ def ligne(b, user=None) -> dict:
             "fin": ({"jour": b.fin_jour.isoformat(), "stock_l": f(b.fin_stock_l), "source": b.fin_source} if b.fin_jour else None),
             "entrees_l": f(b.entrees_l), "pertes_qualifiees_l": f(b.pertes_qualifiees_l), "variation_brute_l": f(b.variation_brute_l),
             "variation_retenue_l": f(b.variation_retenue_l), "conso_theorique_l": f(b.conso_theorique_l), "ecart_l": f(b.ecart_l),
-            "seuil_l": f(b.seuil_l), "statut_auto": b.statut, "statut": st, "libelle": LIBELLES.get(st, st),
+            "seuil_l": f(b.seuil_l), "statut_auto": b.statut, "statut": st, "libelle": LIBELLES.get(st, st), "motif": b.motif or None,
             "certifie": st in CERTIFIES, "reserve_conversion": b.reserve_conversion, "bornes_figees": b.bornes_figees,
             "donnees_refusees": b.donnees_refusees, "decision": b.decision or None, "decision_motif": b.decision_motif or None,
             "decision_par": (b.decision_par.get_full_name() or b.decision_par.username) if b.decision_par else None,
@@ -187,10 +188,11 @@ def compteurs(mois: str) -> dict:
         st = statut_effectif(b)
         par[st] = par.get(st, 0) + 1
         sites[b.site_id] = sites.get(b.site_id, True) and st in CERTIFIES   # certifié si TOUS ses bilans du mois le sont
+    # Un bilan dont la fin est estimée ne mesure rien (P1-14) : il compte dans le total des sites, jamais dans les certifiés.
     return {"bilans": par, "sites": len(sites), "sites_certifies": sum(sites.values())}
 
 
-GRAVITE = (A_RECERTIFIER, cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, NON_CERTIFIE, cs.NON_CALCULABLE, cs.PERIODE_OUVERTE)
+GRAVITE = (A_RECERTIFIER, cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, NON_CERTIFIE, cs.NON_CERTIFIABLE, cs.NON_CALCULABLE, cs.PERIODE_OUVERTE)
 
 
 def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:

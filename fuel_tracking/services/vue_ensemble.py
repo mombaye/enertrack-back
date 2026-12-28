@@ -95,23 +95,60 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     try:
         from fuel_tracking.services import certification_terrain as CT
         from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services import chaines_stock as cs
 
         pm = CC.premier_mois()
         m_plein = d_from.strftime("%Y-%m") if d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month else None
         if pm and m_plein and m_plein >= pm:
-            k = CT.compteurs(m_plein)
-            if k["sites"]:
-                certification.update(certifies=k["sites_certifies"], sites_bilans_terrain=k["sites"],
-                                     pct_certifies=round(100 * k["sites_certifies"] / k["sites"]) if k["sites"] else None,
+            # filtre actif : mêmes compteurs, sur les seuls sites affichés
+            sts = CT.statuts_par_site(m_plein, None if enregistrer else [r.get("site_id") for r in ge])
+            if sts:
+                k = CT.compteurs(m_plein)
+                n_c = sum(1 for x in sts.values() if x["certifie"])
+                n_nc = sum(1 for x in sts.values() if x["statut"] in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, CT.NON_CERTIFIE, CT.A_RECERTIFIER))
+                par_st: dict = {}
+                for x in sts.values():
+                    par_st[x["libelle"]] = par_st.get(x["libelle"], 0) + 1
+                certification.update(certifies=n_c, sites=len(sts), sites_bilans_terrain=len(sts),
+                                     pct_certifies=round(100 * n_c / len(sts)),
+                                     non_certifies={"total": n_nc, "ecart": n_nc, "variation_negative": 0, "garde_fou": 0},
+                                     non_calculables={"total": len(sts) - n_c - n_nc, "sans_theorique": 0, "sans_variation": 0}, par_statut=par_st,
                                      bilans_terrain=k["bilans"], source="bilans terrain (règle unique, addendum v1.2.1)")
     except Exception:  # noqa: BLE001 — compteur indisponible : l'ancien reste affiché
         pass
+
+    # ── P1-11 : même périmètre, mêmes compteurs et motifs que les chaînes de stock ──
+    from fuel_tracking.services import moteur_unique as MU
+
+    mu = next((r["moteur"]["type"] for r in ge if r.get("moteur")), None)
+    perimetre = None
+    if mu:
+        perimetre = MU.perimetre(rows, d_from, d_to)
+        mots: dict = {}
+        for r in ge:
+            if av(r).get("variation_l") is None:
+                k_ = MU.motif_court((r.get("moteur") or {}).get("motif"))
+                mots[k_] = mots.get(k_, 0) + 1
+        mes = [r for r in ge if (r.get("moteur") or {}).get("mesurable")]
+        dans = sum(1 for r in mes if abs(av(r).get("delta_l") or 0) <= max(50.0, 0.05 * abs(av(r).get("conso_theorique_retenue_l") or 0)))
+        certification.update(
+            type=mu, motifs_nd=[{"motif": k, "sites": x} for k, x in sorted(mots.items(), key=lambda x: -x[1])],
+            regle="|écart| ≤ max(50 L ; 5 %), entre deux relevés réels (§ 15.3)", regle_version="v1.2.1", ancien_statut=None,
+            analyse={"mesurables": len(mes), "dans_seuil": dans, "hors_seuil": len(mes) - dans,
+                     "non_mesurables": sum(1 for r in ge if (r.get("moteur") or {}).get("conso_estimee")), "non_calculables": sum(mots.values())})
+        if mu == "ANALYSE":
+            certification.update(certifies=None, pct_certifies=None, non_certifies={"total": 0, "ecart": 0, "variation_negative": 0, "garde_fou": 0},
+                                 non_calculables={"total": sum(mots.values()), "sans_theorique": 0, "sans_variation": sum(mots.values())}, motif="période intermédiaire : bilans d'analyse, jamais certifiés (§ 5.2). "
+                                 "Choisir un mois entier pour la certification.")
 
     # ── 6 indicateurs ──
     tot, meme = analyse.get("total") or {}, analyse.get("meme_perimetre") or {}
     vols = [r for r in ge if (_f((r.get("ravitaillement") or {}).get("vole_l")) or 0) > 0]
     liv, n_liv = _somme(_f((r.get("ravitaillement") or {}).get(k)) for r in ge for k in ("eydon_l", "carte_total_l", "ajout_l"))
     sites_liv = sum(1 for r in ge if any((_f((r.get("ravitaillement") or {}).get(k)) or 0) > 0 for k in ("eydon_l", "carte_total_l", "ajout_l")))
+    if mu:                                        # mêmes chiffres que les lignes Finance : livraisons seules, rajouts dans le bilan matière
+        liv = val("estimation_livraison_l")
+        sites_liv = sum(1 for r in ge if any((_f((r.get("ravitaillement") or {}).get(k)) or 0) > 0 for k in ("eydon_l", "carte_total_l")))
     courant = {
         "conso_theorique_l": tot.get("conso_theorique_l"), "conso_variation_l": tot.get("variation_l"),
         "mesure_theorique_pct": meme.get("variation_pct_theorique"), "vol_probable_l": val("vol_probable_l"),
@@ -130,7 +167,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
          "sites": tot.get("sites_variation"), "ecart_mois_precedent": diff("conso_variation_l"), "chaine": "terrain",
          "definition": "Σ (stock début + livré + autres mouvements − pertes − stock fin) entre les dates de relevés."},
         {"cle": "mesure_theorique_pct", "libelle": "Mesuré / théorique, même périmètre", "valeur": courant["mesure_theorique_pct"], "unite": "%",
-         "sites": meme.get("sites"), "ecart_l": (None if meme.get("delta_l") is None else meme.get("delta_l")),
+         "sites": meme.get("sites"), "ecart_l": meme.get("delta_l"),
          "definition": "Variation de stock ÷ conso théorique sur les seuls sites qui ont les deux valeurs."},
         {"cle": "vol_probable_l", "libelle": "Quantité probablement volée", "valeur": courant["vol_probable_l"], "unite": "L",
          "sites": len(vols), "drill": "voles",
@@ -142,6 +179,30 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
          "definition": ("Σ stock comptable au dernier jour du mois (chaîne comptable, même chiffre que l'export Finance)."
                         if chaine_fin == "comptable" else "Σ « Estimation Qté laissée au dernier jour du mois » (bloc ESTIMATION STOCK FUEL).")},
     ]
+    if mu:
+        a_ = certification["analyse"]
+        nd = " ; ".join(f"{x['sites']} site(s) : {x['motif']}" for x in certification["motifs_nd"][:4]) or None
+        mois_ = mu != "ANALYSE"
+        textes = {
+            "conso_theorique_l": "Σ heures GE × CPH, jour par jour sur la période (chaînes de stock).",
+            "conso_variation_l": "Σ (stock de départ + entrées − pertes qualifiées − stock de fin), site par site : même calcul que le bloc "
+                                 f"« Chaînes de stock ». Dont {a_['non_mesurables']} site(s) estimés faute de relevé de fin (conso = théorique).",
+            "mesure_theorique_pct": "Conso mesurée ÷ conso théorique, sur les seuls sites dont un relevé réel ferme la période. "
+                                    "Une fin estimée ne mesure rien.",
+            "vol_probable_l": "Σ vols et vidanges déclarés, à instruire tant qu'ils ne sont pas validés." if mois_ else "Σ vols validés sur la période.",
+            "livraisons_l": "Livraisons ENOC, à leur date de réalisation (les rajouts sont dans le bilan matière).",
+            "stock_fin_l": "Σ stock comptable au dernier jour du mois." if mois_ else "Σ stock à la date de fin : relevé, reporté ou projeté.",
+        }
+        for i in indicateurs:
+            i["definition"] = textes.get(i["cle"], i["definition"])
+            if i["cle"] == "conso_variation_l":
+                i["libelle"], i["chaine"] = ("Conso déclarée (bilan de stock)", "comptable") if mois_ else ("Conso par variation de stock", "analyse")
+                i["motif_nd"], i["sites_nd"] = nd, a_["non_calculables"]
+            elif i["cle"] == "stock_fin_l" and not mois_:
+                i["libelle"], i["chaine"] = f"Stock au {d_to:%d/%m}", "analyse"
+            if i["valeur"] is None and not i.get("motif_nd"):
+                i["motif_nd"] = nd or "aucune donnée sur la période"
+                i["sites_nd"] = a_["non_calculables"] or n
     for i in indicateurs:
         i["historique"] = hist[i["cle"]]
 
@@ -167,6 +228,24 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
                  "tels quels : l'addendum v1.1 les remplacera par les pertes qualifiées par le validateur et l'écart non expliqué (lot P)."),
     }
 
+    if mu:
+        bilan["chaine"] = "comptable" if mu != "ANALYSE" else "analyse"
+        bilan["note"] = ("Même calcul que les chaînes de stock. Seules les pertes validées sont déduites ; un vol déclaré reste à instruire."
+                         + (" Stock de départ : celui envoyé à la Finance." if mu != "ANALYSE" else " Période d'analyse : jamais envoyée à la Finance."))
+        reg_, inv_ = val("regularisations_l"), val("ecart_inventaire_l")
+        # mêmes sites partout : le bilan boucle (CHECK = 0) sur les sites calculés
+        bilan["lignes"] = [
+            {"cle": "stock_initial_l", "libelle": f"Stock au {d_from:%d/%m}", "signe": "", "valeur": ini},
+            {"cle": "livree_l", "libelle": "Livré", "signe": "+", "valeur": livree},
+            {"cle": "autre_l", "libelle": "Rajouts − retraits", "signe": "+", "valeur": autre},
+            *([{"cle": "regularisations_l", "libelle": "Régularisations de livraisons et de pertes", "signe": "+", "valeur": reg_},
+               {"cle": "ecart_inventaire_l", "libelle": "Écart d'inventaire", "signe": "−", "valeur": inv_}] if mu != "ANALYSE" else []),
+            {"cle": "perdue_l", "libelle": "Pertes qualifiées", "signe": "−", "valeur": val("perdue_l")},
+            {"cle": "stock_final_l", "libelle": f"Stock au {d_to:%d/%m}", "signe": "−", "valeur": fin},
+            {"cle": "conso_releves_l", "libelle": "Consommé", "signe": "=", "valeur": val("conso_releves_l"), "total": True},
+            {"cle": "check_l", "libelle": "Écart résiduel (CHECK)", "signe": "", "valeur": val("check_l"), "controle": True},
+        ]
+
     # ── Qualité des données ──
     et = lambda r: r.get("estimation_theorique") or {}  # noqa: E731
     q = lambda lib, k, extra=None: {"libelle": lib, "sites": k, "total": n, "pct": round(100 * k / n) if n else None, **(extra or {})}  # noqa: E731
@@ -179,16 +258,19 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     ]
 
     # ── Bandeau de clôture ──
-    releves = sum(1 for r in ge if (r.get("stock_final_sources") or {}).get("retenue_l") is not None)
+    # moteur unique : une fin estimée n'est pas un relevé (P1-14)
+    releves = sum(1 for r in ge if (r.get("stock_final_sources") or {}).get("retenue_l") is not None
+                  and not (r.get("moteur") or {}).get("conso_estimee"))
     cloture = [
         {"cle": "releves", "libelle": "J+1 · Relevés de stock", "detail": f"{releves} / {n} sites relevés", "etat": "fait" if n and releves == n else "en_cours"},
         {"cle": "validation", "libelle": "Validation Energy Desk",
-         "detail": f"{len(cert)} certifiés auto · {len(nonc)} non certifiés", "etat": "en_cours"},
-        {"cle": "envoi", "libelle": f"J+{_jours_gel()} · Envoi Finance", "detail": "gel du mois non disponible (lot à venir)", "etat": "a_venir"},
+         "detail": ("période intermédiaire : pas de certification" if certification["certifies"] is None else
+                    f"{certification['certifies']} certifiés · {certification['non_certifies']['total']} non certifiés"), "etat": "en_cours"},
+        {"cle": "envoi", "libelle": f"J+{_jours_gel()} · Envoi Finance", "detail": "envoi et gel du mois : vue Direction", "etat": "a_venir"},
         {"cle": "erp", "libelle": "Export ERP", "detail": "stock valorisé : prix du litre non disponible", "etat": "a_venir"},
     ]
     return {"mois": mois, "periode": [d_from.isoformat(), d_to.isoformat()], "cloture": cloture, "indicateurs": indicateurs,
-            "certification": certification, "bilan": bilan, "qualite": qualite,
+            "certification": certification, "bilan": bilan, "qualite": qualite, "perimetre": perimetre,
             "sites_boostes": {"sites": len(rows) - n, "note": "Sites sans GE fixe boostés : hors de ces compteurs (addendum v1.1)."}}
 
 

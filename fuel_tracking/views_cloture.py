@@ -96,9 +96,30 @@ class ChaineComptableView(APIView):
             r.pop("lignes", None)
         elif q == "a_commenter":   # régularisations > 50 L : commentaire obligatoire avant l'envoi
             r["lignes"] = [x for x in r["lignes"] if x.get("commentaire_obligatoire")]
+        elif q == "sites":         # détail par site : départ, mouvements avec leur n° ENOC (P1-12, P1-13), page par page
+            r.update(self._sites(r["lignes"], request.query_params))
         elif q == "periode_ouverte":   # § 3.4 : sites en période ouverte, avec l'estimation pour information
             r["lignes"] = [x for x in r["lignes"] if (x.get("certification") or {}).get("statut") == "PERIODE_OUVERTE"]
         return Response(r)
+
+
+    FILTRES = {
+        "mouvements": lambda x: bool(x.get("mouvements")),
+        "depart": lambda x: abs((x.get("demarrage") or {}).get("ecart_chaines_l") or 0) > 0.5,
+        "alertes": lambda x: bool(x.get("alertes")),
+        "non_confirmees": lambda x: bool(x.get("livraison_non_confirmee")),
+        "non_calculables": lambda x: x.get("conso_declaree_l") is None,
+    }
+
+    @classmethod
+    def _sites(cls, lignes, p) -> dict:
+        txt, f = (p.get("q") or "").strip().lower(), cls.FILTRES.get(p.get("filtre") or "")
+        sel = [x for x in lignes if (f is None or f(x)) and (not txt or txt in x["site_id"].lower() or txt in (x.get("site_name") or "").lower())]
+        if p.get("filtre") == "depart":
+            sel.sort(key=lambda x: -abs(x["demarrage"]["ecart_chaines_l"] or 0))
+        page, limite = _page(p, 25)
+        return {"lignes": sel[(page - 1) * limite:page * limite], "total": len(sel), "page": page, "limite": limite,
+                "filtres": {k: sum(1 for x in lignes if g(x)) for k, g in cls.FILTRES.items()}}
 
 
 class ChaineComptableRecalculerView(APIView):
@@ -179,7 +200,7 @@ class BilanTerrainDecisionView(APIView):
 
 
 #   GET /api/fuel-tracking/chaine-comptable/periode/?debut=&fin=[&site=][&page=][&limite=]   toute période (§ 5, S6)
-#   GET /api/fuel-tracking/chaine-comptable/relances/?mois=&etape=j-3|j+5|45j[&format=xlsx]  relances (§ 3.4)
+#   GET /api/fuel-tracking/chaine-comptable/relances/?mois=&etape=j-3|j+5|45j[&fichier=xlsx]  relances (§ 3.4)
 #   GET /api/fuel-tracking/chaine-comptable/journal/?mois=                                     journal estimation − relevé (§ 6)
 
 class ChainesPeriodeView(APIView):
@@ -229,7 +250,7 @@ class RelancesPeriodesOuvertesView(APIView):
                 lignes = R.lignes_45j(R.periodes_ouvertes_45j(seulement_nouvelles=False))
         except CC.ChaineIndisponible as e:
             return Response({"detail": str(e)}, status=400)
-        if request.query_params.get("format") == "xlsx":
+        if "xlsx" in (request.query_params.get("fichier"), request.query_params.get("format")):
             r = HttpResponse(R.excel(etape, mois, lignes), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             r["Content-Disposition"] = f'attachment; filename="enertrack_relance_{etape.replace("+", "plus").replace("-", "moins")}_{mois}.xlsx"'
             return r
@@ -245,6 +266,60 @@ class JournalEstimationsView(APIView):
         from fuel_tracking.services import chaine_comptable as CC
 
         return Response(CC.journal_estimations(request.query_params.get("mois") or None))
+
+
+#   GET /api/fuel-tracking/chaine-comptable/controle-enoc/?mois=[&type=&region=&technicien=&q=&page=&limite=][&fichier=xlsx]  (P1-9)
+#   GET /api/fuel-tracking/chaine-comptable/declarations/?mois=       vols, vidanges et écarts de stock de la clôture (P1-8)
+#   GET /api/fuel-tracking/chaine-comptable/calcul-test/[?page=&limite=&tri=]   novembre clôturé / « Calcul EnerTrack (test) » (P1-1)
+
+def _page(p, defaut=50, maxi=200) -> tuple[int, int]:
+    try:
+        return max(1, int(p.get("page") or 1)), max(1, min(int(p.get("limite") or defaut), maxi))
+    except (TypeError, ValueError):
+        return 1, defaut
+
+
+class ControleEnocView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services import controle_enoc as K
+
+        p = request.query_params
+        mois = p.get("mois") or CC.mois_ouvert() or ""
+        typ = p.get("type") or ""
+        if typ and typ not in K.TYPES:
+            return Response({"detail": "Type d'anomalie inconnu."}, status=400)
+        page, limite = _page(p)
+        xlsx = p.get("fichier") == "xlsx"
+        try:
+            r = K.liste(mois, typ, p.get("region") or "", p.get("technicien") or "", p.get("q") or "", 1 if xlsx else page, 0 if xlsx else limite)
+        except CC.ChaineIndisponible as e:
+            return Response({"detail": str(e)}, status=400)
+        return _fichier(f"controle_enoc_{mois}.xlsx", K.excel(r)) if xlsx else Response(r)
+
+
+class DeclarationsClotureView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services import declarations_cloture as DC
+
+        try:
+            return Response(DC.liste(request.query_params.get("mois") or CC.mois_demarrage() or "", request.user))
+        except CC.ChaineIndisponible as e:
+            return Response({"detail": str(e)}, status=400)
+
+
+class CalculTestView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services import declarations_cloture as DC
+
+        return Response(DC.calcul_test(*_page(request.query_params), tri=request.query_params.get("tri") or "ecart"))
 
 
 #   POST /api/fuel-tracking/chaine-comptable/comparaison/  (multipart : mois, fichier[, format=xlsx])  clôture en double (§ 13)

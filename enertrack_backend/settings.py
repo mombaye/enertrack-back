@@ -653,6 +653,7 @@ FUEL_CONSO_ESTIMEE_SANS_VARIATION = os.getenv("FUEL_CONSO_ESTIMEE_SANS_VARIATION
 FUEL_ENOC_METHODE_FM = os.getenv("FUEL_ENOC_METHODE_FM", "1").lower() in ("1", "true", "yes", "on")
 # Option (à valider après simulation, 16/12/2026) : ticket validé non clôturé écarté s'il y a une livraison clôturée (intégrée) sur
 # le même site à ±N jours de sa validation (probable doublon de la même opération). 0 = désactivée.
+FUEL_ENOC_VALIDEES_AGE_MAX_J = int(os.getenv("FUEL_ENOC_VALIDEES_AGE_MAX_J", "15"))   # P1-5 (28/12/2026) : âge maximal, au gel, d'un ticket validé non clôturé
 FUEL_ENOC_VALIDEES_DOUBLON_JOURS = int(os.getenv("FUEL_ENOC_VALIDEES_DOUBLON_JOURS", "0"))
 # Relevé de clôture (Closing / Output App Fuel) daté jusqu'à N jours APRÈS le début ou la fin de période : utilisé avec réserve
 # (la campagne terrain d'octobre 2026 a relevé des stocks jusqu'au 05/11). 0 = jamais (règle stricte). À confirmer métier.

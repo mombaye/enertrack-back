@@ -120,7 +120,12 @@ class CalculTests(Base):
         with mock.patch.object(CC, "mois_demarrage", return_value="2026-11"):
             self.assertEqual(lu(), [])                             # règle désactivée
             with override_settings(FUEL_ENOC_DECLARATIONS_PERTES=True):
-                self.assertEqual(lu(), [(70.0, False)])            # novembre : avant la chaîne ; décembre : à valider d'abord
+                # P1-8 : l'écart de stock de décembre est un écart d'inventaire (ni conso, ni perte) : aucune validation requise ;
+                # celui de novembre est déjà dans la clôture. Une perte, elle, attend toujours sa validation.
+                self.assertEqual(lu(), [(70.0, True)])
+                DP.importer([vol("VOL-DEC", jour="2026-12-10", q=30)])
+                self.assertIn((30.0, False), lu())
+                DP.importer([vol("VOL-DEC", jour="2026-12-10", q=30, status="cancelled")])
         self.assertEqual(I.movements({"SIM_01"}, date(2026, 11, 1), date(2026, 11, 30)), {})
         with override_settings(FUEL_ENOC_DECLARATIONS_PERTES=True):
             mv = I.movements({"SIM_01"}, date(2026, 11, 1), date(2027, 1, 1))["SIM_01"]

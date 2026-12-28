@@ -1,0 +1,399 @@
+"""Corrections demandées le 28/12/2026 pour la clôture de décembre (P1-1 à P1-15), en base : tickets ENOC réels, transition site par
+site, un seul moteur, contrôle ENOC, vols et écarts de novembre, envoi à la Finance. Les tests T31 à T39 du moteur pur et le jeu
+de données SIM sont dans tests_sim_cloture."""
+from datetime import date, datetime
+from decimal import Decimal
+from io import BytesIO
+from unittest import mock
+
+from django.test import TestCase, override_settings
+from django.utils import timezone
+
+from core.models import Site
+from fuel_tracking.models import (DemarrageChaineStock as Dem, FuelEnocMovement as EM, FuelEnocQualifiedMovement as EQ, FuelMovement as MV,
+                                  FuelStockObservation as Obs, LigneFinanceCloture as LC, LigneFinanceSite as L, StockComptableFige as Fig)
+from fuel_tracking.services import certification_terrain as CT
+from fuel_tracking.services import chaine_comptable as CC
+from fuel_tracking.services import chaines_stock as cs
+from fuel_tracking.services import cloture_mois as CL
+from fuel_tracking.services import controle_enoc as K
+from fuel_tracking.services import declarations_cloture as DC
+from fuel_tracking.services import declarations_pertes_enoc as DP
+from fuel_tracking.services import moteur_unique as MU
+from fuel_tracking.services import periode_chaines as PC
+from fuel_tracking.services import stock_initial_sources as S
+from fuel_tracking.services.closing_kpis import analyse_synthese, table_kpis
+from fuel_tracking.services.vue_ensemble import vue_ensemble
+from fuel_tracking.tests_chaine_comptable import VINGT, Sources, admin, demarrage, envoyer, liv, rel
+
+D = date
+FICHIER_VOL = "ESCO SN_Cas vols détectés Clotûre de Nov 2026.xlsx"
+FICHIER_ECART = "ESCO SN_Ecart de stock identifés clôture de Nov 2026.xlsx"
+
+
+def dt(j):
+    return timezone.make_aware(datetime(j.year, j.month, j.day, 10))
+
+
+def ticket(ref, site, fam="TRUCK", valide=None, reel_le=None, approuve=None, reel=None, av=None, ap=None, statut="done", typ=None, source=None,
+           tech=None, h=None):
+    integre = reel is not None and fam != "PONCTION"
+    f = lambda v: None if v is None else Decimal(str(v))  # noqa: E731
+    return EQ.objects.create(
+        enoc_movement=EM.objects.create(source_id=f"S-{ref}-{EM.objects.count()}"), enoc_reference=ref, site_id_resolved=site, type_family=fam,
+        raw_movement_type=typ, raw_status=statut, requested_at=dt(valide or reel_le), approved_at=dt(valide or reel_le),
+        actual_operation_at=dt(reel_le) if reel_le else None, approved_quantity_l=f(approuve), actual_quantity_l=f(reel),
+        tank_level_before_l=f(av), tank_level_after_l=f(ap), integration_status="INTEGRE" if integre else "NON_INTEGRABLE",
+        integrated_quantity_l=f(reel) if integre else None, accounting_at=dt(reel_le) if integre else None, technician_name=tech,
+        ponction_source_site_resolved=source, generator_hourmeter_after_h=f(h), business_classification="X", execution_state="TERMINEE")
+
+
+class Base(TestCase):
+    """Tickets lus dans la copie ENOC ; relevés de gardien et heures GE remplacés par des valeurs fixes."""
+    cap = 5000.0
+    gardiens: dict = {}
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.gardiens = {}
+        for p in (mock.patch.object(S, "_guard_readings", side_effect=lambda pairs, fetch=True: ({k: v for k, v in self.gardiens.items() if k in pairs}, None)),
+                  mock.patch.object(CC, "_th", side_effect=lambda s, a, b: {k: VINGT for k in s}),
+                  mock.patch.object(CC, "_capacites", side_effect=lambda s: {k: self.cap for k in s}),
+                  mock.patch.object(K, "_gardiens_futurs", return_value=[])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def gardien(self, site, j, litres, **k):
+        self.gardiens[(site, j)] = {"litres": litres, "compteur": None, **k}
+
+    def mois(self, mois="2026-12", au=D(2027, 1, 5), **k):
+        return {x["site_id"]: x for x in CC.calculer_mois(mois, au=au, **k)["lignes"]}
+
+
+class TicketsTests(Base):
+    def test_t33_ticket_valide_non_cloture(self):
+        demarrage()
+        demarrage("SIM_02")
+        ticket("FUEL-VIEUX", "SIM_01", "TOTAL_CARD", valide=D(2026, 12, 5), approuve=200, av=50, statut="validated")
+        ticket("FUEL-RECENT", "SIM_02", "TOTAL_CARD", valide=D(2026, 12, 22), approuve=200, av=50, statut="validated")
+        x = self.mois()
+        self.assertEqual((x["SIM_01"]["livraisons_l"], x["SIM_01"]["livraison_non_confirmee"]), (0, False))
+        self.assertEqual((x["SIM_02"]["livraisons_l"], x["SIM_02"]["livraison_non_confirmee"]), (200, True))
+        self.assertEqual(CT.statuts_par_site("2026-12")["SIM_02"]["statut"], cs.NON_CERTIFIABLE)
+        with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 5)):
+            r = K.anomalies("2026-12", D(2027, 1, 5))["lignes"]
+        t = {(y["ref"], y["type"]) for y in r if y["ref"]}
+        self.assertEqual(t, {("FUEL-VIEUX", K.ANCIEN), ("FUEL-RECENT", K.RECENT)})
+        # clôturé le 10/01 à 180 L, décembre envoyé : régularisation de −20 L en janvier, décembre inchangé
+        _, u = admin()
+        with mock.patch.object(CL, "_chaine_finale", side_effect=lambda m: CC.calculer_mois(m, au=D(2027, 1, 5))):
+            envoyer("2026-12", u, D(2027, 1, 6))
+        avant = list(L.objects.filter(mois="2026-12").order_by("site_id").values("livraisons_l", "conso_declaree_l", "stock_fin_l"))
+        EQ.objects.filter(enoc_reference="FUEL-RECENT").update(raw_status="done", actual_quantity_l=180, integrated_quantity_l=180,
+                                                              integration_status="INTEGRE", actual_operation_at=dt(D(2026, 12, 22)))
+        j = self.mois("2027-01", au=D(2027, 1, 20))
+        self.assertEqual(j["SIM_02"]["regularisation_livraisons_l"], -20)
+        self.assertEqual(j["SIM_01"]["regularisation_livraisons_l"], 0)
+        self.assertEqual(list(L.objects.filter(mois="2026-12").order_by("site_id").values("livraisons_l", "conso_declaree_l", "stock_fin_l")), avant)
+        self.assertLess(abs(j["SIM_02"]["bouclage_l"]), 0.01)
+
+    def test_t36_p1_13_un_seul_retrait_sur_le_site_de_la_demande(self):
+        demarrage("SIM_01")
+        demarrage("SIM_02")
+        ticket("FUEL-R", "SIM_01", "PONCTION", reel_le=D(2026, 12, 9), reel=-200, approuve=200, typ="Ponction retrait")
+        ticket("FUEL-A", "SIM_02", "PONCTION", reel_le=D(2026, 12, 12), reel=500, approuve=500, typ="Ponction ajout", source="SIM_01")
+        x = self.mois()
+        m = [(y["ref"], y["jour"], y["litres"]) for y in x["SIM_01"]["mouvements"]]
+        self.assertEqual(m, [("FUEL-R", "2026-12-09", -200)])     # l'ajout d'un autre site n'écrit plus rien ici
+        self.assertEqual(x["SIM_01"]["rajouts_retraits_l"], -200)
+        self.assertEqual(x["SIM_02"]["rajouts_retraits_l"], 500)
+        a = K.anomalies("2026-12", D(2027, 1, 5))
+        self.assertEqual([y["ref"] for y in a["lignes"] if y["type"] == K.PONCTION], ["FUEL-A"])
+        self.assertEqual(a["ponctions"], {"ajoutes_l": 500, "retires_l": 200})
+
+    def test_t35_transition_apres_le_30_novembre(self):
+        # BANTAKHO_COUTA : CE 06/12, CK 330,6 ; 200 L le 02/12 et 300 L le 05/12 déclarées en novembre ; camion 1 000 L le 12/12
+        demarrage("KDG_0116", ce=D(2026, 12, 6), ck="330.6", cm="180", posterieur=True)
+        ticket("CT-1", "KDG_0116", "TOTAL_CARD", reel_le=D(2026, 12, 2), reel=200, approuve=200)
+        ticket("CT-2", "KDG_0116", "TOTAL_CARD", reel_le=D(2026, 12, 5), reel=300, approuve=300)
+        ticket("CAM", "KDG_0116", reel_le=D(2026, 12, 12), reel=1000, approuve=1000)
+        x = self.mois()["KDG_0116"]
+        self.assertEqual((x["stock_debut_l"], x["livraisons_l"]), (180, 1000))
+        self.assertEqual({y["ref"]: y["statut"] for y in x["mouvements"]}, {"CT-1": "déclarée en novembre", "CT-2": "déclarée en novembre", "CAM": "confirmé"})
+        self.assertEqual((x["demarrage"]["ce"], round(x["demarrage"]["ck_l"], 1)), ("2026-12-06", 330.6))
+        a = PC.analyse(D(2026, 12, 1), D(2026, 12, 20), au=D(2026, 12, 28))["lignes"][0]
+        self.assertEqual((a["debut"]["jour"], a["debut"]["stock_l"], a["entrees_l"]), ("2026-12-06", 330.6, 1000))
+
+    def test_t34_rien_ne_bouge_apres_gel(self):
+        demarrage()
+        LC.objects.create(mois="2026-11", cle="estimation_conso_mois_l", libelle="Conso", valeur_l=123054)
+        avant = CC.chiffres_ecran("2026-11")
+        ticket("TARD", "SIM_01", reel_le=D(2026, 11, 20), reel=400, approuve=400)
+        self.mois(au=D(2026, 12, 28))
+        self.assertEqual(CC.chiffres_ecran("2026-11"), avant)
+        with self.assertRaises(ValueError):
+            x = LC.objects.get()
+            x.valeur_l = 1
+            x.save()
+        f = Fig.objects.get()
+        f.stock_fin_l = 1
+        with self.assertRaises(ValueError):
+            f.save()
+
+
+class MoteurUniqueTests(Base):
+    """P1-11, T15, T16, T37 : la page entière lit le même calcul."""
+
+    def lignes(self, d1, d2, sites=("SIM_01", "SIM_02", "SIM_03")):
+        rows = [{"site_id": s, "site_name": s, "stock": {}, "periode": {"debut": d1.isoformat(), "fin": d2.isoformat()},
+                 "ravitaillement": {}, "estimation_theorique": {"type_ge": ["X"]}, "analyse_mensuelle": {"jours_mois_n": 31}} for s in sites]
+        self.assertTrue(MU.appliquer(rows, d1, d2))
+        for r in rows:
+            r["analyse_variation"] = S.stock_vs_theoretical(r)
+            r["analyse_mensuelle"] = MU.analyse_mensuelle(r, {"jours_mois_n": 31})
+            r["estimation_stock"] = MU.estimation_stock(r, {})
+        return rows
+
+    def prep(self):
+        demarrage("SIM_01", ce=D(2026, 11, 25), ck=640, cm=540)      # relevé de fin au 09/12
+        demarrage("SIM_02", ce=D(2026, 12, 4), ck=300, cm=300, posterieur=True)   # aucun relevé de fin
+        self.gardien("SIM_01", D(2026, 12, 9), 300)
+
+    def test_t15_meme_variation_partout_et_t37(self):
+        self.prep()
+        d1, d2 = D(2026, 12, 1), D(2026, 12, 9)
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            rows = self.lignes(d1, d2)
+            bloc = PC.analyse(d1, d2)
+            kp = CC.aligner_lignes_finance(table_kpis(rows, d1, d2), d1, d2, {r["site_id"] for r in rows})
+            an = analyse_synthese(rows)
+            v = vue_ensemble(rows, kp, an, d1, d2)
+        # SIM_01 : 520 au 01/12 → 300 : 220 L ; SIM_02 : estimé, 5 jours × 20 = 100 L ; SIM_03 : absent de la clôture
+        self.assertEqual(bloc["totaux"]["conso_l"], 320)
+        ind = {i["cle"]: i for i in v["indicateurs"]}
+        self.assertEqual((ind["conso_variation_l"]["valeur"], ind["conso_variation_l"]["sites"]), (320, 2))
+        self.assertEqual(kp["estimation_conso_mois_l"]["valeur"], 320)
+        self.assertEqual((kp["conso_releves_l"]["valeur"], kp["check_l"]["valeur"]), (320, 0))
+        self.assertNotIn("nb_jours", kp)
+        x = {r["site_id"]: r["analyse_variation"] for r in rows}
+        self.assertEqual((x["SIM_02"]["variation_l"], x["SIM_02"]["delta_l"]), (100, None))     # T37 : estimée, non mesurable
+        self.assertIn("non mesurable", x["SIM_02"]["motif"])
+        self.assertIn("absent de la clôture", x["SIM_03"]["variation_motif"])
+        self.assertIsNone(v["certification"]["certifies"])                                    # analyse : jamais certifiée
+        self.assertEqual((v["perimetre"]["sites"], v["perimetre"]["calcules"], v["perimetre"]["exclus"][0]["sites"]), (3, 2, 1))
+        self.assertEqual({g["cle"]: g["sites"] for g in an["groupes"]}, {"certifies": 1 if abs(220 - 160) <= 50 else 0, "alerte": 1, "sans_theorique": 1,
+                                                                        "non_calculables": 1})
+        # chaque site qui a une borne de départ a sa variation (01/12 → 09/12)
+        self.assertEqual(bloc["compteurs"]["non_calculables"], 0)
+
+    def test_mois_entier_meme_chiffre_que_la_finance(self):
+        self.prep()
+        Dem.objects.filter(site_id="SIM_01").update(conso_finance_l=700)
+        self.gardien("SIM_01", D(2026, 12, 31), 80)
+        self.mois(au=D(2027, 1, 2))
+        d1, d2 = D(2026, 12, 1), D(2026, 12, 31)
+        rows = self.lignes(d1, d2, ("SIM_01",))
+        rows += MU.lignes_hors_tableau(rows, d1, d2)
+        self.assertEqual([r["site_id"] for r in rows], ["SIM_01", "SIM_02"])
+        kp = CC.aligner_lignes_finance(table_kpis(rows, d1, d2), d1, d2)
+        an = analyse_synthese(rows)
+        v = vue_ensemble(rows, kp, an, d1, d2, enregistrer=True)
+        lf = {x.site_id: x for x in L.objects.filter(mois="2026-12")}
+        self.assertEqual(rows[0]["analyse_variation"]["variation_l"], float(lf["SIM_01"].conso_declaree_l))
+        self.assertEqual(kp["stock_initial_l"]["valeur"], 840)                      # stock figé, même hors tableau (T14, T20)
+        self.assertEqual(kp["estimation_stock_fin_prec_l"]["valeur"], 840)
+        self.assertEqual((kp["conso_releves_l"]["valeur"], kp["check_l"]["valeur"]), (kp["estimation_conso_mois_l"]["valeur"], 0))
+        self.assertEqual(rows[0]["analyse_mensuelle"]["conso_n1_l"], 700)
+        from fuel_tracking.services.certification_terrain import compteurs
+
+        self.assertEqual((v["certification"]["certifies"], v["certification"]["sites"]), (compteurs("2026-12")["sites_certifies"], 2))
+        self.assertEqual(v["certification"]["certifies"], next(g["sites"] for g in an["groupes"] if g["cle"] == "certifies"))
+
+    def test_novembre_garde_son_calcul(self):
+        self.prep()
+        rows = [{"site_id": "SIM_01", "periode": {"debut": "2026-11-01", "fin": "2026-11-30"}}]
+        self.assertFalse(MU.appliquer(rows, *MU.periode_des_lignes(rows)))
+        self.assertNotIn("moteur", rows[0])
+
+    def test_panne_des_sources_jamais_un_autre_calcul(self):
+        self.prep()
+        with mock.patch.object(MU, "calcul", side_effect=RuntimeError):
+            rows = self.lignes(D(2026, 12, 1), D(2026, 12, 9), ("SIM_01",))
+        self.assertIsNone(rows[0]["analyse_variation"]["variation_l"])
+        self.assertIn("indisponible", rows[0]["analyse_variation"]["variation_motif"])
+
+
+class ControleTests(Base):
+    def test_types_filtres_et_excel(self):
+        for i in range(1, 5):
+            demarrage(f"SIM_0{i}")
+        Dem.objects.filter(site_id="SIM_01").update(region="KAOLACK", site_name="DAHRA")
+        ticket("T31", "SIM_01", reel_le=D(2026, 12, 10), reel=3020, approuve=3020, av=0.001, ap=20, tech="Awa", h=1)
+        ticket("T32", "SIM_02", reel_le=D(2026, 12, 11), reel=500, approuve=500, av=500, ap=500, h=1)
+        ticket("OK", "SIM_03", reel_le=D(2026, 12, 12), reel=400, approuve=400, av=100, ap=500, h=1)
+        ticket("FUTUR", "SIM_03", reel_le=D(2027, 6, 14), reel=100, approuve=100)
+        Obs.objects.create(source_type="ENOC_TERRAIN", source_event_id="REL:9", site_id="SIM_03", observation_datetime=dt(D(2027, 6, 14)),
+                           level_raw="10 L", level_liters=10, source_reference="ENOC REL-9")
+        with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 4)):
+            r = K.liste("2026-12", limite=100)
+            n = {x["type"]: x["nombre"] for x in r["par_type"]}
+            self.assertEqual((n[K.REFUSE], n[K.COMPTEUR], n[K.FUTUR]), (2, 3, 2))
+            self.assertGreaterEqual(n[K.MUET], 1)                      # SIM_04 : aucune donnée
+            m = {x["ref"]: x for x in r["lignes"] if x["type"] == K.REFUSE}
+            self.assertIn("incohérent (écart −3 000 L)", m["T31"]["motif"])
+            self.assertIn("identiques", m["T32"]["motif"])
+            self.assertTrue(m["T31"]["compte"])                         # la quantité reste une entrée
+            self.assertEqual({x["site_id"] for x in K.liste("2026-12", region="KAOLACK")["lignes"]}, {"SIM_01"})
+            self.assertEqual(K.liste("2026-12", technicien="Awa", typ=K.REFUSE)["total"], 1)
+            c, _ = admin()
+            rep = c.get("/api/fuel-tracking/chaine-comptable/controle-enoc/?mois=2026-12&fichier=xlsx")
+            self.assertEqual((rep.status_code, rep.content[:2]), (200, b"PK"))
+            self.assertEqual(c.get("/api/fuel-tracking/chaine-comptable/controle-enoc/?mois=2026-12&type=X").status_code, 400)
+            self.assertEqual(c.get("/api/fuel-tracking/chaine-comptable/controle-enoc/?mois=abc").status_code, 400)
+
+    def test_enoc_injoignable_est_dit(self):
+        demarrage()
+        with mock.patch.object(K, "_gardiens_futurs", side_effect=RuntimeError):
+            self.assertTrue(K.anomalies("2026-12", D(2027, 1, 4))["avertissements"])
+
+
+class VolsNovembreTests(Base):
+    def setUp(self):
+        super().setUp()
+        for s in ("SIM_01", "SIM_02"):
+            Site.objects.create(site_id=s, name=s)
+            demarrage(s)
+        for i, (c, v) in enumerate((("ecart_theorique_l", 2000), ("vol_probable_l", 130))):
+            LC.objects.create(mois="2026-11", cle=c, libelle=c, valeur_l=v, ordre=i)
+        base = {"status": "submitted", "submitted_by_name": "Energy Desk", "submitted_at": datetime(2026, 12, 24)}
+        DP.importer([{"code": "VOL-1", "type": "vol", "site_id": "SIM_01", "quantity_liters": 130, "detection_date": "2026-12-06",
+                      "import_file": FICHIER_VOL, **base},
+                     {"code": "PER-1", "type": "perte_ecart", "nature": "ecart_stock", "site_id": "SIM_02", "quantity_liters": 1920,
+                      "import_file": FICHIER_ECART, **base}])
+
+    def test_t38_t39_liste_validation_et_regularisation(self):
+        c, u = admin()
+        r = c.get("/api/fuel-tracking/chaine-comptable/declarations/?mois=2026-11").json()
+        f = {x["famille"]: x for x in r["familles"]}
+        self.assertEqual((f["VOL"]["litres"], f["VOL"]["ecart_l"]), (130, 0))
+        self.assertEqual((f["ECART"]["litres"], f["ECART"]["cloture_excel_l"], f["ECART"]["ecart_l"]), (1920, 2000, 80))   # écart affiché
+        x = next(y for y in r["lignes"] if y["code"] == "VOL-1")
+        self.assertEqual((x["saisi_par"], x["valide_par"], x["detecte_le"], x["statut_libelle"], x["decidable"]),
+                         ("Energy Desk", None, "2026-12-06", "à instruire", True))
+        self.assertEqual(DC.liste("2026-12")["total"], 0)
+        # non validé : ni perte de décembre, ni régularisation
+        a = self.mois()["SIM_01"]
+        self.assertEqual((a["pertes_l"], a["pertes_regularisees_l"]), (0, 0))
+        rep = c.post(f"/api/fuel-tracking/stock/mouvements/{x['id']}/valider/", {"reason": "vol confirmé", "motif": "vol confirmé"}, format="json")
+        self.assertEqual(rep.status_code, 200, rep.content)
+        b = self.mois()["SIM_01"]
+        self.assertEqual((b["pertes_l"], b["pertes_regularisees_l"]), (0, 130))           # régularisé, jamais une perte de décembre
+        self.assertLess(abs(b["bouclage_l"]), 0.01)
+        self.assertTrue(DC.liste("2026-11")["lignes"][0]["valide_par"] or DC.liste("2026-11")["lignes"][1]["valide_par"])
+        e = self.mois()["SIM_02"]
+        self.assertEqual(e["ecart_inventaire_l"], 0)                                       # déjà dans la clôture de novembre
+
+    def test_lignes_de_novembre_verrouillees(self):
+        LC.objects.create(mois="2026-11", cle="estimation_conso_mois_l", libelle="x", valeur_l=123054, ordre=2)
+        kp = {k: {"libelle": k, "valeur": 88006} for k in ("estimation_conso_mois_l", "estimation_stock_fin_l", "ecart_theorique_l", "vol_probable_l", "nb_jours")}
+        r = CC.aligner_lignes_finance(kp, D(2026, 11, 1), D(2026, 11, 30))
+        self.assertEqual((r["estimation_conso_mois_l"]["valeur"], r["ecart_theorique_l"]["valeur"], r["vol_probable_l"]["valeur"]), (123054, 2000, 130))
+        self.assertNotIn("nb_jours", r)
+        t = {x["cle"]: x for x in r["_calcul_enertrack"]["lignes"]}
+        self.assertEqual((t["estimation_conso_mois_l"]["calcul_l"], t["estimation_conso_mois_l"]["cloture_l"]), (88006, 123054))
+
+
+@override_settings(FUEL_FINANCE_DESTINATAIRES=[], EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+class EnvoiTests(TestCase):
+    def test_bouton_controles_et_export(self):
+        demarrage(ce=D(2026, 11, 30), ck=600, cm=600)
+        Dem.objects.update(conso_finance_l=700)
+        with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 2)):
+            self.assertIn("lignes Finance pas encore calculées", CL.envoi_autorise("2026-12")[1])
+        _, u = admin()
+        with Sources({"SIM_01": [rel(D(2026, 12, 31), 380)]}, {"SIM_01": [liv(D(2026, 12, 10))]}):
+            CC.calculer_mois("2026-12", au=D(2027, 1, 5))
+            with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 5)):
+                self.assertEqual(len(CL.envoi_autorise("2026-12")[1]), 1)                 # encore J+5
+            with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 6)):
+                self.assertEqual(CL.envoi_autorise("2026-12"), (True, []))
+                self.assertFalse(CL.envoi_autorise("2026-11")[0])
+                with self.assertRaises(CL.ClotureRefusee):
+                    CL.envoyer("2026-11", u)
+            e = envoyer("2026-12", u, D(2027, 1, 6))
+        ch = e["envoi"]["chiffres"]
+        self.assertEqual((ch["estimation_stock_fin_prec_l"]["valeur"], ch["estimation_livraison_l"]["valeur"], ch["estimation_conso_mois_l"]["valeur"],
+                          ch["estimation_stock_fin_l"]["valeur"], ch["estimation_conso_prec_l"]["valeur"]), (600, 400, 620, 380, 700))
+        self.assertNotIn("nb_jours", ch)
+        from openpyxl import load_workbook
+        from fuel_tracking.models import ClotureCarburantMois as C
+
+        wb = load_workbook(BytesIO(CL.fichier_finance(C.objects.get())[1]))
+        self.assertIn("Mouvements", wb.sheetnames)
+        tetes = [c.value for c in wb["Export Finance par site"][1]]
+        for t in ("Statut du stock au dernier jour", "Confiance", "Verdict des bilans mesurés", "Écart d'inventaire (L)", "Livraison non confirmée"):
+            self.assertIn(t, tetes)
+        self.assertNotIn("Nbre de jour Mois actuel", [r[0].value for r in wb["Finance"].iter_rows()])
+
+    def test_decembre_propose_en_mois_entier_des_le_1er_janvier(self):
+        demarrage()
+        c, _ = admin()
+        with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 1)):
+            p = c.get("/api/fuel-tracking/consommations/periodes/").json()["periodes"]
+        self.assertIn(("2026-12-01", "2026-12-31"), {(x["debut"], x["fin"]) for x in p})
+
+
+class CommandesTests(Base):
+    def test_expliquer_et_verifier(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        demarrage("SIM_01")
+        ticket("FUEL-261225-TK", "SIM_01", "PONCTION", valide=D(2026, 12, 25), approuve=100, typ="Ponction retrait", statut="validated")
+        ticket("AJOUT", "SIM_09", "PONCTION", reel_le=D(2026, 12, 12), reel=500, approuve=500, typ="Ponction ajout", source="SIM_01")
+        self.mois(au=D(2026, 12, 28))
+        out = StringIO()
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            call_command("expliquer_mouvements", "SIM_01", "ABSENT", "--mois", "2026-12", stdout=out)
+        t = out.getvalue()
+        self.assertIn("FUEL-261225-TK", t)
+        self.assertIn("AJOUT", t)
+        self.assertIn("ABSENT : site absent", t)
+        out = StringIO()
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            try:
+                call_command("verifier_corrections_decembre", stdout=out)
+            except SystemExit:
+                pass
+        t = out.getvalue()
+        for i in range(1, 16):
+            self.assertIn(f"P1-{i} ", t)
+        self.assertNotIn("Traceback", t)
+        self.assertNotIn("interrompu", t)
+
+
+class EcransTests(Base):
+    def test_detail_par_site_et_sources(self):
+        demarrage("SIM_01")
+        demarrage("SIM_02")
+        ticket("FUEL-R", "SIM_01", "PONCTION", reel_le=D(2026, 12, 9), reel=-200, approuve=200, typ="Ponction retrait")
+        self.mois()
+        c, _ = admin()
+        u = "/api/fuel-tracking/chaine-comptable/?mois=2026-12&lignes=sites"
+        r = c.get(u + "&filtre=mouvements").json()
+        self.assertEqual((r["total"], r["lignes"][0]["mouvements"][0]["ref"], r["filtres"]["mouvements"]), (1, "FUEL-R", 1))
+        self.assertEqual(c.get(u + "&q=sim_02").json()["lignes"][0]["site_id"], "SIM_02")
+        self.assertEqual(len(c.get(u + "&limite=1").json()["lignes"]), 1)
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            s = c.get("/api/fuel-tracking/sources/").json()["closing"]
+        self.assertTrue(s["mois"]["2026-11"])
+        self.assertNotIn("2026-11", s["manquants"])
+
+    def test_relance_excel(self):
+        demarrage()
+        c, _ = admin()
+        r = c.get("/api/fuel-tracking/chaine-comptable/relances/?mois=2026-12&etape=j-3&fichier=xlsx")
+        self.assertEqual((r.status_code, r.content[:2]), (200, b"PK"))

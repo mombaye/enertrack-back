@@ -11,6 +11,7 @@ typologie_energie, statut_bilan, statut_certification, source_stock, source_runt
 from __future__ import annotations
 
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -94,7 +95,25 @@ class ConsommationsPeriodesView(APIView):
 
     def get(self, request):
         dflt = previous_month_period()   # mois N-1 (16/12/2026)
-        return Response({"periodes": available_periods(50), "defaut": {"debut": dflt[0].isoformat(), "fin": dflt[1].isoformat()} if dflt else None})
+        periodes = available_periods(50)
+        # P1-7 : les mois de la chaîne comptable sont toujours proposés en mois entier (décembre dès le 01/01), même sans ancien bilan
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services.chaines_stock import dernier_jour
+
+        try:
+            pm, m = CC.mois_demarrage(), timezone.localdate()     # mois clôturé importé compris
+            a, b = (int(x) for x in pm.split("-")) if pm else (None, None)
+            deja = {(x["debut"], x["fin"]) for x in periodes}
+            while a and dernier_jour(a, b) < m:
+                d, f = dernier_jour(a, b).replace(day=1), dernier_jour(a, b)
+                if (d.isoformat(), f.isoformat()) not in deja:
+                    periodes.append({"debut": d.isoformat(), "fin": f.isoformat(), "sites": 0, "calculables": 0, "certifiables": 0,
+                                     "libelle": f"{d:%d/%m/%Y} 00:00:00 → {f:%d/%m/%Y} 23:59:59"})
+                a, b = (a, b + 1) if b < 12 else (a + 1, 1)
+            periodes.sort(key=lambda x: (x["fin"], x["debut"]), reverse=True)
+        except Exception:  # noqa: BLE001 — chaîne absente : anciennes périodes seules
+            pass
+        return Response({"periodes": periodes, "defaut": {"debut": dflt[0].isoformat(), "fin": dflt[1].isoformat()} if dflt else None})
 
 
 class ConsommationsExportView(APIView):
@@ -237,7 +256,7 @@ def _cached_totals(d_from, d_to, p, rows):
         vchaine = None
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), vchaine],
                      default=str)
-    key = "fuel-conso-totaux-v35:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v36:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -254,18 +273,22 @@ def _cached_totals(d_from, d_to, p, rows):
 
         # « Nbre de site » de l'en-tête = toujours le nombre de sites du fichier Base GE en vigueur (08/12/2026) ; le tableau ne change pas
         ref = latest_site_count()
-        kp, an = table_kpis(full, d_from, d_to, ref), analyse_synthese(full)
+        sans_filtre = not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end",
+                                                                                              CF.PARAM, "colonne", "tri", "seuil",
+                                                                                              "seuil_target", "seuil_mensuel")}
+        from fuel_tracking.services.moteur_unique import lignes_hors_tableau
+
+        tous = full + lignes_hors_tableau(full, d_from, d_to) if sans_filtre else full
+        kp, an = table_kpis(tous, d_from, d_to, ref), analyse_synthese(tous)
         from fuel_tracking.services.chaine_comptable import aligner_lignes_finance
         from fuel_tracking.services.vue_ensemble import vue_ensemble
 
         # historique des 6 indicateurs : mémorisé seulement pour un mois entier affiché SANS filtre
-        sans_filtre = not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end",
-                                                                                              CF.PARAM, "colonne", "tri")}
         # addendum v1.2.1 § 15.5 : un seul chiffre de stock et de conso, celui de la chaîne comptable (même que l'export Finance)
         kp = aligner_lignes_finance(kp, d_from, d_to, None if sans_filtre else {str(r.get("site_id") or "").upper() for r in full})
         mois_entier = d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month
         out = (S.totals(full, enriched=True), {**kp, "_analyse": an,
-                                               "_vue": vue_ensemble(full, kp, an, d_from, d_to, enregistrer=sans_filtre and mois_entier)})
+                                               "_vue": vue_ensemble(tous, kp, an, d_from, d_to, enregistrer=sans_filtre and mois_entier)})
     except Exception:  # noqa: BLE001 — jamais bloquant : le tableau s'affiche sans la ligne de totaux
         import logging
 
@@ -293,7 +316,7 @@ def _cached_index(d_from, d_to, p, rows):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-colonnes-v30:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-colonnes-v31:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -481,7 +504,7 @@ class BilanMoisView(APIView):
         if d_from is None:
             return Response({"detail": "Aucun bilan de stock calculé : lancez le calcul des bilans.", "calcule": False}, status=200)
         q = {"date_debut": d_from.isoformat(), "date_fin": d_to.isoformat()}
-        key = "fuel-bilan-mois-v1:" + hashlib.sha1(json.dumps([str(d_from), str(d_to), _data_version()]).encode()).hexdigest()
+        key = "fuel-bilan-mois-v2:" + hashlib.sha1(json.dumps([str(d_from), str(d_to), _data_version()]).encode()).hexdigest()
         try:
             hit = cache.get(key)
         except Exception:  # noqa: BLE001

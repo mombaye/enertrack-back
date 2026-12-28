@@ -28,6 +28,30 @@ LIGNES_FINANCE = [
     ("estimation_stock_fin_prec_l", "Estimation Stock fin du mois précédent"),
     ("estimation_livraison_l", "Estimation Livraison Fuel du mois"),
 ]
+# Mois de la chaîne comptable (P1-2, P1-8) : plus de « base de projection » ; écart d'inventaire, vols et régularisations à part.
+LIGNES_CHAINE = [
+    ("estimation_stock_fin_prec_l", "Stock au 1er jour, figé (stock fin du mois précédent)"),
+    ("estimation_livraison_l", "Livraisons Fuel du mois"),
+    ("rajouts_retraits_l", "Rajouts et retraits du mois"),
+    ("regularisation_livraisons_l", "Régularisation des livraisons du mois précédent"),
+    ("pertes_l", "Vols et vidanges qualifiés du mois"),
+    ("pertes_regularisees_l", "Pertes régularisées du mois précédent"),
+    ("ecart_theorique_l", "Écart d'inventaire"),
+    ("estimation_conso_mois_l", "Conso Fuel du mois Sites ESCO (Litres)"),
+    ("regularisation_cloture_l", "dont régularisation clôture du mois précédent"),
+    ("estimation_stock_fin_l", "Stock fin de mois"),
+    ("estimation_conso_prec_l", "Conso Fuel du mois précédent Sites ESCO (Litres)"),
+    ("vol_probable_l", "Probable quantité volée (investigations à mener)"),
+]
+
+
+def lignes_du_mois(mois: str) -> list[tuple[str, str]]:
+    from fuel_tracking.services import chaine_comptable as CC
+
+    pm = CC.premier_mois()
+    return LIGNES_CHAINE if pm and mois >= pm else LIGNES_FINANCE
+
+
 # Ce que le mois envoyé (M-1) doit retrouver dans le tableau du mois : clé envoyée → clé « mois précédent » d'aujourd'hui.
 CONTINUITE = [("estimation_conso_mois_l", "estimation_conso_prec_l", "Conso du mois précédent"),
               ("estimation_stock_fin_l", "estimation_stock_fin_prec_l", "Stock fin du mois précédent")]
@@ -109,7 +133,7 @@ def donnees_ecran(d0: date, d1: date) -> dict:
         cert = ((r.get("analyse_variation") or {}).get("certification") or {})
         sites.append({"site_id": r.get("site_id"), "site_name": r.get("site_name"), "zone": r.get("zone"),
                       "stock_fin_l": (r.get("stock_final_sources") or {}).get("retenue_l"),
-                      "variation_l": (r.get("stock") or {}).get("variation_l"),
+                      "variation_l": ((r.get("analyse_variation") or {}) if r.get("moteur") else (r.get("stock") or {})).get("variation_l"),
                       "certification": cert.get("statut"), "valeur_certifiee_l": (r.get("certification") or {}).get("valeur_l")})
     nc = ((vue.get("certification") or {}).get("non_certifies") or {}).get("total")
     return {"chiffres": chiffres, "sites": sites, "sites_non_traites": nc, "vue": vue}
@@ -139,7 +163,9 @@ def etat(mois: str, user=None) -> dict:
     bornes(mois)
     c = C.objects.select_related("envoye_par", "export_erp_par").filter(mois=mois).first()
     prix = prix_litre()
+    autorise, blocages = envoi_autorise(mois, c)
     return {
+        "envoi_autorise": autorise, "blocages_envoi": blocages,
         "mois": mois, "gele": c is not None, "peut_envoyer": peut_envoyer(user),
         "jours_gel": jours_gel(), "date_gel_finance": date_gel_finance(mois),
         "envoi_possible_le": date_gel_finance(mois) + timedelta(days=1),
@@ -150,6 +176,35 @@ def etat(mois: str, user=None) -> dict:
             "nb_destinataires": c.nb_destinataires, "chiffres": c.chiffres},
         "export_erp": None if c is None or c.export_erp_le is None else {"par": _nom(c.export_erp_par), "le": c.export_erp_le, "nb": c.export_erp_nb},
     }
+
+
+def envoi_autorise(mois: str, c=None) -> tuple[bool, list[str]]:
+    """P1-7 : bouton « Envoyer à la Finance » actif seulement sur un mois terminé, après J+5, les 3 contrôles passés."""
+    from fuel_tracking.services import chaine_comptable as CC
+
+    if c is not None:
+        return False, ["mois déjà envoyé et figé"]
+    motifs = []
+    dem = CC.mois_demarrage()
+    if dem and mois <= dem:
+        return False, ["mois clôturé dans l'Excel et déjà reçu par la Finance"]
+    gel = date_gel_finance(mois)
+    if gel >= timezone.localdate():
+        motifs.append(f"envoi possible à partir du {gel + timedelta(days=1):%d/%m/%Y} (après J+{jours_gel()})")
+    if CC.premier_mois() and mois >= CC.premier_mois():
+        ok, motif = CC.mois_calculable(mois)
+        if not ok:
+            motifs.append(motif)
+        else:
+            r = CC.resume(mois)
+            k = r["controles"]
+            if not r["lignes"]:
+                motifs.append("lignes Finance pas encore calculées")
+            for cle, lib in (("bouclage_ligne", "bouclage des lignes"), ("continuite", "continuité avec le stock figé"), ("cumul", "cumul depuis le démarrage"),
+                             ("commentaires_manquants", "commentaires de régularisation manquants")):
+                if not k[cle]["ok"]:
+                    motifs.append(f"{lib} : " + (f"{k[cle]['ecart_l']} L" if cle == "cumul" else f"{k[cle]['nb']} site(s)"))
+    return not motifs, motifs
 
 
 # ─── Envoi à la Finance ────────────────────────────────────────────────────
@@ -166,6 +221,10 @@ def envoyer(mois: str, user, justification: str = "") -> dict:
     if gel >= timezone.localdate():
         raise ClotureRefusee(f"Envoi à la Finance après J+{jours_gel()} : possible à partir du "
                              f"{gel + timedelta(days=1):%d/%m/%Y} (relevés jusqu'au {gel:%d/%m/%Y} attendus).")
+    from fuel_tracking.services import chaine_comptable as CC
+
+    if CC.mois_demarrage() and mois <= CC.mois_demarrage():
+        raise ClotureRefusee("Ce mois est clôturé dans l'Excel et déjà reçu par la Finance : ses chiffres sont verrouillés.", 409)
     if C.objects.filter(mois=mois).exists():
         raise ClotureRefusee("Ce mois a déjà été envoyé à la Finance : il est gelé.", 409)
     chaine = _chaine_finale(mois)
@@ -184,8 +243,6 @@ def envoyer(mois: str, user, justification: str = "") -> dict:
         c = C.objects.create(mois=mois, envoye_par=user, chiffres=d["chiffres"], sites=d["sites"], sites_non_traites=d["sites_non_traites"],
                              justification=justification, ecarts_m1=ecarts, prix_litre=prix)
         if chaine is not None:
-            from fuel_tracking.services import chaine_comptable as CC
-
             CC.figer(mois, user)   # R1 : SF_c(N) figé, lignes et bornes des bilans figées
     _envoyer_mail(c)
     return etat(mois, user)
@@ -219,14 +276,28 @@ def _chiffres_chaine(chiffres: dict, r: dict) -> None:
     from fuel_tracking.models import LigneFinanceSite as L
 
     t = r["totaux"]
-    lib = lambda k: (chiffres.get(k) or {}).get("libelle") or dict(LIGNES_FINANCE).get(k)  # noqa: E731
+    from fuel_tracking.services import chaine_comptable as CC
+
+    lib = lambda k: dict(LIGNES_CHAINE).get(k) or dict(LIGNES_FINANCE).get(k)  # noqa: E731
+    chiffres.pop("nb_jours", None)
     for k, v, src in (("estimation_conso_mois_l", t["conso_declaree_l"], "chaîne comptable (addendum v1.2.1)"),
                       ("estimation_stock_fin_l", t["stock_fin_l"], "SF_c(N)"),
                       ("estimation_stock_fin_prec_l", t["stock_debut_l"], "SF_c(N−1) figé"),
-                      ("estimation_livraison_l", t["livraisons_l"], "livraisons datées du mois (R2)")):
+                      ("estimation_livraison_l", t["livraisons_l"], "livraisons datées du mois (R2)"),
+                      ("rajouts_retraits_l", t["rajouts_retraits_l"], "ponctions datées du mois (R2)"),
+                      ("regularisation_livraisons_l", t["regularisation_livraisons_l"], "régularisation (R6)"),
+                      ("pertes_l", t["pertes_l"], "pertes validées, datées du mois"),
+                      ("pertes_regularisees_l", t["pertes_regularisees_l"], "pertes du mois précédent validées après son gel (R6)"),
+                      ("regularisation_cloture_l", t["regularisation_cloture_l"], "comprise dans la conso du mois (§ 4.7)"),
+                      ("ecart_theorique_l", t["ecart_inventaire_l"], "écarts d'inventaire du mois (P1-8)"),
+                      ("vol_probable_l", CC.vols_a_instruire(r["mois"])["litres"], "vols et vidanges déclarés, non validés (P1-8)")):
         chiffres[k] = {"libelle": lib(k), "valeur": v, "source": src}
     prec = L.objects.filter(mois=mois_precedent(r["mois"]))
-    if prec.exists():
+    if mois_precedent(r["mois"]) == CC.mois_demarrage():   # conso de novembre reçue par la Finance, verrouillée
+        d_ = CC.chiffres_ecran(CC.mois_demarrage())
+        chiffres["estimation_conso_prec_l"] = {"libelle": lib("estimation_conso_prec_l"), "source": "clôture reçue par la Finance",
+                                               "valeur": d_ and d_["conso_declaree_l"]}
+    elif prec.exists():
         chiffres["estimation_conso_prec_l"] = {"libelle": lib("estimation_conso_prec_l"), "source": "chaîne comptable N−1",
                                                "valeur": round(sum(float(v or 0) for v in prec.values_list("conso_declaree_l", flat=True)), 1)}
     chiffres["chaine_comptable"] = {"libelle": "Chaîne comptable", "valeur": None, "totaux": t,
@@ -246,7 +317,7 @@ def _envoyer_mail(c) -> None:
     nom, contenu = fichier_finance(c)
     d0, _ = bornes(c.mois)
     corps = [f"Bonjour,", "", f"Chiffres carburant de {d0:%m/%Y} envoyés depuis EnerTrack par {_nom(c.envoye_par) or 'n.d.'}.", ""]
-    for k, lib in LIGNES_FINANCE:
+    for k, lib in lignes_du_mois(c.mois):
         v = (c.chiffres.get(k) or {}).get("valeur")
         corps.append(f"- {lib} : {'n.d.' if v is None else f'{v:,.0f}'.replace(',', ' ')}")
     if c.sites_non_traites:
@@ -296,7 +367,7 @@ def fichier_finance(c) -> tuple[str, bytes]:
     ws = wb.active
     ws.title = "Finance"
     _feuille(ws, entete, ["Ligne du tableau Finance", "Litres"],
-             [[lib, (c.chiffres.get(k) or {}).get("valeur")] for k, lib in LIGNES_FINANCE])
+             [[lib, (c.chiffres.get(k) or {}).get("valeur")] for k, lib in lignes_du_mois(c.mois)])
     ws.append([])
     ws.append(["Envoyé le", timezone.localtime(c.envoye_le).strftime("%d/%m/%Y %H:%M") if c.envoye_le else None])
     ws.append(["Envoyé par", _nom(c.envoye_par)])
@@ -316,8 +387,10 @@ COLONNES_FINANCE = [  # § 8.1 : une ligne par site et par mois
     ("livraisons_l", "Livraisons du mois civil (L)"), ("rajouts_retraits_l", "Rajouts / retraits (L)"),
     ("pertes_l", "Vols / vidanges qualifiés (L)"), ("conso_courante_l", "Conso courante (L)"),
     ("regularisation_cloture_l", "Régularisation clôture N−1 (L)"), ("pertes_regularisees_l", "Pertes régularisées N−1 (L)"),
+    ("regularisation_livraisons_l", "Régularisation des livraisons N−1 (L)"), ("ecart_inventaire_l", "Écart d'inventaire (L)"),
     ("reclassement_l", "Reclassement (L)"), ("conso_declaree_l", "Conso déclarée (L)"), ("stock_fin_l", "Stock au dernier jour (L)"),
     ("libelle_statut", "Statut du stock au dernier jour"), ("confiance", "Confiance"), ("verdicts", "Verdict des bilans mesurés"),
+    ("livraison_non_confirmee", "Livraison non confirmée"), ("alertes", "Alertes"),
     ("pertes_sites_solaires_l", "Pertes sites pur solaire (L)"), ("bouclage_l", "Bouclage (L)"),
     ("commentaire_regularisation", "Commentaire de régularisation"), ("phrase", "Calcul du stock au dernier jour"),
 ]
@@ -327,6 +400,10 @@ def _cellule(x: dict, k: str):
     v = x.get(k)
     if k == "verdicts":
         return " ; ".join(f"{b['debut']} → {b['fin'] or 'ouvert'} : {b['statut']}" for b in (v or [])) or None
+    if k == "livraison_non_confirmee":
+        return "oui" if v else None
+    if k == "alertes":
+        return " ; ".join(str(a) for a in (v or [])) or None
     return v
 
 
@@ -347,6 +424,9 @@ def _feuilles_chaine(wb, entete, mois: str) -> None:
              [[x["site_id"], p.get("mesure_l"), p.get("estime_l"), p.get("regularisation_l"), p.get("reclassement_l"),
                p.get("conso_declaree_l"), " ; ".join(f"{b['debut']} → {b['fin']} ({b['statut']}) : {b['part_l']} L" for b in p.get("bilans", []))]
               for x in lignes for p in [x.get("passage") or {}]])
+    _feuille(wb.create_sheet("Mouvements"), entete, ["Site", "N° de demande ENOC", "Date", "Nature", "Litres", "Statut"],
+             [[x["site_id"], m.get("ref"), m.get("jour"), m.get("nature"), m.get("litres"), m.get("statut")]
+              for x in lignes for m in (x.get("mouvements") or [])])
     k = r["controles"]
     ws = wb.create_sheet("Contrôles")
     _feuille(ws, entete, ["Contrôle (§ 8.3)", "Résultat", "Détail"], [

@@ -2300,6 +2300,8 @@ class DemarrageChaineStock(models.Model):
         max_digits=12, decimal_places=3, default=0,
         help_text="Livraisons du 1er du mois suivant à CE, déjà déclarées dans le mois : à ne pas recompter.")
     etat_fiabilisation = models.CharField(max_length=64, blank=True, default="")
+    conso_finance_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True,
+                                          help_text="FB : conso du mois reçue par la Finance (figée).")
     sans_cuve = models.BooleanField(default=False)
     fichier = models.CharField(max_length=255, blank=True, default="")
     fichier_sha256 = models.CharField(max_length=64, blank=True, default="")
@@ -2312,6 +2314,32 @@ class DemarrageChaineStock(models.Model):
 
     def __str__(self):
         return f"Démarrage {self.site_id} ({self.mois_cloture}) : {self.stock_releve_l} L le {self.date_releve}"
+
+
+class LigneFinanceCloture(models.Model):
+    """Ligne Finance d'un mois clôturé dans l'Excel et reçu par la Finance (P1-1, demande du 28/12/2026) : le Closing fait foi.
+    Verrouillée : une valeur enregistrée n'est jamais modifiée ; le calcul EnerTrack du même mois s'affiche à part."""
+
+    mois = models.CharField(max_length=7, db_index=True, help_text="AAAA-MM")
+    cle = models.CharField(max_length=48)
+    libelle = models.CharField(max_length=255)
+    valeur_l = models.DecimalField(max_digits=14, decimal_places=3)
+    source = models.CharField(max_length=255, blank=True, default="")
+    ordre = models.PositiveSmallIntegerField(default=0)
+    importe_par = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    importe_le = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["mois", "ordre"]
+        constraints = [models.UniqueConstraint(fields=["mois", "cle"], name="uniq_ligne_finance_cloture_mois_cle")]
+
+    def save(self, *args, **kwargs):
+        if self.pk and not self._state.adding:
+            raise ValueError(f"Ligne Finance {self.cle} de {self.mois} : mois clôturé, non modifiable.")
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.mois} {self.libelle} : {self.valeur_l} L"
 
 
 class StockComptableFige(models.Model):
@@ -2368,7 +2396,10 @@ class BilanTerrain(models.Model):
     fin_source = models.CharField(max_length=24, blank=True, default="")
     fin_ref = models.CharField(max_length=128, blank=True, default="")
     reserve_conversion = models.BooleanField(default=False)
-    statut = models.CharField(max_length=24, help_text="CERTIFIE, CERTIFIE_ECART_QUALIFIE, A_QUALIFIER, NON_CALCULABLE, PERIODE_OUVERTE")
+    debut_non_certifiable = models.CharField(max_length=40, blank=True, default="", help_text="Borne estimée ou livraison non confirmée (P1-10).")
+    fin_non_certifiable = models.CharField(max_length=40, blank=True, default="")
+    motif = models.CharField(max_length=255, blank=True, default="", help_text="Motif du statut (non certifiable, non calculable).")
+    statut = models.CharField(max_length=24, help_text="CERTIFIE, CERTIFIE_ECART_QUALIFIE, A_QUALIFIER, NON_CERTIFIABLE, NON_CALCULABLE, PERIODE_OUVERTE")
     entrees_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
     pertes_qualifiees_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
     variation_brute_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
@@ -2427,6 +2458,10 @@ class LigneFinanceSite(models.Model):
     conso_courante_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
     regularisation_cloture_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
     reclassement_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    regularisation_livraisons_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True,
+                                                      help_text="Livraisons d'un mois gelé confirmées, corrigées ou saisies après l'envoi (P1-5).")
+    ecart_inventaire_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True,
+                                             help_text="Stock qui n'existait que dans les comptes : ni conso ni perte (P1-8).")
     conso_declaree_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
     stock_fin_l = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
     statut_stock = models.CharField(max_length=20, blank=True, default="")

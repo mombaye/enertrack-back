@@ -5,9 +5,12 @@ Le calcul lui-même est dans `chaines_stock` (fonctions pures, testées sur T1�
   - bornes terrain admises (§ 2) : relevés de terrain ENOC, relevés de gardiennage (ENOC « relevé de gardien », fichiers
     Loliforce / SCSS), tickets de refueling ENOC (niveau après, sinon niveau avant + quantité approuvée ; vide ≠ 0).
     Ni le fichier Excel ni le Fuel Sensor FMS ne sont admis ;
-  - flux datés au jour près (R2) : livraisons ENOC clôturées (date comptable, sinon réelle ; quantité intégrée), tickets
-    validés non clôturés (option G, quantité approuvée, date de validation), ponctions (rajout / retrait), vols et vidanges ENOC.
-    Un vol / une vidange ne compte que validé(e) (statut ENOC validé ou clôturé) : c'est la « perte qualifiée » ;
+  - flux datés au jour près (R2), chacun rattaché à SA demande ENOC (P1-13) : livraisons et ponctions terminées (quantité et
+    date de réalisation) ; demandes validées non clôturées depuis 15 jours au plus au gel (quantité approuvée, « livraison non
+    confirmée », P1-5). Ponction ajout = entrée sur le site demandeur, ponction retrait = sortie sur le site demandeur : une
+    demande ne crée jamais de sortie sur un autre site. Sans n° de demande : non compté, onglet Contrôle ;
+  - vols, vidanges et écarts d'inventaire : déclarations ENOC. Un vol / une vidange ne compte que validé(e) par le Fuel Manager
+    ou l'Energy Desk Manager local (« perte qualifiée ») ; un écart d'inventaire corrige le stock de départ (P1-8) ;
   - conso théorique journalière th(d) = heures GE × CPH (moteur CPH, jour par jour ; jour non calculé = absent, jamais 0) ;
   - capacité de cuve (référentiel site, à défaut Base cuves) ;
 * enregistrer les bilans terrain (chaînés) et les lignes Finance du mois (provisoires, puis figées à l'envoi) ;
@@ -28,7 +31,9 @@ from fuel_tracking.services import chaines_stock as cs
 
 logger = logging.getLogger(__name__)
 
-MOVE_NATURE = {"TRANSFERT_INTERSITE_ENTRANT": cs.RAJOUT, "TRANSFERT_INTERSITE_SORTANT": cs.RETRAIT, "THEFT": cs.VOL, "DRAIN": cs.VIDANGE}
+MOVE_NATURE = {"THEFT": cs.VOL, "DRAIN": cs.VIDANGE}
+TICKET_TERMINE = {"done", "closed", "completed", "termine", "terminé", "terminee", "terminée"}
+TICKET_VALIDE = {"validated", "approved", "valide", "validé", "validee", "validée", "approuve", "approuvé"}
 PERTE_QUALIFIEE = {"validated", "done", "closed", "valide", "validé", "validee", "validée", "termine", "terminé", "terminee", "terminée"}
 
 
@@ -97,8 +102,63 @@ def _jours(d0: date, d1: date) -> list[date]:
     return [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)]
 
 
-def _donnees_terrain(sites: set[str], d0: date, d1: date) -> dict[str, list[cs.Donnee]]:
+def age_max_ticket() -> int:
+    """P1-5 : âge maximal, à la date de gel, d'un ticket validé non clôturé (réglage FUEL_ENOC_VALIDEES_AGE_MAX_J, 15 jours)."""
+    from django.conf import settings
+
+    try:
+        return max(0, int(getattr(settings, "FUEL_ENOC_VALIDEES_AGE_MAX_J", cs.TICKET_VALIDE_AGE_MAX_J)))
+    except (TypeError, ValueError):
+        return cs.TICKET_VALIDE_AGE_MAX_J
+
+
+CHAMPS_TICKET = ("site_id_resolved", "enoc_reference", "enoc_request_id", "actual_operation_at", "accounting_at", "approved_at", "requested_at",
+                 "actual_quantity_l", "approved_quantity_l", "integrated_quantity_l", "integration_status", "non_integration_cause",
+                 "type_family", "raw_movement_type", "raw_status", "tank_level_before_l", "tank_level_before_cm", "tank_level_after_l",
+                 "tank_level_after_cm", "technician_name", "zone", "site_name", "ponction_source_site_resolved")
+
+
+def ticket_de(m: dict) -> cs.Ticket:
+    """Demande ENOC (FuelEnocQualifiedMovement) → ticket du moteur."""
+    brut = " ".join(str(m["raw_status"] or "").lower().split())
+    ponction = m["type_family"] == "PONCTION"
+    reel = _f(m["actual_quantity_l"])
+    integre = m["integration_status"] == "INTEGRE"
+    if ponction:
+        typ = cs.RETRAIT if "RETRAIT" in str(m["raw_movement_type"] or "").upper() or (reel is not None and reel < 0) else cs.RAJOUT
+        statut = "TERMINEE" if brut in TICKET_TERMINE or reel is not None else ("VALIDEE" if brut in TICKET_VALIDE else "AUTRE")
+    else:
+        typ = cs.LIVRAISON
+        if reel is None and integre:
+            reel = _f(m["integrated_quantity_l"])
+        # terminé mais non intégré (unité, doublon, statut…) : non compté, listé dans l'onglet Contrôle avec sa cause
+        statut = "TERMINEE" if integre else ("VALIDEE" if brut in TICKET_VALIDE and reel is None else "AUTRE")
+    av, avcm, ap, apcm = (_f(m[k]) for k in ("tank_level_before_l", "tank_level_before_cm", "tank_level_after_l", "tank_level_after_cm"))
+    avant_zero = av == 0 and not (avcm or 0) > 0       # « 0 L » sans hauteur en cm : non saisi (E7), gardé pour le contrôle
+    q = reel if reel is not None else _f(m["approved_quantity_l"])
+    if typ == cs.RETRAIT and q is not None:
+        q = -abs(q)
+    vide_ok = av is not None and q is not None and abs(av + q) <= cs.TICKET_TOLERANCE_L   # cuve réellement vidée
+    apres = ap if ap is not None and (ap != 0 or (apcm or 0) > 0 or vide_ok) else None
+    return cs.Ticket(ref=str(m["enoc_reference"] or m["enoc_request_id"] or ""), type=typ, statut=statut,
+                     realise_le=_jour(m["actual_operation_at"] or (m["accounting_at"] if integre and not ponction else None)),
+                     valide_le=_jour(m["approved_at"]), demande_le=_jour(m["requested_at"]), approuve_l=_f(m["approved_quantity_l"]),
+                     realise_l=reel, avant_l=None if avant_zero else av, avant_zero=avant_zero, apres_l=apres)
+
+
+def tickets_enoc(sites: set[str] | None = None):
+    """(site, ligne ENOC, ticket du moteur) de chaque demande non rejetée."""
     from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
+
+    qs = EQ.objects.exclude(execution_state="REJETEE").exclude(site_id_resolved__isnull=True)
+    if sites is not None:
+        qs = qs.filter(site_id_resolved__in=list(sites))
+    for m in qs.order_by("pk").values(*CHAMPS_TICKET):
+        yield (m["site_id_resolved"] or "").upper(), m, ticket_de(m)
+
+
+def _donnees_terrain(sites: set[str], d0: date, d1: date, gel: date | None = None) -> dict[str, list[cs.Donnee]]:
+    """Bornes terrain candidates. `gel` : date de référence des tickets validés non clôturés (défaut : d1)."""
     from fuel_tracking.services import releves_terrain_enoc as TE
     from fuel_tracking.services import stock_initial_sources as SI
 
@@ -106,7 +166,7 @@ def _donnees_terrain(sites: set[str], d0: date, d1: date) -> dict[str, list[cs.D
     for (sid, j), r in TE.releves(sites, d0, d1).items():
         if sid in out and r.get("litres") is not None:
             out[sid].append(cs.Donnee(j, cs.RELEVE_ENOC, stock_l=r["litres"], ref=str(r.get("ref") or ""),
-                                      conversion_incertaine=bool(r.get("estime"))))
+                                      conversion_incertaine=bool(r.get("estime")), estimee=bool(r.get("estimation"))))
     pairs = {(s, j) for s in sites for j in _jours(d0, d1)}
     try:
         guards, _err = SI._guard_readings(pairs)
@@ -116,89 +176,71 @@ def _donnees_terrain(sites: set[str], d0: date, d1: date) -> dict[str, list[cs.D
     for (sid, j), g in (guards or {}).items():
         s = str(sid).upper()
         if s in out and (g or {}).get("litres") is not None:
-            out[s].append(cs.Donnee(j, cs.GARDIENNAGE, stock_l=float(g["litres"]), ref="ENOC relevé de gardien"))
+            out[s].append(cs.Donnee(j, cs.GARDIENNAGE, stock_l=float(g["litres"]), ref="ENOC relevé de gardien",
+                                    estimee=bool(g.get("estimation"))))
     for (sid, j), lst in SI.guard_file_readings(pairs).items():
         s = str(sid).upper()
         for g in lst:
             if s in out and g.get("litres") is not None:
                 out[s].append(cs.Donnee(j, cs.GARDIENNAGE, stock_l=float(g["litres"]), ref=str(g.get("ref") or ""),
                                         conversion_incertaine=str(g.get("type", "")).endswith("_estime")))
-    qs = (EQ.objects.filter(site_id_resolved__in=list(sites)).exclude(execution_state="REJETEE")
-          .values("site_id_resolved", "enoc_reference", "actual_operation_at", "approved_at", "requested_at", "actual_quantity_l",
-                  "approved_quantity_l", "tank_level_before_l", "tank_level_before_cm", "tank_level_after_l"))
-    for m in qs:
-        j = _jour(m["actual_operation_at"] or m["approved_at"] or m["requested_at"])
-        s = (m["site_id_resolved"] or "").upper()
-        if j is None or not (d0 <= j <= d1) or s not in out:
-            continue
-        av, cm, ap = _f(m["tank_level_before_l"]), _f(m["tank_level_before_cm"]), _f(m["tank_level_after_l"])
-        avant = av if av is not None and (av > 0 or (cm or 0) > 0) else None     # vide ou 0 L sans cm : non saisi (E7)
-        apres = ap if ap is not None and ap > 0 else None
-        q = _f(m["actual_quantity_l"]) if m["actual_quantity_l"] is not None else _f(m["approved_quantity_l"])
-        out[s].append(cs.Donnee(j, cs.REFUELING, quantite_l=q, niveau_avant_l=avant, niveau_apres_l=apres,
-                                ref=str(m["enoc_reference"] or "")))
+    for sid, _m, t in tickets_enoc(sites):
+        _mv, do, _motif = cs.lire_ticket(t, gel or d1, age_max_ticket())
+        if do is not None and t.ref and d0 <= do.jour <= d1 and sid in out:
+            out[sid].append(do)
     return out
 
 
-def _mouvements(sites: set[str], d0: date, d1: date) -> dict[str, list[tuple[cs.Mouvement, int | None, bool]]]:
-    """site → [(mouvement, id du mouvement registre pour une perte, perte validée ?)]."""
-    from fuel_tracking.models import FuelEnocQualifiedMovement as EQ, FuelMovement as MV
+def _mouvements(sites: set[str], d0: date, d1: date, gel: date | None = None) -> dict[str, list[tuple[cs.Mouvement, int | None, bool]]]:
+    """site → [(mouvement, id du mouvement registre pour une perte, perte validée ?)]. `gel` : voir _donnees_terrain."""
+    from fuel_tracking.models import FuelMovement as MV
     from fuel_tracking.services import declarations_pertes_enoc as DP
     from fuel_tracking.services import stock_initial_sources as SI
-    from fuel_tracking.services.stock_enoc import check_transfer_balance
 
     out: dict[str, list] = {s: [] for s in sites}
     livrees: dict[str, list[date]] = {}
-    for sid, acc, real, qty, ref in (EQ.objects.filter(site_id_resolved__in=list(sites), integration_status="INTEGRE")
-                                     .exclude(type_family="PONCTION")
-                                     .values_list("site_id_resolved", "accounting_at", "actual_operation_at", "integrated_quantity_l",
-                                                  "enoc_reference")):
-        j, s = _jour(acc or real), (sid or "").upper()
-        if j and d0 <= j <= d1 and qty is not None and s in out:
-            out[s].append((cs.Mouvement(j, abs(float(qty)), cs.LIVRAISON, ref=ref or ""), None, False))
-            livrees.setdefault(s, []).append(j)
+    attente: dict[str, list] = {}
     depuis, ndbl = SI.enoc_validees_depuis(), SI.enoc_validees_doublon_jours()
-    if depuis:
-        for sid, appr_at, qty, ref in (EQ.objects.filter(site_id_resolved__in=list(sites), integration_status="NON_INTEGRABLE",
-                                                         non_integration_cause="DEMANDE_NON_EXECUTEE", raw_status__iexact="validated",
-                                                         approved_quantity_l__gt=0, approved_at__isnull=False)
-                                       .exclude(type_family="PONCTION").exclude(type_family__isnull=True)
-                                       .values_list("site_id_resolved", "approved_at", "approved_quantity_l", "enoc_reference")):
-            j, s = _jour(appr_at), (sid or "").upper()
-            if not j or j < depuis or not (d0 <= j <= d1) or s not in out:
-                continue
-            if ndbl and any(abs((j - x).days) <= ndbl for x in livrees.get(s, ())):
-                continue
-            out[s].append((cs.Mouvement(j, abs(float(qty)), cs.LIVRAISON, ref=ref or ""), None, False))
-    try:
-        desequilibres = {b["transfer_id"] for b in check_transfer_balance()}
-    except Exception:  # noqa: BLE001
-        desequilibres = set()
-    faites = SI.ponctions_faites_seulement()
+    for sid, _m, t in tickets_enoc(sites):
+        mv, _do, _motif = cs.lire_ticket(t, gel or d1, age_max_ticket())
+        if mv is None or not t.ref or sid not in out or not (d0 <= mv.jour <= d1):
+            continue
+        if mv.confirmee:
+            out[sid].append((mv, None, False))
+            if mv.nature == cs.LIVRAISON:
+                livrees.setdefault(sid, []).append(mv.jour)
+        elif depuis and mv.jour >= depuis:
+            attente.setdefault(sid, []).append(mv)
+    for sid, lst in attente.items():
+        for mv in lst:
+            if ndbl and mv.nature == cs.LIVRAISON and any(abs((mv.jour - x).days) <= ndbl for x in livrees.get(sid, ())):
+                continue     # probable doublon d'une livraison clôturée (option réglable)
+            out[sid].append((mv, None, False))
     dem = mois_demarrage()
     jdem = cs.dernier_jour(*_am(dem)) if dem else None
     lo = timezone.make_aware(datetime.combine(d0, datetime.min.time()))
+    if jdem:   # vols et vidanges de la clôture de démarrage : validés après son gel, ils sont régularisés (P1-8, P1-15)
+        lo = min(lo, timezone.make_aware(datetime.combine(jdem.replace(day=1), datetime.min.time())))
     hi = timezone.make_aware(datetime.combine(d1 + timedelta(days=1), datetime.min.time()))
-    for pk, sid, mtype, when, qty, impact, tid, st, statut, evt in (
+    for pk, sid, mtype, when, qty, st, statut, evt, tref, nature_enoc in (
             DP.filtrer(MV.objects).filter(source_type="ENOC", site_id__in=list(sites), movement_type__in=list(MOVE_NATURE), retained_in_stock=True,
                               movement_datetime__gte=lo, movement_datetime__lt=hi).exclude(status="REJECTED")
-            .values_list("pk", "site_id", "movement_type", "movement_datetime", "quantity_l", "impact_stock_l", "transfer_id",
-                         "source_status", "status", "source_event_id")):
+            .values_list("pk", "site_id", "movement_type", "movement_datetime", "quantity_l",
+                         "source_status", "status", "source_event_id", "ticket_reference", "raw_operation_type")):
         nat, j, s = MOVE_NATURE[mtype], _jour(when), (sid or "").upper()
-        if evt.startswith(DP.PREFIXE) and nat == cs.VIDANGE and jdem and j and j <= jdem:
-            continue   # perte / écart d'un mois antérieur à la chaîne : déjà dans le stock de clôture de démarrage
-        if s not in out or j is None:
+        if s not in out or j is None or qty is None:
             continue
-        if nat in (cs.RAJOUT, cs.RETRAIT):
-            if tid in desequilibres or (faites and str(st or "").strip().lower() not in SI.PONCTION_FAITE):
-                continue
-            v = impact if impact is not None else qty
-            if v is None:
-                continue
-            out[s].append((cs.Mouvement(j, abs(float(v)), nat), None, False))
-        elif qty is not None:
-            valide = statut in ("VALIDATED", "CLOSED") or str(st or "").strip().lower() in PERTE_QUALIFIEE
-            out[s].append((cs.Mouvement(j, abs(float(qty)), nat), pk, valide))
+        declaration = str(evt or "").startswith(DP.PREFIXE)
+        ref = str(tref or evt or "")
+        if declaration and nature_enoc == "ecart_stock":
+            if jdem and j <= jdem:
+                continue     # déjà corrigé dans la clôture de démarrage : aucun effet sur les mois suivants (T39)
+            out[s].append((cs.Mouvement(j.replace(day=1), abs(float(qty)), cs.ECART_INVENTAIRE, ref=ref), pk, True))
+            continue
+        if jdem and j <= jdem and not declaration:
+            continue         # perte antérieure à la chaîne : déjà dans le stock de clôture de démarrage
+        valide = statut in ("VALIDATED", "CLOSED") or (not declaration and str(st or "").strip().lower() in PERTE_QUALIFIEE)
+        out[s].append((cs.Mouvement(j, abs(float(qty)), nat, ref=ref), pk, valide))
     return out
 
 
@@ -220,6 +262,31 @@ def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | Non
             j = x.get("date")
             j = date.fromisoformat(j[:10]) if isinstance(j, str) else j
             dd[j] = _f(x.get("conso_l"))
+    return out
+
+
+def cph_mois(th: dict | None, a: date, b: date, au: date) -> dict:
+    """Cascade § 6, méthode 2 : CPH du mois = moyenne journalière des jours calculés du mois × jours du mois, quand quelques jours
+    manquent (ou ne sont pas encore passés). Au moins 5 jours et la moitié des jours écoulés doivent être calculés ; sinon rien."""
+    out: dict = {}
+    if not th:
+        return out
+    x, m = a.year, a.month
+    while (x, m) <= (b.year, b.month):
+        j1 = cs.dernier_jour(x, m)
+        fin = min(j1, au - timedelta(days=1))
+        ecoules = (fin - date(x, m, 1)).days + 1
+        vals = [v for v in (th.get(date(x, m, 1) + timedelta(days=i)) for i in range(max(ecoules, 0))) if v is not None]
+        if len(vals) >= 5 and 2 * len(vals) >= ecoules:
+            out[(x, m)] = sum(vals) / len(vals) * j1.day
+        x, m = cs.mois_suivant(x, m)
+    # mois sans assez de jours calculés (ex. les premiers jours du mois suivant) : taux du mois précédent
+    x, m = a.year, a.month
+    while (x, m) <= (b.year, b.month):
+        p = cs.mois_precedent(x, m)
+        if (x, m) not in out and p in out:
+            out[(x, m)] = out[p] / cs.dernier_jour(*p).day * cs.dernier_jour(x, m).day
+        x, m = cs.mois_suivant(x, m)
     return out
 
 
@@ -246,9 +313,68 @@ def sans_cuve(dem) -> bool:
 
 # ─── Calcul d'un mois ────────────────────────────────────────────────────────────────────────────────────────────────
 
+def _drapeaux(motif: str) -> dict:
+    return {"estimee": bool(motif) and "confirm" not in motif, "confirmee": "confirm" not in (motif or "")}
+
+
+def borne_depart(dem) -> cs.Borne:
+    """Première borne terrain : CK à sa date CE, avant ou après le dernier jour du mois de démarrage (P1-12)."""
+    from fuel_tracking.services.import_cloture_s5 import ck_estimee
+
+    return cs.Borne(dem.date_releve, float(dem.stock_releve_l), "CLOTURE_NOV", "colonne CK", estimee=ck_estimee(dem))
+
+
+def gel_de(mois: str) -> date:
+    """Gel du mois : date d'envoi si le mois est envoyé, sinon date de gel prévue (J + 5)."""
+    from fuel_tracking.models import ClotureCarburantMois as C
+    from fuel_tracking.services.cloture_mois import date_gel_finance
+
+    c = C.objects.filter(mois=mois).first()
+    return _jour(c.envoye_le) if c else date_gel_finance(mois)
+
+
+def marquer_declarees(mo: cs.Mouvement, dem, jdem: date) -> cs.Mouvement:
+    """§ 4.7, P1-12 : livraison du 1er du mois suivant à CE, déjà déclarée dans la clôture de démarrage."""
+    if dem.releve_posterieur and mo.nature == cs.LIVRAISON and jdem < mo.jour <= dem.date_releve:
+        return cs.Mouvement(mo.jour, mo.litres, mo.nature, declaree_mois_precedent=True, ref=mo.ref, confirmee=mo.confirmee,
+                            statut_enoc=mo.statut_enoc)
+    return mo
+
+
+def detail_mouvements(mvts, debut: date, fin: date) -> list[dict]:
+    """P1-13 : chaque mouvement avec son n° de demande ENOC, sa date réelle, son signe et son statut."""
+    out = []
+    for m in sorted(mvts, key=lambda x: (x.jour, x.ref)):
+        if debut < m.jour <= fin:
+            out.append({"ref": m.ref or None, "jour": m.jour.isoformat(), "nature": m.nature,
+                        "litres": cs._r(m.signe if m.signe else -m.litres),
+                        "statut": ("déclarée en novembre" if m.declaree_mois_precedent else "livraison non confirmée" if not m.confirmee
+                                   else "confirmé")})
+    return out
+
+
+def demarrage_site(dem, bilans, ctx, au: date) -> dict:
+    """P1-12 : écart, au 1er jour de la chaîne, entre le stock terrain (CK ramené au dernier jour) et le stock comptable (CM)."""
+    from fuel_tracking.services.import_cloture_s5 import ck_estimee
+
+    jdem = cs.dernier_jour(*_am(dem.mois_cloture))
+    dep, cm, ck = borne_depart(dem), float(dem.stock_fige_l), float(dem.stock_releve_l)
+    if dep.jour > jdem:
+        x = cs.stock_recalcule(jdem, bilans, ctx, au, cs.Transition(dep.jour, ck, cm))
+        v = x["valeur_l"] if x else None
+    else:
+        v = cs.stock_dernier_jour(jdem, bilans, ctx, au, dep)["valeur_l"]
+    age = abs((jdem - dep.jour).days)
+    vieux = age > cs.CK_AGE_ALERTE_J
+    return {"ce": dep.jour.isoformat(), "ck_l": cs._r(ck), "cm_l": cs._r(cm), "stock_terrain_l": cs._r(v),
+            "ecart_chaines_l": None if v is None else cs._r(v - cm), "age_ck_j": age, "confiance": cs.confiance(age),
+            "ck_estimee": ck_estimee(dem),
+            "alerte": f"relevé de départ vieux de {age} jours au {jdem:%d/%m/%Y} : confiance très faible" if vieux else None}
+
+
 def _bilan_engine(b) -> cs.Bilan:
-    deb = cs.Borne(b.debut_jour, float(b.debut_stock_l), b.debut_source, b.debut_ref, b.reserve_conversion)
-    fin = (cs.Borne(b.fin_jour, float(b.fin_stock_l), b.fin_source, b.fin_ref, b.reserve_conversion)
+    deb = cs.Borne(b.debut_jour, float(b.debut_stock_l), b.debut_source, b.debut_ref, b.reserve_conversion, **_drapeaux(b.debut_non_certifiable))
+    fin = (cs.Borne(b.fin_jour, float(b.fin_stock_l), b.fin_source, b.fin_ref, b.reserve_conversion, **_drapeaux(b.fin_non_certifiable))
            if b.fin_jour is not None and b.fin_stock_l is not None else None)
     return cs.Bilan(deb, fin, 0.0, 0.0, None, None, None, {"statut": b.statut}, list(b.donnees_refusees or []), _am(b.mois))
 
@@ -275,27 +401,37 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
     sites = set(dems)
     figes = {k.upper(): float(v) for k, v in Fig.objects.filter(mois=prec, site_id__in=sites).values_list("site_id", "stock_fin_l")}
     cl_prec = C.objects.filter(mois=prec).first()
-    gel_prec = _jour(cl_prec.envoye_le) if cl_prec else None
+    # 1er mois de la chaîne : le démarrage est figé à son gel prévu (J + 5) ; une perte validée ensuite est régularisée (P1-8)
+    gel_prec = _jour(cl_prec.envoye_le) if cl_prec else (gel_de(prec) if prem else None)
+    ref_gel = max(au, gel_de(mois))   # P1-5 : âge des tickets validés non clôturés, à la date de gel
     hist: dict[str, list] = {}
     for b in BilanTerrain.objects.filter(site_id__in=sites, bornes_figees=True).order_by("site_id", "debut_jour"):
         hist.setdefault(b.site_id, []).append(_bilan_engine(b))
     d0 = min([d.date_releve for d in dems.values()] + [x[0].debut.jour for x in hist.values() if x] or [j0])
-    d0 = max(d0, j - timedelta(days=360))
+    d0 = max(min(d0, j0), j - timedelta(days=360))   # calcul d'un seul site relevé après le 1er : ses flux depuis le 1er comptent aussi
     d1 = min(j + timedelta(days=cs.FENETRE_APRES_J), au)
     actifs = {s for s, d in dems.items() if not sans_cuve(d)}
-    donnees = _donnees_terrain(actifs, d0, d1) if actifs else {}
-    mvts = _mouvements(sites, d0, max(d1, j))
+    donnees = _donnees_terrain(actifs, d0, d1, ref_gel) if actifs else {}
+    mvts = _mouvements(sites, d0, max(d1, j), ref_gel)
     for sid, pk, fj, nat, litres in (BilanTerrain.objects.filter(site_id__in=sites, decision="QUALIFIE", qualification_l__gt=0,
                                                                   fin_jour__isnull=False)
                                      .values_list("site_id", "pk", "fin_jour", "qualification_nature", "qualification_l")):
         # § 15.3-3 / T23 : écart qualifié par le validateur dans EnerTrack → perte qualifiée, datée de la fin du bilan
         mvts.setdefault(sid, []).append((cs.Mouvement(fj, float(litres), cs.VOL if nat == "VOL" else cs.VIDANGE,
                                                       ref=f"qualification bilan {pk}"), f"BT{pk}", True))
-    th = _th(actifs, d0, min(d1, au - timedelta(days=1)))
+    th = _th(actifs, min(d0, date(a, m, 1)), min(d1, au - timedelta(days=1)))
     caps = _capacites(actifs)
     deja = set()
-    for x in L.objects.filter(fige=True, site_id__in=sites).values_list("detail", flat=True):
-        deja.update((x or {}).get("pertes_ids", []))
+    comptees: dict[str, dict[str, float]] = {}
+    gelees: dict[str, list] = {}
+    for sid, mo_f, x in L.objects.filter(fige=True, site_id__in=sites, mois__lt=mois).values_list("site_id", "mois", "detail"):
+        deja.update((x or {}).get("pertes_ids") or [])
+        if (x or {}).get("entrees_comptees") is not None:
+            am_f = _am(mo_f)
+            gelees.setdefault(sid, []).append((cs.dernier_jour(*cs.mois_precedent(*am_f)), cs.dernier_jour(*am_f)))
+            for e in [*x["entrees_comptees"], *(x.get("corrections_livraisons") or [])]:
+                d_ = comptees.setdefault(sid, {})
+                d_[e["ref"]] = d_.get(e["ref"], 0.0) + float(e["litres"])
     jdem = cs.dernier_jour(*_am(mois_demarrage()))
 
     lignes, bilans_out = [], {}
@@ -303,21 +439,27 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         mv = []
         ids_pertes_mois = []
         for mo, pk, valide in mvts.get(sid, []):
-            if mo.nature in cs.PERTES:
+            if mo.nature == cs.ECART_INVENTAIRE:
+                if mo.jour <= j0 and pk not in deja:    # déclaré après le gel de son mois : premier mois ouvert (R6)
+                    mo = cs.Mouvement(j0 + timedelta(days=1), mo.litres, mo.nature, ref=mo.ref)
+                if j0 < mo.jour <= j:
+                    ids_pertes_mois.append(pk)
+            elif mo.nature in cs.PERTES:
                 if not valide:
                     continue
-                if mo.jour <= jdem or pk in deja or mo.jour > j0 or gel_prec is None:
+                if pk in deja or mo.jour > j0 or gel_prec is None:
                     q = mo.jour
                 else:
                     q = gel_prec + timedelta(days=1)   # perte d'un mois gelé, qualifiée après son gel : reclassement (R6)
-                mo = cs.Mouvement(mo.jour, mo.litres, mo.nature, qualifie_le=q, ref=str(pk))
+                mo = cs.Mouvement(mo.jour, mo.litres, mo.nature, qualifie_le=q, ref=mo.ref or str(pk))
                 if (j0 < mo.jour <= j) or (mo.jour <= j0 and q > (gel_prec or q)):
                     ids_pertes_mois.append(pk)
-            elif prem and dem.releve_posterieur and mo.nature == cs.LIVRAISON and j0 < mo.jour <= dem.date_releve:
-                mo = cs.Mouvement(mo.jour, mo.litres, mo.nature, declaree_mois_precedent=True, ref=mo.ref)
+            else:
+                mo = marquer_declarees(mo, dem, jdem)
             mv.append(mo)
-        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), sans_cuve=sans_cuve(dem))
-        depart = cs.Borne(dem.date_releve, float(dem.stock_releve_l), "CLOTURE_NOV", "colonne CK")
+        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), sans_cuve=sans_cuve(dem),
+                          cph_mois=cph_mois(th.get(sid), min(d0, j0), d1, au))
+        depart = borne_depart(dem)
         bilans = cs.chaine_terrain(depart, donnees.get(sid, []), ctx, [(a, m)], au=au, historique=hist.get(sid, []))
         sf_prec = figes.get(sid)
         if sf_prec is None:
@@ -325,9 +467,22 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
                      "phrase": f"stock comptable au {j0:%d/%m/%Y} non figé pour ce site", "alertes": [], "verdicts": []}
         else:
             tr = cs.Transition(dem.date_releve, float(dem.stock_releve_l), float(dem.stock_fige_l)) if prem else None
-            ligne = cs.ligne_finance(a, m, sf_prec, bilans, ctx, au, gel_prec, None, tr, depart)
+            ligne = cs.ligne_finance(a, m, sf_prec, bilans, ctx, au, gel_prec, None, tr, depart,
+                                     () if ctx.sans_cuve else cs.regul_livraisons(ctx, gelees.get(sid, ()), comptees.get(sid, {})))
         ligne["certification"] = cs.vue_certification(a, m, bilans, ligne, au) if sf_prec is not None else {"statut": None}
         ligne.update(site_id=sid, site_name=dem.site_name, region=dem.region, pertes_ids=ids_pertes_mois)
+        if not ctx.sans_cuve:
+            ce_ = cs.conso_estimee(j0, j, ctx, bilans)   # théorique du mois civil, même cascade que la projection
+            ligne["conso_theorique_mois_l"], ligne["conso_theorique_methode"] = cs._r(ce_["litres"]), ce_["libelle"]
+            ligne["mouvements"] = detail_mouvements(mv, min(j0, dem.date_releve) if prem else j0, max(d1, j))
+            ligne["mouvements"] += [{"ref": m.ref, "jour": m.jour.isoformat(), "nature": m.nature, "litres": cs._r(-m.litres),
+                                     "statut": f"régularisée : clôture de {m.jour:%m/%Y}"}
+                                    for m in mv if m.nature in cs.PERTES and m.jour <= (min(j0, dem.date_releve) if prem else j0)
+                                    and gel_prec is not None and m.qualifie_le and m.qualifie_le > gel_prec]
+            if prem:
+                ligne["demarrage"] = demarrage_site(dem, bilans, ctx, au)
+                if ligne["demarrage"]["alerte"]:
+                    ligne["alertes"] = [*(ligne.get("alertes") or []), ligne["demarrage"]["alerte"]]
         lignes.append(ligne)
         bilans_out[sid] = bilans
     if persister:
@@ -347,7 +502,8 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
     from fuel_tracking.models import BilanTerrain, LigneFinanceSite as L
 
     champs = ("stock_debut_l", "livraisons_l", "rajouts_retraits_l", "pertes_l", "pertes_regularisees_l", "pertes_sites_solaires_l",
-              "conso_courante_l", "regularisation_cloture_l", "reclassement_l", "conso_declaree_l", "stock_fin_l", "bouclage_l")
+              "conso_courante_l", "regularisation_cloture_l", "reclassement_l", "regularisation_livraisons_l", "ecart_inventaire_l",
+              "conso_declaree_l", "stock_fin_l", "bouclage_l")
     with transaction.atomic():
         for sid, bl in bilans.items():
             garder = set()
@@ -358,6 +514,8 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
                         "fin_stock_l": _dec(b.fin.stock_l) if b.fin else None, "fin_source": b.fin.source if b.fin else "",
                         "fin_ref": (b.fin.ref if b.fin else "")[:128],
                         "reserve_conversion": b.debut.conversion_incertaine or bool(b.fin and b.fin.conversion_incertaine),
+                        "debut_non_certifiable": b.debut.motif_non_certifiable or "",
+                        "fin_non_certifiable": (b.fin.motif_non_certifiable or "") if b.fin else "", "motif": (v.get("motif") or "")[:255],
                         "statut": b.statut, "entrees_l": _dec(b.entrees_l), "pertes_qualifiees_l": _dec(b.pertes_l),
                         "variation_brute_l": _dec(b.variation_brute_l), "variation_retenue_l": _dec(b.variation_retenue_l),
                         "conso_theorique_l": _dec(b.theo_l), "ecart_l": _dec(v.get("ecart_l")), "seuil_l": _dec(v.get("seuil_l")),
@@ -381,7 +539,9 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
             obj.confiance = x.get("confiance") or ""
             obj.detail = {k: x.get(k) for k in ("phrase", "motif_regularisation", "stock_recalcule_prec_l", "jours_report",
                                                  "methode_estimation", "alertes", "verdicts", "commentaire_obligatoire",
-                                                 "certification", "pertes_ids", "passage")}
+                                                 "certification", "pertes_ids", "passage", "entrees_comptees", "livraisons_non_confirmees",
+                                                 "livraison_non_confirmee", "corrections_livraisons", "mouvements", "demarrage",
+                                                 "conso_theorique_mois_l", "conso_theorique_methode")}
             obj.save()
 
 
@@ -433,14 +593,22 @@ def journal_estimations(mois: str | None = None) -> dict:
 def _ligne_db(o) -> dict:
     d = {k: _f(getattr(o, k)) for k in ("stock_debut_l", "livraisons_l", "rajouts_retraits_l", "pertes_l", "pertes_regularisees_l",
                                         "pertes_sites_solaires_l", "conso_courante_l", "regularisation_cloture_l", "reclassement_l",
-                                        "conso_declaree_l", "stock_fin_l", "bouclage_l")}
+                                        "regularisation_livraisons_l", "ecart_inventaire_l", "conso_declaree_l", "stock_fin_l", "bouclage_l")}
     return {**d, **(o.detail or {}), "mois": o.mois, "site_id": o.site_id, "site_name": o.site_name, "region": o.region,
             "statut_stock": o.statut_stock, "libelle_statut": o.libelle_statut, "confiance": o.confiance or None, "fige": o.fige,
             "commentaire_regularisation": o.commentaire_regularisation}
 
 
 TOTAUX = ("stock_debut_l", "livraisons_l", "rajouts_retraits_l", "pertes_l", "pertes_regularisees_l", "pertes_sites_solaires_l",
-          "conso_courante_l", "regularisation_cloture_l", "reclassement_l", "conso_declaree_l", "stock_fin_l")
+          "conso_courante_l", "regularisation_cloture_l", "reclassement_l", "regularisation_livraisons_l", "ecart_inventaire_l",
+          "conso_declaree_l", "stock_fin_l")
+
+
+def attendu_conso(x: dict) -> float:
+    """Entrées nettes − sorties hors conso d'une ligne : conso déclarée = stock au 1er + ce total − stock au dernier jour (R3)."""
+    g = lambda k: x.get(k) or 0  # noqa: E731
+    return (g("livraisons_l") + g("rajouts_retraits_l") + g("regularisation_livraisons_l") - g("pertes_l") - g("pertes_regularisees_l")
+            - g("ecart_inventaire_l"))
 
 
 def resume(mois: str, lignes: list[dict] | None = None) -> dict:
@@ -459,8 +627,7 @@ def resume(mois: str, lignes: list[dict] | None = None) -> dict:
     non_calc = [x["site_id"] for x in lignes if x.get("conso_declaree_l") is None and x.get("statut_stock") != cs.PAS_DE_BILAN]
     sans_commentaire = [x["site_id"] for x in lignes if x.get("commentaire_obligatoire") and not (x.get("commentaire_regularisation") or "").strip()]
     cumul = cumul_depuis_demarrage(mois, lignes)
-    cumul_ecart = round(sum((x.get("stock_debut_l") or 0) + (x.get("livraisons_l") or 0) + (x.get("rajouts_retraits_l") or 0)
-                            - (x.get("pertes_l") or 0) - (x.get("pertes_regularisees_l") or 0) - (x.get("conso_declaree_l") or 0)
+    cumul_ecart = round(sum((x.get("stock_debut_l") or 0) + attendu_conso(x) - (x.get("conso_declaree_l") or 0)
                             - (x.get("stock_fin_l") or 0) for x in lignes if x.get("conso_declaree_l") is not None), 1)
     from fuel_tracking.services.certification_terrain import compteurs
 
@@ -468,6 +635,9 @@ def resume(mois: str, lignes: list[dict] | None = None) -> dict:
     ouvertes = [x for x in lignes if (x.get("certification") or {}).get("statut") == cs.PERIODE_OUVERTE]
     return {
         "mois": mois, "sites": len(lignes), "totaux": tot,
+        "livraisons_non_confirmees": {"sites": sum(1 for x in lignes if x.get("livraison_non_confirmee")), "litres": round(sum(
+            y["litres"] for x in lignes for y in (x.get("livraisons_non_confirmees") or [])), 1)},
+        "demarrage": synthese_demarrage(lignes),
         "statuts_stock": compte("statut_stock"), "confiance": compte("confiance"), "certification": certifs,
         "periodes_ouvertes": {"sites": len(ouvertes), "conso_estimee_non_certifiee_l": round(sum(
             (x["certification"].get("conso_estimee_l") or 0) for x in ouvertes), 1),
@@ -484,6 +654,16 @@ def resume(mois: str, lignes: list[dict] | None = None) -> dict:
     }
 
 
+def synthese_demarrage(lignes: list[dict]) -> dict | None:
+    """P1-12 : écart total entre les deux chaînes au 1er jour, relevés de départ anciens ou estimés (1er mois seulement)."""
+    d = [x["demarrage"] for x in lignes if x.get("demarrage")]
+    if not d:
+        return None
+    return {"sites": len(d), "ecart_chaines_l": round(sum(x["ecart_chaines_l"] or 0 for x in d), 1),
+            "sites_avec_ecart": sum(1 for x in d if abs(x["ecart_chaines_l"] or 0) > 0.5),
+            "ck_anciennes": sum(1 for x in d if x["alerte"]), "ck_estimees": sum(1 for x in d if x["ck_estimee"])}
+
+
 def cumul_depuis_demarrage(mois: str, lignes: list[dict]) -> dict:
     """§ 8.3-3 : depuis le démarrage, Σ conso déclarée = SF_c(démarrage) + Σ entrées − Σ pertes − SF_c(N), sur les sites
     calculés ce mois-ci. L'écart avec la part mesurée (bilans fermés) vient des bornes encore estimées : affiché."""
@@ -498,7 +678,7 @@ def cumul_depuis_demarrage(mois: str, lignes: list[dict]) -> dict:
     tout = hist + [x for x in lignes if x["site_id"] in sites]
     g = lambda x, k: x.get(k) or 0  # noqa: E731
     decl = sum(g(x, "conso_declaree_l") for x in tout)
-    att = sf0 + sum(g(x, "livraisons_l") + g(x, "rajouts_retraits_l") - g(x, "pertes_l") - g(x, "pertes_regularisees_l") for x in tout) \
+    att = sf0 + sum(attendu_conso(x) for x in tout) \
         - sum(g(x, "stock_fin_l") for x in lignes if x["site_id"] in sites)
     mes = sum(((x.get("passage") or {}).get("mesure_l") or 0) for x in tout)
     return {"declare_l": round(decl, 1), "attendu_l": round(att, 1), "ecart_l": round(decl - att, 1), "mesure_l": round(mes, 1),
@@ -561,11 +741,19 @@ def chiffres_ecran(mois: str, site_ids: set[str] | None = None) -> dict | None:
         return None
     filtre = (lambda qs: qs.filter(site_id__in=site_ids)) if site_ids is not None else (lambda qs: qs)  # noqa: E731
     if mois == dem:
+        from fuel_tracking.models import DemarrageChaineStock as Dem, LigneFinanceCloture as LC
+
+        verrou = {x.cle: float(x.valeur_l) for x in LC.objects.filter(mois=mois)} if site_ids is None else {}
+        fb = list(filtre(Dem.objects.filter(mois_cloture=mois)).values_list("conso_finance_l", flat=True))
+        fb = None if not fb or any(v is None for v in fb) else round(sum(float(v) for v in fb), 1)
         vals = list(filtre(Fig.objects.filter(mois=mois)).values_list("stock_fin_l", flat=True))
         if not vals:
             return None
         return {"mois": mois, "demarrage": True, "sites": len(vals), "stock_fin_l": round(sum(float(v) for v in vals), 1),
-                "stock_debut_l": None, "livraisons_l": None, "conso_declaree_l": None, "conso_prec_l": None, "manquants": 0,
+                "stock_debut_l": verrou.get("estimation_stock_fin_prec_l"), "livraisons_l": verrou.get("estimation_livraison_l"),
+                "conso_declaree_l": verrou.get("estimation_conso_mois_l", fb), "conso_prec_l": None, "manquants": 0,
+                "ecart_inventaire_l": verrou.get("ecart_theorique_l"), "vol_a_instruire_l": verrou.get("vol_probable_l"),
+                "verrouille": bool(verrou),
                 "gele": True, "source": f"clôture de {mois} importée (stock figé envoyé à la Finance)"}
     lignes = list(filtre(L.objects.filter(mois=mois)).values_list("stock_debut_l", "livraisons_l", "conso_declaree_l", "stock_fin_l",
                                                                   "statut_stock", "fige"))
@@ -576,12 +764,43 @@ def chiffres_ecran(mois: str, site_ids: set[str] | None = None) -> dict | None:
     s = lambda i: round(sum(float(x[i] or 0) for x in lignes), 1)  # noqa: E731
     prec = _mois(*cs.mois_precedent(*_am(mois)))
     lp = list(filtre(L.objects.filter(mois=prec)).values_list("conso_declaree_l", flat=True))
+    if prec == dem:      # 1er mois : la conso reçue par la Finance pour le mois clôturé (colonne FB, verrouillée)
+        d_ = chiffres_ecran(dem, site_ids)
+        lp = [d_["conso_declaree_l"]] if d_ else []
+    from django.db.models import Sum
+
+    ei = filtre(L.objects.filter(mois=mois)).aggregate(s=Sum("ecart_inventaire_l"))["s"]
     return {"mois": mois, "demarrage": False, "sites": len(lignes), "manquants": manquants,
+            "ecart_inventaire_l": round(float(ei or 0), 1), "vol_a_instruire_l": vols_a_instruire(mois, site_ids)["litres"],
             "stock_debut_l": s(0), "livraisons_l": s(1),
             "conso_declaree_l": None if manquants else s(2), "stock_fin_l": None if manquants else s(3),
+            "conso_partielle_l": s(2) if manquants else None, "stock_fin_partiel_l": s(3) if manquants else None,
             "conso_prec_l": round(sum(float(v) for v in lp), 1) if lp and all(v is not None for v in lp) else None,
             "gele": all(x[5] for x in lignes),
             "source": "chaîne comptable : lignes Finance du mois" + (" (figées, envoyées à la Finance)" if all(x[5] for x in lignes) else " (provisoires)")}
+
+
+def L_fige(mois: str) -> bool:
+    """Le mois a été envoyé à la Finance (lignes figées)."""
+    from fuel_tracking.models import LigneFinanceSite as L
+
+    return L.objects.filter(mois=mois, fige=True).exists()
+
+
+def vols_a_instruire(mois: str, site_ids: set[str] | None = None) -> dict:
+    """P1-8 : vols et vidanges déclarés dans ENOC pour le mois, pas encore validés par le Fuel Manager ou l'Energy Desk Manager
+    local : « Probable quantité volée (investigations à mener) ». Ni perte, ni conso tant qu'ils ne sont pas validés."""
+    from fuel_tracking.models import FuelMovement as MV
+    from fuel_tracking.services import declarations_pertes_enoc as DP
+
+    a, m = _am(mois)
+    qs = (MV.objects.filter(source_type="ENOC", source_event_id__startswith=DP.PREFIXE, retained_in_stock=True,
+                            movement_datetime__year=a, movement_datetime__month=m)
+          .exclude(status__in=("REJECTED", "VALIDATED")).exclude(raw_operation_type="ecart_stock"))
+    if site_ids is not None:
+        qs = qs.filter(site_id__in=site_ids)
+    v = [float(x) for x in qs.values_list("quantity_l", flat=True) if x is not None]
+    return {"declarations": len(v), "litres": round(sum(v), 1)}
 
 
 def chiffres_plusieurs_mois(mois: list[str], site_ids: set[str] | None = None) -> dict | None:
@@ -614,6 +833,33 @@ def version_ecran() -> str:
     return f"{a['n']}-{a['m']}-{b['n']}-{b['m']}"
 
 
+def _aligner_analyse(kp: dict, d1: date, d2: date, site_ids: set[str] | None) -> dict:
+    """P1-11 : période intermédiaire après le démarrage → mêmes totaux que les bilans d'analyse (§ 5.2), plus de projection au mois."""
+    from fuel_tracking.services import moteur_unique as MU
+
+    if not MU.concerne(d2):
+        return kp
+    try:
+        c = MU.chiffres_analyse(d1, d2, site_ids)
+    except Exception:  # noqa: BLE001
+        logger.exception("Totaux d'analyse indisponibles")
+        c = dict.fromkeys(("conso_l", "livraisons_l", "stock_debut_l", "stock_fin_l")) | {"sites": 0, "non_calculables": 0, "estimes": 0}
+    for k in ("nb_jours", "estimation_conso_prec_l", "savings_l", "ecart_theorique_l"):   # l'écart se lit dans l'analyse des écarts
+        kp.pop(k, None)
+    for k, v, lib in (("estimation_conso_mois_l", c["conso_l"], f"Conso de la période, {d1:%d/%m} → {d2:%d/%m/%Y} (analyse)"),
+                      ("estimation_stock_fin_l", c["stock_fin_l"], f"Stock au {d2:%d/%m/%Y} (analyse)"),
+                      ("estimation_stock_fin_prec_l", c["stock_debut_l"], f"Stock au {d1:%d/%m/%Y} (analyse)"),
+                      ("estimation_livraison_l", c["livraisons_l"], "Livraisons de la période")):
+        x = dict(kp.get(k) or {})
+        x.update(libelle=lib, valeur=v, chaine="analyse")
+        x["detail"] = {**(x.get("detail") or {}), "source": "Chaînes de stock, bilans d'analyse (§ 5.2) : jamais envoyés à la Finance",
+                       "operation": "Somme des bilans d'analyse par site.",
+                       "composantes": [{"libelle": "Sites suivis", "valeur": c["sites"]}, {"libelle": "dont estimés (sans relevé de fin)", "valeur": c["estimes"]},
+                                       {"libelle": "dont non calculables", "valeur": c["non_calculables"]}, {"libelle": "Total (L)", "valeur": v}]}
+        kp[k] = x
+    return kp
+
+
 def aligner_lignes_finance(kp: dict, d_from: date, d_to: date, site_ids: set[str] | None = None) -> dict:
     """§ 15.5 : sur un mois entier de la chaîne, les lignes « Estimation » de l'écran (stock fin, stock fin N−1, conso,
     livraisons) prennent la valeur de la chaîne comptable : un seul chiffre par grandeur, le même que l'export Finance.
@@ -625,7 +871,7 @@ def aligner_lignes_finance(kp: dict, d_from: date, d_to: date, site_ids: set[str
     except ValueError:
         return kp
     if t == PC.ANALYSE:
-        return kp
+        return _aligner_analyse(kp, d_from, d_to, site_ids)
     try:
         c = chiffres_ecran(liste[0], site_ids) if t == PC.MOIS else chiffres_plusieurs_mois(liste, site_ids)
     except Exception:  # noqa: BLE001 — chaîne indisponible : l'écran garde ses estimations
@@ -646,11 +892,40 @@ def aligner_lignes_finance(kp: dict, d_from: date, d_to: date, site_ids: set[str
                                            {"libelle": "Sites", "valeur": c["sites"]}]}
         kp[cle] = ligne
 
+    # Plus aucune projection « taux × jours » de la conso (P1-2) : la base de projection disparaît du tableau
+    kp.pop("nb_jours", None)
+    if c["demarrage"]:   # deux couches pour le mois clôturé (P1-1, 1 bis) : l'import figé, et le calcul de l'écran, à part
+        kp["_calcul_enertrack"] = {"libelle": "Calcul EnerTrack (test)", "note": "Recalcul sans le fichier de clôture : mesure la "
+                                   "fiabilité du moteur ; ne remplace jamais le mois clôturé ni le stock de départ de décembre.",
+                                   "lignes": [{"cle": k, "libelle": (kp.get(k) or {}).get("libelle"), "calcul_l": (kp.get(k) or {}).get("valeur"),
+                                               "cloture_l": c.get(cc)} for k, cc in (
+                                       ("estimation_conso_mois_l", "conso_declaree_l"), ("estimation_stock_fin_l", "stock_fin_l"),
+                                       ("estimation_stock_fin_prec_l", "stock_debut_l"), ("estimation_livraison_l", "livraisons_l"),
+                                       ("ecart_theorique_l", "ecart_inventaire_l"), ("vol_probable_l", "vol_a_instruire_l"))]}
+        src = "valeur reçue par la Finance, verrouillée (clôture Excel de novembre 2026)."
+        for cle, champ in (("estimation_conso_mois_l", "conso_declaree_l"), ("estimation_stock_fin_prec_l", "stock_debut_l"),
+                           ("estimation_livraison_l", "livraisons_l"), ("ecart_theorique_l", "ecart_inventaire_l"),
+                           ("vol_probable_l", "vol_a_instruire_l")):
+            if c.get("verrouille") or c.get(champ) is not None:
+                poser(cle, c.get(champ), "Mois clôturé : " + src)
+        for cle in ("estimation_conso_prec_l", "savings_l"):
+            kp.pop(cle, None)
+    else:
+        poser("ecart_theorique_l", c.get("ecart_inventaire_l"), "Σ écarts d'inventaire du mois (stock qui n'existait que dans les comptes) : "
+              "ni conso, ni perte (P1-8).")
+        poser("vol_probable_l", c.get("vol_a_instruire_l"), "Σ vols et vidanges déclarés, pas encore validés (à instruire). Validés, ils "
+              "passent en pertes qualifiées.")
+        for k_, lib_ in (("ecart_theorique_l", "Écart d'inventaire"),):
+            kp[k_]["libelle"] = lib_
     poser("estimation_stock_fin_l", c["stock_fin_l"], "Σ stock comptable au dernier jour du mois, SF_c(N) (R4).")
     if not c["demarrage"]:
         poser("estimation_stock_fin_prec_l", c["stock_debut_l"], "Σ stock au 1er jour = SF_c(N−1) figé à l'envoi du mois précédent (R1).")
         poser("estimation_conso_mois_l", c["conso_declaree_l"], "Σ conso déclarée = stock au 1er + entrées − pertes − stock au dernier jour (R3).")
         poser("estimation_livraison_l", c["livraisons_l"], "Σ livraisons datées du mois civil (R2).")
+        if c.get("manquants"):   # P1-11 : un « n.d. » donne son motif et le nombre de sites ; la somme partielle est dite partielle
+            for k_, p_ in (("estimation_conso_mois_l", "conso_partielle_l"), ("estimation_stock_fin_l", "stock_fin_partiel_l")):
+                kp[k_].update(partiel_l=c.get(p_), sites_nd=c["manquants"],
+                              motif_nd=f"{c['manquants']} site(s) sans stock au dernier jour : total n.d., somme partielle à titre indicatif")
         if c["conso_prec_l"] is not None:
             poser("estimation_conso_prec_l", c["conso_prec_l"], "Σ conso déclarée du mois précédent (chaîne comptable).")
         else:

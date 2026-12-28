@@ -85,7 +85,7 @@ class Sim01Tests(Approx, SimpleTestCase):
         self.near(b.theo_l, 460)
         self.assertEqual(b.statut, cs.CERTIFIE)
         self.near(dec["stock_fin_l"], 310)
-        self.assertEqual(dec["libelle_statut"], "ESTIMÉ PROJETÉ (-13 j)")
+        self.assertEqual(dec["libelle_statut"], "ESTIMÉ PROJETÉ (−13 j)")
         self.assertEqual(dec["confiance"], "FAIBLE")
         self.near(dec["conso_declaree_l"], 630)
         # T5 : bilan 18/12 → 30/01 = 950 ; théorique 860 ; écart 90 → à qualifier ; le ticket n'est qu'un contrôle
@@ -103,7 +103,7 @@ class Sim01Tests(Approx, SimpleTestCase):
         self.near(jan["stock_debut_l"], 310)
         self.near(jan["livraisons_l"], 900)
         self.near(jan["stock_fin_l"], 500)
-        self.assertEqual(jan["libelle_statut"], "ESTIMÉ PROJETÉ (-1 j)")
+        self.assertEqual(jan["libelle_statut"], "ESTIMÉ PROJETÉ (−1 j)")
         self.assertEqual(jan["confiance"], "HAUTE")
         self.near(jan["conso_courante_l"], 682.8)
         self.near(jan["conso_declaree_l"], 710)
@@ -206,12 +206,12 @@ class MatriceTests(Approx, SimpleTestCase):
 
     def test_c3_dernier_releve_le_20_12(self):
         x = self.dec([rel(D(2026, 12, 20), 600.0, cs.GARDIENNAGE)])
-        self.check(x, 400, 400, cs.CERTIFIE, 380, "ESTIMÉ PROJETÉ (-11 j)", 620)
+        self.check(x, 400, 400, cs.CERTIFIE, 380, "ESTIMÉ PROJETÉ (−11 j)", 620)
         self.assertEqual(x["confiance"], "FAIBLE")
 
     def test_c4_t19_aucune_donnee_periode_ouverte(self):
         x = self.dec([])
-        self.check(x, None, None, None, 380, "ESTIMÉ PROJETÉ (-31 j)", 620)
+        self.check(x, None, None, None, 380, "ESTIMÉ PROJETÉ (−31 j)", 620)
         self.assertEqual(x["confiance"], "TRES_FAIBLE")
         v = x["certification"]
         self.assertEqual(v["libelle"], "PÉRIODE OUVERTE (31 j)")
@@ -253,12 +253,12 @@ class MatriceTests(Approx, SimpleTestCase):
     def test_c8_ticket_refuse_repli_sur_gardiennage(self):
         x = self.dec([ticket(D(2027, 1, 2), 400.0, apres=400.0), rel(D(2026, 12, 20), 600.0, cs.GARDIENNAGE)],
                      liv(D(2027, 1, 2)))
-        self.check(x, 400, 400, cs.CERTIFIE, 380, "ESTIMÉ PROJETÉ (-11 j)", 620)
+        self.check(x, 400, 400, cs.CERTIFIE, 380, "ESTIMÉ PROJETÉ (−11 j)", 620)
         self.assertEqual(len(x["bilans"][0].refus), 1)
 
     def test_c9_releve_hors_capacite_periode_ouverte(self):
         x = self.dec([rel(D(2026, 12, 31), 5263.0)])
-        self.check(x, None, None, None, 380, "ESTIMÉ PROJETÉ (-31 j)", 620)
+        self.check(x, None, None, None, 380, "ESTIMÉ PROJETÉ (−31 j)", 620)
         self.assertIn("capacité", x["bilans"][0].refus[0]["motif"])
 
     def test_c10_site_sans_cuve(self):
@@ -421,7 +421,7 @@ class DeuxMoisTests(Approx, SimpleTestCase):
     def test_t26_ecart_non_qualifie_impute_en_partie_a_decembre(self):
         dec, jan = self.deux([rel(D(2026, 12, 18), 640.0, cs.GARDIENNAGE), rel(D(2027, 1, 30), 130.0, cs.GARDIENNAGE)])
         self.near(dec["stock_fin_l"], 380)
-        self.assertEqual(dec["libelle_statut"], "ESTIMÉ PROJETÉ (-13 j)")
+        self.assertEqual(dec["libelle_statut"], "ESTIMÉ PROJETÉ (−13 j)")
         self.near(dec["conso_declaree_l"], 620)
         self.near(jan["bilans"][1].variation_retenue_l, 1010)
         self.assertEqual(jan["bilans"][1].statut, cs.A_QUALIFIER)

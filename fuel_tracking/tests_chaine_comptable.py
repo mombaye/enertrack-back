@@ -32,9 +32,9 @@ class Sources:
         self.donnees, self.mouvements, self.th, self.cap = donnees or {}, mouvements or {}, th, cap
 
     def __enter__(self):
-        self.ps = [mock.patch.object(CC, "_donnees_terrain", side_effect=lambda s, d0, d1: {k: [x for x in self.donnees.get(k, []) if x.jour <= d1] for k in s}),
-                   mock.patch.object(CC, "_mouvements", side_effect=lambda s, d0, d1: {k: self.mouvements.get(k, []) for k in s}),
-                   mock.patch.object(CC, "_th", side_effect=lambda s, d0, d1: {k: self.th for k in s}),
+        self.ps = [mock.patch.object(CC, "_donnees_terrain", side_effect=lambda s, d0, d1, gel=None: {k: [x for x in self.donnees.get(k, []) if x.jour <= d1] for k in s}),
+                   mock.patch.object(CC, "_mouvements", side_effect=lambda s, d0, d1, gel=None: {k: self.mouvements.get(k, []) for k in s}),
+                   mock.patch.object(CC, "_th", side_effect=lambda s, d0, d1, gel=None: {k: self.th for k in s}),
                    mock.patch.object(CC, "_capacites", side_effect=lambda s: {k: self.cap for k in s})]
         for p in self.ps:
             p.start()

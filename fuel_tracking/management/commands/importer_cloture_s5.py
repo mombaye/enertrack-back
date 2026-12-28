@@ -44,6 +44,15 @@ class Command(BaseCommand):
         w(f"  Stock figé au dernier jour (CM) ... {_l(r['total_cm_l'])}   ← doit valoir le total envoyé à la Finance")
         w(f"  Stock relevé (CK) ............. {_l(r['total_ck_l'])}")
         w(f"  Total livré du mois (BG) ...... {_l(r['total_bg_l'])}")
+        if r.get("total_fb_l") is not None:
+            w(f"  Conso du mois reçue par la Finance (FB) {_l(r['total_fb_l'])}")
+        lf = r.get("lignes_finance") or {}
+        if lf:
+            w(f"  Lignes Finance verrouillées ... {lf.get('creees', 0)} créée(s), {lf.get('deja_verrouillees', 0)} déjà verrouillée(s)")
+            for x in lf.get("ecarts") or []:
+                w(self.style.WARNING(f"    - écart : {x}"))
+        if r.get("sites_ck_a_fiabiliser") is not None:
+            w(f"  Stocks relevés « à fiabiliser » : {r['sites_ck_a_fiabiliser']} site(s), borne de départ estimée, bilan non certifiable")
         w(f"  Livraisons déjà déclarées ..... {_l(r['total_declarees_l'])} (à ne pas recompter le mois suivant)")
         w(f"  Relevés avant / au / après le dernier jour : {r['releves_avant_j']} / {r['releves_au_j']} / {r['releves_apres_j']}")
         w(f"  Sites avec stock ou livraisons : {r['sites_avec_stock_ou_flux']} ; sites sans GE ni cuve : {r['sites_sans_cuve']}")
