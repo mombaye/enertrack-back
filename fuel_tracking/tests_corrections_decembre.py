@@ -502,3 +502,43 @@ class TheoriqueEcranTests(TestCase):
                 hors = MU.lignes_hors_tableau(rows, d1, d2)
                 self.assertEqual([x["site_id"] for x in hors], ["SIM_01"])
                 self.assertAlmostEqual(analyse_synthese(rows + hors)["total"]["variation_l"], bloc, delta=0.2)   # T15
+
+    def test_jours_de_marche_sans_litres_ne_donnent_pas_zero(self):
+        """Prod du 28/12 : KDG_2385, 26,67 h de marche en décembre et 0 L compté (seuls les jours d'arrêt étaient calculés)."""
+        jour = lambda j, h, l, dg=None: {"date": D(2026, 12, j), "runtime_h": h, "conso_l": l, "raw": {"DSE": h, "DAY_DG_ON": dg}}  # noqa: E731
+        lignes = [{"site_id": "A", "daily": [jour(j, 0, 0) for j in range(1, 21)] + [jour(j, 4, None) for j in range(21, 28)]},
+                  {"site_id": "B", "daily": [jour(j, 0, 0, dg=16) for j in range(1, 28)]},        # contrôleur figé à 0, alarme à 16 h/j
+                  {"site_id": "C", "daily": [jour(j, 0, 0, dg=0) for j in range(1, 28)]}]         # vraiment à l'arrêt
+        a, b, au = D(2026, 12, 1), D(2026, 12, 31), D(2026, 12, 28)
+        with mock.patch("fuel_tracking.services.cph_service.compute_period", return_value=lignes):
+            th = CC._th({"A", "B", "C"}, a, au)
+        with mock.patch.object(CC, "_theo_ecran", return_value={"A": {(2026, 12): 93.0}}) as e:
+            c = CC.cph_mois_sites(th, {"A", "B", "C"}, a, b, au)
+        self.assertEqual(e.call_args[0][0], {"A", "B"})
+        self.assertEqual(c["A"][(2026, 12)], 93.0)
+        self.assertNotIn((2026, 12), c["B"])                   # ni théorique de l'écran : non calculable, jamais 0
+        self.assertEqual(c["C"][(2026, 12)], 0.0)
+        self.assertEqual(set(th["B"].values()), {None})
+
+    def test_verificateur_separe_les_ge_a_0h(self):
+        import csv
+        import io
+        import os
+        import tempfile
+
+        from fuel_tracking.management.commands.verifier_corrections_decembre import Command
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+
+        for i, (site, hn, hm) in enumerate((("Z_ALARME", 0, 0), ("Z_ARRET", 5, 0), ("Z_FAUX", 5, 5)), start=10):
+            for m, h in ((11, hn), (12, hm)):
+                F.objects.create(country="Senegal", data_id=i, site_id=site, date=D(2026, m, 5), dg_on_runtime_h=Decimal(h))
+        ids = ["Z_ALARME", "Z_ARRET", "Z_FAUX"]
+        c = Command(stdout=io.StringIO())
+        c.n = {"OK": 0, "KO": 0, "INFO": 0}
+        f = os.path.join(tempfile.mkdtemp(), "x.csv")
+        c.ge_arret({"mois": "2026-12", "csv_ge_arret": f}, ids, dict.fromkeys(ids, 100.0), {s: {} for s in ids})
+        self.assertEqual(c.n, {"OK": 0, "KO": 1, "INFO": 1})   # Z_FAUX : en marche mais 0 L
+        with open(f, encoding="utf-8-sig") as h:
+            r = {x["Site"]: x["Constat"] for x in csv.DictReader(h, delimiter=";")}
+        self.assertIn("déjà 0 h", r["Z_ALARME"])
+        self.assertIn("0 h depuis ce mois-ci", r["Z_ARRET"])

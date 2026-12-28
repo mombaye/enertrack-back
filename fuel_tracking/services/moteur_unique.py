@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from fuel_tracking.services import chaines_stock as cs
 
 logger = logging.getLogger(__name__)
-CACHE = "fuel-moteur-unique-v3:"
+CACHE = "fuel-moteur-unique-v4:"
 TTL = 6 * 3600
 SOURCE_THEO = "Chaînes de stock (heures GE × CPH)"
 _SUSPENDU: ContextVar[bool] = ContextVar("fuel_moteur_unique_suspendu", default=False)

@@ -1,6 +1,6 @@
 """Vérifie sur la base réelle les corrections demandées le 28/12/2026 pour la clôture de décembre (P1-1 à P1-15). Lecture seule.
 
-    python manage.py verifier_corrections_decembre [--mois 2026-12] [--fin-analyse 2026-12-09]
+    python manage.py verifier_corrections_decembre [--mois 2026-12] [--fin-analyse 2026-12-09] [--csv-ge-arret /tmp/ge_a_0h.csv]
 
 Chaque ligne : OK / KO / INFO. Un KO « donnée » (import pas encore fait) dit quelle commande lancer."""
 from __future__ import annotations
@@ -23,6 +23,7 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--mois", default="2026-12")
         parser.add_argument("--fin-analyse", default="2026-12-09")
+        parser.add_argument("--csv-ge-arret", default=None, help="Écrit la liste des GE à 0 L ce mois-ci alors que le site a consommé en novembre.")
 
     def dire(self, ok, ref, lib, det=""):
         st = "INFO" if ok is None else "OK" if ok else "KO"
@@ -97,12 +98,50 @@ class Command(BaseCommand):
         nov = {s: float(v) for s, v in Dem.objects.filter(conso_finance_l__gt=0).values_list("site_id", "conso_finance_l")}
         zero = sorted((x["site_id"] for x in cuves if x.get("conso_theorique_mois_l") == 0 and nov.get(x["site_id"], 0) > 50),
                       key=lambda s: -nov[s])
-        self.dire(None, "P1-3 ", "À regarder : GE à 0 h de marche ce mois-ci alors que le site a consommé plus de 50 L en novembre",
-                  f"{len(zero)} site(s), {_l(sum(nov[s] for s in zero))} consommés en novembre {[(s, round(nov[s])) for s in zero[:10]]}")
+        self.ge_arret(o, zero, nov, {x["site_id"]: x for x in cuves})
         self.dire(bool(r["lignes"]) and not sans, "P1-3 ", "Stock au dernier jour : statut, confiance, et motif quand il n'est pas calculable",
                   f"{r['statuts_stock']} ; confiance {r['confiance']} ; non calculables {nc['nb']} {nc['sites'][:8]}")
         ok, motifs = CL.envoi_autorise(o["mois"])
         self.dire(None, "P1-7 ", "Bouton « Envoyer à la Finance »", "actif" if ok else "bloqué : " + " ; ".join(motifs))
+
+    def ge_arret(self, o, zero, nov, lignes):
+        """0 L théorique ce mois-ci malgré une conso en novembre : heures vues dans les deux mois (toutes sources FMS du GE)."""
+        from django.db.models import Sum
+
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+
+        def heures(mois):
+            q = F.objects.filter(site_id__in=zero, date__year=int(mois[:4]), date__month=int(mois[5:7])).values("site_id")
+            return {x["site_id"]: max((float(x[k]) for k in ("a", "b") if x[k] is not None), default=None)
+                    for x in q.annotate(a=Sum("dg_on_runtime_h"), b=Sum("dse_runtime_h"))}
+
+        hn, hm = heures("2026-11"), heures(o["mois"])
+        def cas(s):
+            if (hm.get(s) or 0) > 0:
+                return "GE en marche ce mois-ci mais 0 L compté"
+            if hn.get(s) is None:
+                return "aucune heure connue en novembre"
+            return "déjà 0 h en novembre malgré la conso (alarme ou stock à vérifier)" if hn[s] == 0 else "0 h depuis ce mois-ci (GE arrêté ou alarme tombée)"
+
+        par: dict = {}
+        for s in zero:
+            par.setdefault(cas(s), []).append(s)
+        faux = par.get("GE en marche ce mois-ci mais 0 L compté", [])
+        self.dire(not faux, "P1-3 ", "Aucun GE en marche n'est compté à 0 L", f"{len(faux)} site(s) {faux[:10]}")
+        self.dire(None, "P1-3 ", "À regarder : GE à 0 h de marche ce mois-ci alors que le site a consommé plus de 50 L en novembre",
+                  f"{len(zero)} site(s), {_l(sum(nov[s] for s in zero))} consommés en novembre"
+                  + "".join(f"\n         - {k} : {len(v)} site(s), {_l(sum(nov[s] for s in v))} {[(s, round(nov[s])) for s in v[:8]]}" for k, v in par.items()))
+        if o.get("csv_ge_arret"):
+            import csv
+
+            with open(o["csv_ge_arret"], "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f, delimiter=";")
+                w.writerow(["Site", "Nom", "Région", "Conso novembre (L)", "Heures GE novembre", f"Heures GE {o['mois']}", f"Livraisons {o['mois']} (L)", "Constat"])
+                for s in zero:
+                    x = lignes[s]
+                    w.writerow([s, x.get("site_name") or "", x.get("region") or "", round(nov[s], 1), "n.d." if hn.get(s) is None else round(hn[s], 1),
+                                "n.d." if hm.get(s) is None else round(hm[s], 1), x.get("livraisons_l"), cas(s)])
+            self.stdout.write(f"         liste écrite : {o['csv_ge_arret']}")
 
     def tickets(self, o):
         from fuel_tracking.services import chaine_comptable as CC

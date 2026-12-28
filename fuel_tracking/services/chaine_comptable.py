@@ -244,8 +244,17 @@ def _mouvements(sites: set[str], d0: date, d1: date, gel: date | None = None) ->
     return out
 
 
+class JoursTh(dict):
+    """{jour: conso théorique} ; `marche` : jours où le GE a tourné sans que les litres soient calculables."""
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.marche: set[date] = set()
+
+
 def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | None]]:
-    """site → {jour: conso théorique du jour (heures GE × CPH)} ; jour non calculé : absent (None)."""
+    """site → {jour: conso théorique du jour (heures GE × CPH)} ; jour non calculé : absent (None). Un 0 h contredit le même jour
+    par une autre source qui voit le GE tourner (compteur figé) n'est pas 0 L : le jour est non calculé."""
     from fuel_tracking.services.cph_service import compute_period
 
     if not sites or d1 < d0:
@@ -257,11 +266,16 @@ def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | Non
         logger.warning("Conso théorique journalière indisponible : %s", e)
         return {}
     for r in rows:
-        dd = out.setdefault(str(r.get("site_id") or "").upper(), {})
+        dd = out.setdefault(str(r.get("site_id") or "").upper(), JoursTh())
         for x in r.get("daily") or []:
             j = x.get("date")
             j = date.fromisoformat(j[:10]) if isinstance(j, str) else j
-            dd[j] = _f(x.get("conso_l"))
+            v, h = _f(x.get("conso_l")), _f(x.get("runtime_h"))
+            if h == 0 and any((_f(z) or 0) > 0 for z in (x.get("raw") or {}).values()):
+                v, h = None, 1.0
+            dd[j] = v
+            if v is None and (h or 0) > 0:
+                dd.marche.add(j)
     return out
 
 
@@ -357,7 +371,9 @@ def _mois_calcules(th: dict | None, a: date, b: date, au: date) -> dict:
         fin = min(j1, au - timedelta(days=1))
         ecoules = (fin - date(x, m, 1)).days + 1
         vals = [v for v in (th.get(date(x, m, 1) + timedelta(days=i)) for i in range(max(ecoules, 0))) if v is not None]
-        if len(vals) >= MOIS_JOURS_MIN and 2 * len(vals) >= ecoules:
+        # jours de marche sans litres : la moyenne des autres jours (surtout des arrêts à 0 L) serait trop basse, elle n'est pas prise
+        biais = any((j.year, j.month) == (x, m) and j <= fin for j in getattr(th, "marche", ()))
+        if not biais and len(vals) >= MOIS_JOURS_MIN and 2 * len(vals) >= ecoules:
             out[(x, m)] = sum(vals) / len(vals) * j1.day
         x, m = cs.mois_suivant(x, m)
     return out
