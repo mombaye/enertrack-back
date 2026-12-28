@@ -53,12 +53,21 @@ class ClotureExportFinanceView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        from fuel_tracking.models import ClotureCarburantMois as C
+        """?mois= : export Finance du mois (provisoire tant qu'il n'est pas envoyé). ?debut=&fin= : bilans d'analyse de la période."""
+        from datetime import date
 
-        c = C.objects.select_related("envoye_par").filter(mois=request.query_params.get("mois") or "").first()
-        if c is None:
-            return Response({"detail": "Mois non envoyé à la Finance."}, status=404)
-        return _fichier(*CL.fichier_finance(c))
+        p = request.query_params
+        try:
+            if p.get("debut") and p.get("fin"):
+                d0, d1 = date.fromisoformat(p["debut"][:10]), date.fromisoformat(p["fin"][:10])
+                if d1 < d0 or (d1 - d0).days > 400:
+                    return Response({"detail": "Période invalide (début ≤ fin, 400 jours au plus)."}, status=400)
+                return _fichier(*CL.fichier_periode(d0, d1))
+            return _fichier(*CL.fichier_mois(p.get("mois") or ""))
+        except ValueError:
+            return Response({"detail": "Dates attendues au format AAAA-MM-JJ."}, status=400)
+        except CL.ClotureRefusee as e:
+            return _erreur(e)
 
 
 class ClotureExportErpView(APIView):

@@ -98,7 +98,8 @@ class SimClotureTests(SimpleTestCase):
                     erreurs.append(f"{x['Test']} {x['Site ID']} {x['Mois']} {k} : attendu {v}, obtenu {obtenu[k]}")
             if statut not in ("—",):
                 lib = "RELEVÉ" if statut == "RELEVÉ ENOC" else statut
-                if li["libelle_statut"] != lib:
+                # C1 (28/12/2026) : le libellé dit en plus que la projection part du stock clôturé ; valeurs et jours inchangés
+                if li["libelle_statut"].replace(" depuis la clôture", "") != lib:
                     erreurs.append(f"{x['Test']} {x['Site ID']} {x['Mois']} statut : attendu {lib}, obtenu {li['libelle_statut']}")
                 conf = {"Haute": "HAUTE", "Moyenne": "MOYENNE", "Faible": "FAIBLE", "Très faible + alerte": "TRES_FAIBLE"}.get(x["Confiance"])
                 if conf and li["confiance"] != conf:

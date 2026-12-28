@@ -38,6 +38,7 @@ def liste(mois: str, user=None) -> dict:
         det = DP._jour(brut.get("detection_date"))
         lignes.append({
             "id": x.pk, "code": x.ticket_reference, "site_id": x.site_id, "site_name": dems.get(x.site_id), "famille": "ECART" if ecart else "VOL",
+            "cle_nature": "ECART" if ecart else ("VOL" if x.movement_type == "THEFT" else "VIDANGE"),
             "nature": DP.NATURES.get(x.raw_operation_type, x.raw_operation_type), "litres": float(x.quantity_l),
             "statut": x.status, "statut_libelle": "annulé dans ENOC" if annule else ("écart d'inventaire" if ecart and x.status == "DECLARED"
                                                                                    else STATUTS.get(x.status, x.status)),
@@ -55,7 +56,14 @@ def liste(mois: str, user=None) -> dict:
         familles.append({"famille": f, "libelle": lib, "declarations": len(l_), "sites": len({x["site_id"] for x in l_}), "litres": s,
                          "cloture_excel_l": e, "ecart_l": None if e is None else round(e - s, 1),
                          "valides_l": round(sum(x["litres"] for x in l_ if x["statut"] in ("VALIDATED", "CLOSED")), 1)})
-    return {"mois": mois, "familles": familles, "total": len(lignes), "lignes": lignes, "peut_valider": bool(user and DF.peut(user, DF.VALIDER_QUANTITE)),
+    # A3 : trois natures distinctes ; vols + vidanges = la famille « à instruire », mêmes litres que ci-dessus
+    natures = []
+    for cle, lib in (("VOL", "Vols"), ("VIDANGE", "Vidanges et fuites"), ("ECART", "Écarts d'inventaire")):
+        l_ = [x for x in lignes if x["cle_nature"] == cle and x["compte"]]
+        natures.append({"nature": cle, "libelle": lib, "declarations": len(l_), "sites": len({x["site_id"] for x in l_}),
+                        "litres": round(sum(x["litres"] for x in l_), 1),
+                        "valides_l": round(sum(x["litres"] for x in l_ if x["statut"] in ("VALIDATED", "CLOSED")), 1)})
+    return {"mois": mois, "familles": familles, "natures": natures, "mode": "strict" if DF.mode_strict() else "transition", "valideur": _nom(user), "total": len(lignes), "lignes": lignes, "peut_valider": bool(user and DF.peut(user, DF.VALIDER_QUANTITE)),
             "gele": mois == CC.mois_demarrage() or CC.L_fige(mois),
             "note": "Un vol n'est une perte qu'une fois validé. Validé après le gel du mois, il passe en régularisation dans le mois ouvert. "
                     "Un écart d'inventaire n'est ni une conso, ni une perte."}

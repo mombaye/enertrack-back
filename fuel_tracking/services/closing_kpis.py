@@ -423,14 +423,27 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int,
             rates.append(c / days)
     s_conso = round(sum(conso), 1) if conso else None
     mu = any(r.get("moteur") for r in rows)
-    som_mu = lambda k: round(sum(f((r.get("moteur") or {}).get(k)) or 0 for r in rows), 1)  # noqa: E731
-    if mu:   # mêmes sites au début, à la fin et dans la conso ; régularisations et écart d'inventaire compris
+    a_part: dict = {}
+    if mu:   # C3 : mêmes sites au début, à la fin, dans les flux et dans la conso ; les autres sortent des deux bornes et sont dits à part
         ok = [r for r in rows if (r.get("moteur") or {}).get("conso_l") is not None and ini(r) is not None and fin(r) is not None]
-        part = lambda k: sum(rav(r, k) or 0 for r in ok)  # noqa: E731
+        ids_ok = {id(r) for r in ok}
+        ko = [r for r in rows if id(r) not in ids_ok]
+        part = lambda k, ls=ok: sum(rav(r, k) or 0 for r in ls)  # noqa: E731
         reg = lambda k: sum(f(r["moteur"].get(k)) or 0 for r in ok)  # noqa: E731
-        check = (round(sum(ini(r) - fin(r) - f(r["moteur"]["conso_l"]) for r in ok) + part("eydon_l") + part("carte_total_l") + part("ajout_l")
-                       - part("retrait_l") - part(PERTES[0]) - part(PERTES[1]) - reg("pertes_regularisees_l") - reg("ecart_inventaire_l")
-                       + reg("regularisation_livraisons_l"), 1) if ok else None)
+        ko = [r for r in ko if r.get("moteur") and ini(r) is not None]      # sites suivis, avec un stock de départ, mais non calculables
+        a_part = {"sites": len(ko), "stock_initial_l": round(sum(ini(r) or 0 for r in ko), 1),
+                  "livree_l": round(part("eydon_l", ko) + part("carte_total_l", ko), 1), "autre_l": round(part("ajout_l", ko) - part("retrait_l", ko), 1)}
+        if ok:
+            s_ini, n_ini = round(sum(ini(r) for r in ok), 1), len(ok)
+            s_fin, n_fin = round(sum(fin(r) for r in ok), 1), len(ok)
+            eydon, carte, ajout, retrait = (round(part(k), 1) for k in ("eydon_l", "carte_total_l", "ajout_l", "retrait_l"))
+            vole, fuite = round(part(PERTES[0]), 1), round(part(PERTES[1]), 1)
+            livree, autre, perdue = round(eydon + carte, 1), round(ajout - retrait, 1), round(vole + fuite, 1)
+            s_conso = round(sum(f(r["moteur"]["conso_l"]) for r in ok), 1)
+        reg_v = round(reg("regularisation_livraisons_l") - reg("pertes_regularisees_l"), 1)
+        inv_v = round(reg("ecart_inventaire_l"), 1)
+        # CHECK calculé avec les chiffres affichés, jamais forcé à 0
+        check = round(s_ini + livree + autre + reg_v - inv_v - perdue - s_fin - s_conso, 1) if ok else None
     else:
         check = None if None in (s_ini, s_fin, s_conso) else round(s_ini + (livree or 0) + (autre or 0) - s_fin - s_conso - (perdue or 0), 1)
     n_ge = sum(1 for r in rows if str((r.get("estimation_theorique") or {}).get("type_ge") or "").strip())
@@ -454,6 +467,8 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int,
         "nb_sites": v("Nbre de site", ref_sites[0] if ref_sites else len(rows)),
     }
     if mu:
+        out["stock_initial_l"]["a_part"] = a_part
+        out["sites_bilan"] = v("Sites du bilan matière", len(ok))
         out["stock_initial_l"]["libelle"] = f"Stock au {d_from:%d/%m/%Y}, départ des bilans"
         out["stock_final_l"]["libelle"] = f"Stock au {d_to:%d/%m/%Y}"
         out["livree_l"]["libelle"] = "Quantité livrée sur la période"
@@ -461,8 +476,11 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int,
         out["conso_releves_l"]["libelle"] = "Quantité consommée sur la période"
         out["perdue_l"]["libelle"] = "Pertes qualifiées (vols et vidanges validés)"
         if any((r.get("moteur") or {}).get("type") != "ANALYSE" for r in rows):
-            out["regularisations_l"] = v("Régularisations du mois précédent (livraisons − pertes)", som_mu("regularisation_livraisons_l") - som_mu("pertes_regularisees_l"))
-            out["ecart_inventaire_l"] = v("Écart d'inventaire", som_mu("ecart_inventaire_l"))
+            out["regularisations_l"] = v("Régularisations du mois précédent (livraisons − pertes)", reg_v)
+            for k_, lib_ in (("regularisation_livraisons_l", "Régularisation des livraisons N−1"), ("pertes_regularisees_l", "Pertes régularisées N−1"),
+                             ("regularisation_cloture_l", "dont régularisation de la clôture N−1")):
+                out[k_] = v(lib_, round(reg(k_), 1))
+            out["ecart_inventaire_l"] = v("Écart d'inventaire", inv_v)
     out.update(_finance(rows, d_from, d_to, livree, autre, vole, fuite))
     out.update(_ge_mobiles(boostes, d_from, d_to))
     tab = "Tableau Suivi Conso (valeurs calculées par EnerTrack, telles qu'affichées)"
@@ -511,7 +529,7 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int,
                              [("Sites calculés", n_c), ("dont conso estimée (sans relevé de fin)", sum(1 for r in rows if (r.get("moteur") or {}).get("conso_estimee"))),
                               ("Sites non calculables", n_nc), ("Total (L)", s_conso)]),
             conso_moyenne_jour_l=(s_mu, "Conso de chaque site ÷ jours de la période, puis moyenne.", [("Sites", len(rates))]),
-            check_l=("Contrôle de cohérence.", "Départ + entrées − pertes − régularisations − fin − conso, sur les sites calculés. Doit valoir 0.",
+            check_l=("Contrôle de cohérence.", "Départ + entrées − pertes − régularisations − fin − conso, avec les chiffres affichés. Doit valoir 0.",
                      [("Sites", len(ok)), ("= CHECK (L)", check)]))
     for key, (src, op, comps) in D.items():
         out[key]["detail"] = {"source": src, "operation": op, "perimetre": perim, "periode": [d_from.isoformat(), d_to.isoformat()],
@@ -639,6 +657,8 @@ def analyse_synthese(rows: list[dict]) -> dict:
                 if st in ("CERTIFIE", "NON_CERTIFIE"):
                     return "certifies" if st == "CERTIFIE" else "alerte"
             elif a.get("delta_l") is not None:
+                if a.get("non_certifiable"):      # A2 : ni dans le seuil, ni hors seuil
+                    return "non_calculables"
                 dans = abs(a["delta_l"]) <= max(50.0, 0.05 * abs(a.get("conso_theorique_retenue_l") or 0))
                 return "certifies" if dans else "alerte"
             return "sans_theorique" if a.get("conso_theorique_retenue_l") is None else "non_calculables"
@@ -668,8 +688,8 @@ def analyse_synthese(rows: list[dict]) -> dict:
     out = []
     libs = dict(ANALYSE_GROUPES)
     if mu_type == "ANALYSE":
-        libs.update(certifies="Écart dans le seuil (analyse, jamais certifié)", alerte="Écart hors seuil (analyse)",
-                    non_calculables="Écart non mesurable ou stock non calculable")
+        libs.update(certifies="Écart dans le seuil (période d'analyse)", alerte="Écart hors seuil (période d'analyse)",
+                    non_calculables="Écart non mesurable, non certifiable, ou stock non calculable")
     elif mu_type:
         libs.update(certifies="Sites certifiés (bilans terrain, § 15.3)", alerte="Sites non certifiés, à qualifier (§ 15.3)",
                     non_calculables="Période ouverte, borne estimée ou non calculable")

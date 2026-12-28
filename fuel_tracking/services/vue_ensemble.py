@@ -109,10 +109,14 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
                 par_st: dict = {}
                 for x in sts.values():
                     par_st[x["libelle"]] = par_st.get(x["libelle"], 0) + 1
-                certification.update(certifies=n_c, sites=len(sts), sites_bilans_terrain=len(sts),
-                                     pct_certifies=round(100 * n_c / len(sts)),
+                # A1 : même périmètre que le reste de la vue ; un site sans bilan terrain sur le mois est dit, jamais retiré en silence
+                n_s = max(n, len(sts))
+                if n_s > len(sts):
+                    par_st["Sans bilan terrain sur le mois"] = n_s - len(sts)
+                certification.update(certifies=n_c, sites=n_s, sites_bilans_terrain=len(sts),
+                                     pct_certifies=round(100 * n_c / n_s),
                                      non_certifies={"total": n_nc, "ecart": n_nc, "variation_negative": 0, "garde_fou": 0},
-                                     non_calculables={"total": len(sts) - n_c - n_nc, "sans_theorique": 0, "sans_variation": 0}, par_statut=par_st,
+                                     non_calculables={"total": n_s - n_c - n_nc, "sans_theorique": 0, "sans_variation": 0}, par_statut=par_st,
                                      bilans_terrain=k["bilans"], source="bilans terrain (règle unique, addendum v1.2.1)")
     except Exception:  # noqa: BLE001 — compteur indisponible : l'ancien reste affiché
         pass
@@ -129,12 +133,14 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
             if av(r).get("variation_l") is None:
                 k_ = MU.motif_court((r.get("moteur") or {}).get("motif"))
                 mots[k_] = mots.get(k_, 0) + 1
-        mes = [r for r in ge if (r.get("moteur") or {}).get("mesurable")]
+        mu_ = lambda r: r.get("moteur") or {}  # noqa: E731
+        ncf = [r for r in ge if mu_(r).get("mesurable") and mu_(r).get("non_certifiable")]     # A2
+        mes = [r for r in ge if mu_(r).get("mesurable") and not mu_(r).get("non_certifiable")]
         dans = sum(1 for r in mes if abs(av(r).get("delta_l") or 0) <= max(50.0, 0.05 * abs(av(r).get("conso_theorique_retenue_l") or 0)))
         certification.update(
             type=mu, motifs_nd=[{"motif": k, "sites": x} for k, x in sorted(mots.items(), key=lambda x: -x[1])],
             regle="|écart| ≤ max(50 L ; 5 %), entre deux relevés réels (§ 15.3)", regle_version="v1.2.1", ancien_statut=None,
-            analyse={"mesurables": len(mes), "dans_seuil": dans, "hors_seuil": len(mes) - dans,
+            analyse={"mesurables": len(mes), "dans_seuil": dans, "hors_seuil": len(mes) - dans, "non_certifiables": len(ncf),
                      "non_mesurables": sum(1 for r in ge if (r.get("moteur") or {}).get("conso_estimee")), "non_calculables": sum(mots.values())})
         if mu == "ANALYSE":
             certification.update(certifies=None, pct_certifies=None, non_certifies={"total": 0, "ecart": 0, "variation_negative": 0, "garde_fou": 0},
@@ -232,19 +238,24 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
         bilan["chaine"] = "comptable" if mu != "ANALYSE" else "analyse"
         bilan["note"] = ("Même calcul que les chaînes de stock. Seules les pertes validées sont déduites ; un vol déclaré reste à instruire."
                          + (" Stock de départ : celui envoyé à la Finance." if mu != "ANALYSE" else " Période d'analyse : jamais envoyée à la Finance."))
-        reg_, inv_ = val("regularisations_l"), val("ecart_inventaire_l")
-        # mêmes sites partout : le bilan boucle (CHECK = 0) sur les sites calculés
+        # C3 : mêmes postes et même ordre que la carte de la chaîne comptable et l'export Finance, sur les sites calculés
+        ap = (synth.get("stock_initial_l") or {}).get("a_part") or {}
         bilan["lignes"] = [
             {"cle": "stock_initial_l", "libelle": f"Stock au {d_from:%d/%m}", "signe": "", "valeur": ini},
             {"cle": "livree_l", "libelle": "Livré", "signe": "+", "valeur": livree},
             {"cle": "autre_l", "libelle": "Rajouts − retraits", "signe": "+", "valeur": autre},
-            *([{"cle": "regularisations_l", "libelle": "Régularisations de livraisons et de pertes", "signe": "+", "valeur": reg_},
-               {"cle": "ecart_inventaire_l", "libelle": "Écart d'inventaire", "signe": "−", "valeur": inv_}] if mu != "ANALYSE" else []),
+            *([{"cle": "regularisation_livraisons_l", "libelle": "Régularisation des livraisons N−1", "signe": "+",
+                "valeur": val("regularisation_livraisons_l")}] if mu != "ANALYSE" else []),
             {"cle": "perdue_l", "libelle": "Pertes qualifiées", "signe": "−", "valeur": val("perdue_l")},
+            *([{"cle": "pertes_regularisees_l", "libelle": "Pertes régularisées N−1", "signe": "−", "valeur": val("pertes_regularisees_l")},
+               {"cle": "ecart_inventaire_l", "libelle": "Écart d'inventaire", "signe": "−", "valeur": val("ecart_inventaire_l")}] if mu != "ANALYSE" else []),
             {"cle": "stock_final_l", "libelle": f"Stock au {d_to:%d/%m}", "signe": "−", "valeur": fin},
             {"cle": "conso_releves_l", "libelle": "Consommé", "signe": "=", "valeur": val("conso_releves_l"), "total": True},
             {"cle": "check_l", "libelle": "Écart résiduel (CHECK)", "signe": "", "valeur": val("check_l"), "controle": True},
         ]
+        bilan["sites_calcules"] = val("sites_bilan")
+        if ap.get("sites"):
+            bilan["a_part"] = {**ap, "libelle": f"À part, hors bilan : {ap['sites']} site(s) non calculable(s)"}
 
     # ── Qualité des données ──
     et = lambda r: r.get("estimation_theorique") or {}  # noqa: E731

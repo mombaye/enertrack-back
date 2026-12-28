@@ -128,10 +128,13 @@ class PeriodeTests(TestCase):
         self.assertEqual((x["SIM_01"]["debut"]["stock_l"], x["SIM_01"]["debut"]["libelle"], x["SIM_01"]["fin"]["stock_l"]),
                          (520, "CERTIFIÉ REPORTÉ (6 j)", 530))
         self.assertFalse(x["SIM_01"]["certifiable"] or x["SIM_01"]["exporte"])
+        # C2 (28/12/2026) : 520 → 530 sans entrée = −10 L ; conso n.d. avec son motif, le stock relevé reste affiché
+        self.assertEqual((x["SIM_01"]["conso_l"], x["SIM_01"]["conso_negative_l"]), (None, -10))
+        self.assertIn("conso négative", x["SIM_01"]["motif"])
         # P1-12 (28/12/2026) : relevé de départ après D1 → le bilan part de ce relevé, à sa date ; P1-14 : fin estimée = rien de mesuré
         self.assertEqual((x["SIM_02"]["debut"]["jour"], x["SIM_02"]["debut"]["stock_l"], x["SIM_02"]["conso_estimee"], x["SIM_02"]["ecart_l"]),
                          ("2026-12-04", 300, True, None))
-        self.assertEqual((a["compteurs"]["analyses"], a["compteurs"]["non_calculables"]), (2, 0))
+        self.assertEqual((a["compteurs"]["analyses"], a["compteurs"]["non_calculables"]), (1, 1))
 
     def test_t17_agregation_sans_recalcul(self):
         demarrage(ce=D(2026, 11, 25), ck=640, cm=540)

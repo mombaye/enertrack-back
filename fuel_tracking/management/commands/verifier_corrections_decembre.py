@@ -1,4 +1,5 @@
-"""Vérifie sur la base réelle les corrections demandées le 28/12/2026 pour la clôture de décembre (P1-1 à P1-15). Lecture seule.
+"""Vérifie sur la base réelle les corrections demandées le 28/12/2026 pour la clôture de décembre : P1-1 à P1-15, puis C1 à C6
+et A1 à A7 (corrections restantes). Lecture seule.
 
     python manage.py verifier_corrections_decembre [--mois 2026-12] [--fin-analyse 2026-12-09] [--csv-ge-arret /tmp/ge_a_0h.csv]
 
@@ -18,7 +19,7 @@ def _l(v) -> str:
 
 
 class Command(BaseCommand):
-    help = "Vérifie P1-1 à P1-15 sur la base réelle (lecture seule)."
+    help = "Vérifie P1-1 à P1-15, C1 à C6 et A1 à A7 sur la base réelle (lecture seule)."
 
     def add_arguments(self, parser):
         parser.add_argument("--mois", default="2026-12")
@@ -33,7 +34,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **o):
         self.n = {"OK": 0, "KO": 0, "INFO": 0}
-        for f in (self.novembre, self.finance, self.tickets, self.vols, self.controle, self.moteur, self.points_p2):
+        for f in (self.novembre, self.finance, self.tickets, self.vols, self.controle, self.moteur, self.points_p2, self.corrections_c, self.corrections_a):
             try:
                 f(o)
             except Exception as e:  # noqa: BLE001 — un contrôle en erreur n'arrête pas les autres
@@ -204,6 +205,93 @@ class Command(BaseCommand):
                   f"{len(est)} site(s) estimés")
         sans = [(s_, y["nature"]) for s_, v in vals.items() for y in v.get("mouvements") or [] if not y["ref"]]
         self.dire(not sans, "P1-13 ", "Chaque mouvement porte son numéro de demande ENOC", f"{len(sans)} sans numéro {sans[:5]}")
+
+    def corrections_c(self, o):
+        """C1 à C6 : base de projection, plancher à 0, bouclage affiché, régularisation, export Finance, conso jamais nulle."""
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services import cloture_mois as CL
+
+        r = CC.resume(o["mois"])
+        ls = {x["site_id"]: x for x in r["lignes"]}
+        k = r["controles"]
+
+        def dit(s):
+            x = ls.get(s)
+            return f"{s} absent" if x is None else (f"{s} : stock 01/12 {_l(x.get('stock_debut_l'))}, fin {_l(x.get('stock_fin_l'))}, conso "
+                                                    f"{_l(x.get('conso_declaree_l'))}, {x.get('libelle_statut') or x.get('phrase') or ''}")
+
+        proj = [x for x in ls.values() if x.get("statut_stock") == "ESTIME_PROJETE"]
+        sans = [x["site_id"] for x in proj if "depuis" not in (x.get("libelle_statut") or "") and "vide" not in (x.get("libelle_statut") or "")]
+        self.dire(bool(proj) and not sans, "C1 ", "Stock projeté : le libellé dit depuis quel relevé (ou la clôture)",
+                  f"{len(proj)} site(s) projetés, {len(sans)} sans base {sans[:5]}\n         {dit('BOUNKILING')}\n         {dit('FATICK01')}")
+        n = k["negatifs"]
+        self.dire(n["ok"], "C2 ", "Aucun stock négatif, aucune conso déclarée négative (bloquant)",
+                  f"{n['nb']} site(s) {n['sites'][:15]} ; cuves probablement vides : {r['cuves_vides']}, relevés à faire : {r['releves_a_faire']}")
+        b = r["bilan"]
+        self.dire(k["bilan"]["ok"], "C3 ", "Le bilan affiché boucle, sur les mêmes sites à chaque poste",
+                  f"{r['sites_calcules']} site(s) calculés : " + " ".join(f"{x['signe']} {x['libelle']} {_l(x['valeur'])}" for x in b["lignes"])
+                  + f" = {_l(b['somme_l'])} ; conso déclarée {_l(b['conso_declaree_l'])}, CHECK {_l(b['check_l'])} ; à part : {r['non_calculables']}")
+        g = r["regularisations"]
+        self.dire(abs(sum(x["litres"] for x in g.values()) - r["totaux"]["regularisation_cloture_l"]) <= 1, "C4 ",
+                  "Régularisation de novembre : transition et relevé reporté (R6) séparés",
+                  " ; ".join(f"{c} {_l(x['litres'])} sur {x['sites']} site(s)" for c, x in g.items()))
+        try:
+            nom, octets = CL.fichier_mois(o["mois"])
+            ok, det = octets[:2] == b"PK", f"{nom}, {len(octets) // 1024} Ko"
+        except CL.ClotureRefusee as e:
+            ok, det = False, str(e)
+        self.dire(ok, "C5 ", "Export Finance (les deux boutons donnent ce fichier)", det)
+        z = k["conso_nulle"]
+        self.dire(z["ok"], "C6 ", "Aucune conso estimée à 0 L sur un site ravitaillé",
+                  f"{z['nb']} site(s) {z['sites'][:10]}" + "".join(f"\n         {dit(s)}" for s in ("FARARE", "NDIARAO", "SARE_SARA", "DIANE")))
+
+    def corrections_a(self, o):
+        """A1 à A7 : périmètre unique, non certifiables, trois natures, octobre, volumes du Contrôle, import S5, livraisons sans GE."""
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services import controle_enoc as K
+        from fuel_tracking.services import declarations_cloture as DC
+        from fuel_tracking.services import sources_fuel as SF
+        from fuel_tracking.views_comparison import _cached_build, _cached_totals
+
+        a, m = CC._am(o["mois"])
+        dern = date(a + m // 12, m % 12 + 1, 1).toordinal() - 1
+
+        def vue(d1, d2):
+            p = {"date_debut": d1.isoformat(), "date_fin": d2.isoformat()}
+            return _cached_totals(d1, d2, p, _cached_build(d1, d2, p)["rows"])[1]
+
+        kp = vue(date(a, m, 1), date.fromordinal(dern))
+        v = kp["_vue"]
+        pe, ce = v["perimetre"], v["certification"]
+        self.dire(pe["sites"] == ce["sites"], "A1 ", "Un seul périmètre : cascade, certification et sites à traiter",
+                  f"{pe['sites']} sites, {pe['calcules']} calculés, {pe['hors_tableau']} hors tableau ; certification sur {ce['sites']} ; "
+                  + " ; ".join(f"{x['sites']} {x['motif']}" + (f" {x['ids']}" if x["sites"] <= 5 else "") for x in pe["exclus"]))
+        an = vue(date(a, m, 1), date.fromisoformat(o["fin_analyse"]))["_vue"]["certification"]
+        self.dire(an["certifies"] is None and "non_certifiables" in (an.get("analyse") or {}), "A2 ",
+                  "Période d'analyse : jamais certifiée, non certifiables hors des compteurs dans / hors seuil", f"{an.get('analyse')}")
+        d = DC.liste(CC.mois_demarrage())
+        zig = [f"{x['litres']:.0f} L {x['cle_nature']}" for x in d["lignes"] if x["site_id"] == "ZIG_0157"]
+        nat = {x["nature"]: x for x in d["natures"]}
+        vol = next(f for f in d["familles"] if f["famille"] == "VOL")
+        self.dire(abs(nat["VOL"]["litres"] + nat["VIDANGE"]["litres"] - vol["litres"]) <= 1, "A3 ", "Trois natures, mêmes totaux que la vue Direction",
+                  " ; ".join(f"{x['libelle']} {_l(x['litres'])} ({x['declarations']} déclarations, {x['sites']} sites)" for x in d["natures"])
+                  + f" ; ZIG_0157 : {zig or 'aucune déclaration'} ; mode {d['mode']}")
+        da, dm = CC._am(CC.mois_demarrage())
+        nov = vue(date(da, dm, 1), date(a, m, 1).fromordinal(date(a, m, 1).toordinal() - 1)) if (da, dm) != (a, m) else {}
+        prec = nov.get("estimation_conso_prec_l") or {}
+        self.dire(prec.get("valeur") is not None or bool(prec.get("motif_nd")), "A4 ", "Novembre, conso du mois précédent : ligne Finance d'octobre, ou n.d. avec son motif",
+                  f"{_l(prec.get('valeur'))} {prec.get('motif_nd') or ''} ; savings {_l((nov.get('savings_l') or {}).get('valeur'))}")
+        c = K.liste(o["mois"], limite=1)
+        nc = CC.resume(o["mois"])["livraisons_non_confirmees"]
+        self.dire(None, "A5 ", "Contrôle ENOC : mêmes règles que la vue Direction, périmètre = Base GE",
+                  " ; ".join(f"{x['libelle']} : {x['nombre']} ({_l(x['litres'])})" for x in c["par_type"])
+                  + f" ; non confirmées, vue Direction : {nc} ; ponctions {c['ponctions']}" + "".join(f"\n         - {x}" for x in c.get("notes") or []))
+        s = SF.cloture_s5()
+        self.dire(bool(s) and s["complet"] and s["sites"] >= 3400, "A6 ", "Clôture de novembre importée : version du 28/12, colonne K remplie",
+                  f"{s}" + ("" if s and s["sites"] >= 3400 else " → importer la version du 28/12 (3 432 sites)"))
+        h = CC.resume(o["mois"])["sites_hors_ge"]
+        n = next((x for x in c["par_type"] if x["type"] == K.HORS_GE), None)
+        self.dire(n is not None, "A7 ", "Livraisons sur un site sans GE ni cuve (S5) : signalées, hors conso déclarée", f"{h} ; onglet Contrôle : {n}")
 
     def points_p2(self, o):
         """Points P2 du document et remarque A10 de l'audit (le chaînage, la certification et les relances : verifier_addendum_v121)."""

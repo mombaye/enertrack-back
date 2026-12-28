@@ -2967,6 +2967,10 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
             alerte_detail = (f"Le stock a baissé de {_l0(var)} alors que le GE aurait dû consommer {_l0(theo)} : "
                              f"{_l0(abs(delta))} de moins que prévu ({tol_txt}). À vérifier sur site : stock relevé faux, "
                              "mouvement mal saisi dans ENOC, ou site qui fonctionne anormalement.")
+    non_cert = (mu or {}).get("non_certifiable")
+    if non_cert and delta is not None:     # A2 : écart donné pour information, ni « dans le seuil » ni « hors seuil »
+        alerte, alerte_motif = None, f"non certifiable : {non_cert}"
+        alerte_detail = f"Écart de {_l0(abs(delta))} donné pour information : {non_cert}. À revoir quand un relevé réel ou la clôture du ticket sera là."
     if var is not None and var < 0 and (mu is None or mu.get("mesurable")):
         alerte = ALERTE_VAR_NEGATIVE
         alerte_motif = f"variation de stock négative ({_l0(var)}) : stock ou mouvement à corriger avant comparaison"
@@ -2986,7 +2990,7 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     if mu is None and cert["statut"] == "NON_CALCULABLE" and (theo is None or var is None):
         cert["motif"] = motif or cert["motif"]
     return {"conso_theorique_retenue_l": theo, "conso_theorique_motif": theo_motif, "variation_l": var, "variation_motif": var_motif,
-            "certification": cert, "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": SEUIL_GRANDE_DIFFERENCE_L,
+            "certification": cert, "non_certifiable": non_cert, "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": SEUIL_GRANDE_DIFFERENCE_L,
             "tolerance_l": tol, "tolerance_formule": tol_formule, "seuil_code": seuil, "alerte": alerte, "alerte_motif": alerte_motif or (motif if alerte is None else None),
             "alerte_detail": alerte_detail or (f"Calcul impossible : {motif}." if motif else None)}
 

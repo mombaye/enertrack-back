@@ -51,12 +51,58 @@ def couverture_enoc(aujourd_hui: date | None = None) -> dict:
     if ref is None:
         qs = qs.filter(has_genset=True)
     snaps = {s.upper(): d for s, d in qs.values_list("site_id", "stock_enoc_date")}
+    # A6 : la photo du stock ne suffit pas ; un relevé ou un niveau de cuve saisi dans ENOC compte à sa date
+    for s, d in _releves_enoc_recents(aujourd_hui - timedelta(days=RELEVE_ENOC_MAX_J), aujourd_hui).items():
+        if snaps.get(s) is None or snaps[s] < d:
+            snaps[s] = d
     sites = ref if ref is not None else set(snaps)
     recents = sum(1 for s in sites if snaps.get(s) and (aujourd_hui - snaps[s]).days <= RELEVE_ENOC_MAX_J)
     pct = round(100 * recents / len(sites), 1) if sites else None
     return {"sites_avec_ge": len(sites), "sites_releve_enoc_recent": recents, "pct": pct, "seuil_pct": SEUIL_ENOC_PCT,
             "releve_max_j": RELEVE_ENOC_MAX_J, "closing_reference": pct is None or pct < SEUIL_ENOC_PCT,
             "regle": "le closing reste la référence des stocks de clôture tant que la couverture ENOC < 95 %"}
+
+
+def _releves_enoc_recents(d0: date, d1: date) -> dict[str, date]:
+    """site → dernier relevé de cuve saisi dans ENOC sur [d0 ; d1] : relevés de terrain et de gardien enregistrés, niveaux avant / après
+    des demandes de refueling réalisées."""
+    from django.db.models import Q
+
+    from fuel_tracking.models import FuelEnocQualifiedMovement as EQ, FuelStockObservation as Obs
+
+    out: dict[str, date] = {}
+
+    def garder(s, quand):
+        j = timezone.localtime(quand).date() if timezone.is_aware(quand) else quand.date()
+        s = (s or "").upper()
+        if s and (s not in out or out[s] < j):
+            out[s] = j
+
+    for s, q in (Obs.objects.filter(source_type__in=("ENOC", "ENOC_TERRAIN"), observation_datetime__date__gte=d0, observation_datetime__date__lte=d1)
+                 .exclude(validation_status="REJECTED").values_list("site_id", "observation_datetime")):
+        garder(s, q)
+    for s, q in (EQ.objects.filter(Q(tank_level_before_l__gt=0) | Q(tank_level_after_l__gt=0), actual_operation_at__date__gte=d0,
+                                   actual_operation_at__date__lte=d1).exclude(execution_state="REJETEE")
+                 .values_list("site_id_resolved", "actual_operation_at")):
+        garder(s, q)
+    return out
+
+
+def cloture_s5() -> dict | None:
+    """Import de la clôture de démarrage (S5), pour la liste des fichiers reçus et le journal."""
+    from django.db.models import Count, Max
+
+    from fuel_tracking.models import DemarrageChaineStock as Dem
+    from fuel_tracking.services.chaine_comptable import mois_demarrage
+
+    m = mois_demarrage()
+    if not m:
+        return None
+    qs = Dem.objects.filter(mois_cloture=m)
+    a = qs.aggregate(n=Count("pk"), fb=Count("conso_finance_l"), le=Max("mis_a_jour_le"))
+    d = qs.select_related("importe_par").order_by("-mis_a_jour_le").first()
+    return {"mois": m, "fichier": d.fichier or "clôture importée", "recu_le": a["le"], "par": getattr(d.importe_par, "username", None),
+            "sites": a["n"], "sites_conso": a["fb"], "complet": a["fb"] == a["n"]}
 
 
 def _cloture_importee():
@@ -139,12 +185,21 @@ def sources(journal: int = 30) -> dict:
                   "statut_libelle": b.get_status_display(), "lignes": b.rows_total, "acceptees": b.rows_accepted,
                   "rejetees": b.rows_rejected, "en_attente": b.rows_pending, "sites_inconnus": _sites_inconnus(b),
                   "message": (b.status_message or "")[:300] or None})
+    s5b = cloture_s5()
+    if s5b:       # A6 : l'import de la clôture de novembre est un fichier reçu comme les autres
+        j.append({"id": None, "type": "CLOTURE_S5", "type_libelle": "Clôture de démarrage (S5)", "fichier": s5b["fichier"], "recu_le": s5b["recu_le"],
+                  "par": s5b["par"], "statut": "ACCEPTED", "statut_libelle": "Accepté", "lignes": s5b["sites"], "acceptees": s5b["sites"],
+                  "rejetees": 0, "en_attente": 0, "sites_inconnus": 0,
+                  "message": f"{s5b['sites']} sites, conso par site (colonne K) sur {s5b['sites_conso']}"})
+        j.sort(key=lambda x: x["recu_le"], reverse=True)
     today = timezone.localdate()
     cl = closings_par_mois()
     s5 = _cloture_importee()       # P1-1 : un mois clôturé importé (fichier S5) n'est plus « à importer »
     if s5:
         cl.setdefault(*s5)
     attendus = mois_attendus(today)
+    if s5:        # la chaîne démarre à cette clôture : les mois d'avant ne sont plus attendus
+        attendus = [m for m in attendus if m >= s5[0]]
     return {"genere_le": now, "alerte_jours": ALERTE_JOURS, "sources": lignes, "regles": regles_en_vigueur(),
             "nb_alertes": sum(1 for x in lignes if x["alerte"]), "journal": j,
             "closing": {"mois": {m: cl.get(m) for m in attendus}, "manquants": [m for m in attendus if m not in cl],

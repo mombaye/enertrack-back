@@ -134,24 +134,28 @@ def _borne_certifiee(site_id: str, d1: date, dem, bilans) -> cs.Borne | None:
     return max(cands, key=lambda x: x.jour, default=None)
 
 
-def _reporter(borne: cs.Borne, cible: date, ctx: cs.Contexte, au: date, bilans=()) -> dict:
-    """Stock à `cible` depuis une borne réelle : en avant (entrées − pertes − conso estimée) ou en arrière (+ conso − entrées)."""
+def _reporter(borne: cs.Borne, cible: date, ctx: cs.Contexte, au: date, bilans=(), recu_l: float = 0.0) -> dict:
+    """Stock à `cible` depuis une borne réelle : en avant (entrées − pertes − conso estimée) ou en arrière (+ conso − entrées).
+    C2 : jamais sous 0 (« cuve vide probable »). C6 : jamais 0 L/j sur un site ravitaillé (`recu_l`, ou reçu pendant le report)."""
     if borne.jour == cible:
         return {"valeur_l": borne.stock_l, "jours": 0, "methode": None, "phrase": f"{borne.libelle}"}
     if borne.jour < cible:
         a, b, sens = borne.jour, cible, 1
     else:
         a, b, sens = cible, borne.jour, -1
-    ce = cs.conso_estimee(a, b, ctx, bilans)
+    ce = cs.conso_estimee(a, b, ctx, bilans, max(recu_l, ctx.recu(a, b) if sens > 0 else 0.0))
     if ce["litres"] is None:
-        return {"valeur_l": None, "jours": (cible - borne.jour).days, "methode": 4,
-                "phrase": f"{borne.libelle} : conso non estimable entre le {a:%d/%m} et le {b:%d/%m} (ni théorique, ni CPH du mois, ni "
+        return {"valeur_l": None, "jours": (cible - borne.jour).days, "methode": 4, "zero_refuse": bool(ce.get("zero_refuse")),
+                "phrase": f"{borne.libelle} : conso {ce['libelle']}" if ce.get("zero_refuse") else f"{borne.libelle} : conso non estimable entre le {a:%d/%m} et le {b:%d/%m} (ni théorique, ni CPH du mois, ni "
                           "taux d'un bilan certifié)"}
     e, p = ctx.entrees(a, b), ctx.pertes(a, b, au)
     v = borne.stock_l + sens * (e - p - ce["litres"])
     n = (cible - borne.jour).days
     phrase = (f"{borne.libelle} {'+' if sens > 0 else '−'} {cs._fmt(e)} d'entrées {'−' if sens > 0 else '+'} {cs._fmt(p)} de pertes "
               f"{'−' if sens > 0 else '+'} {cs._fmt(ce['litres'])} de conso estimée ({ce['libelle']}, {abs(n)} j) = {cs._fmt(v)} au {cible:%d/%m/%Y}")
+    if v < -cs.EPS_L:
+        return {"valeur_l": 0.0, "jours": n, "methode": ce["methode"], "cuve_vide": True,
+                "phrase": phrase + " → ramené à 0 : cuve vide probable, relevé à faire"}
     return {"valeur_l": v, "jours": n, "methode": ce["methode"], "phrase": phrase}
 
 
@@ -160,6 +164,7 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
     part de ce relevé, à sa date (P1-12). Fin : § 3.1 avec J = D2 ; sans donnée : fin ESTIMÉE, donc conso « estimée = théorique »
     et écart non mesurable (P1-14). Jamais certifié."""
     d0 = max(d1, dep.jour)
+    recu = ctx.recu(d0, d2)
     deb = _reporter(dep, d0, ctx, au, bilans)
     fin_b, refus = cs.choisir_fin(donnees, d0, d2, ctx.capacite_l) if d2 > d0 else (None, [])
     if fin_b is not None:
@@ -169,14 +174,25 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
         lib_fin = {cs.RELEVE: "RELEVÉ", cs.RELEVE_REPORTE: f"RELEVÉ REPORTÉ (+{ecart_j} j)", cs.ESTIME_PROJETE: f"ESTIMÉ PROJETÉ (−{-ecart_j} j)"}[st_fin]
         n_fin = abs(ecart_j)
     else:
-        fin = _reporter(dep, d2, ctx, au, bilans)
+        fin = _reporter(dep, d2, ctx, au, bilans, recu)
+        if deb.get("cuve_vide") and fin["valeur_l"] is not None:     # départ ramené à 0 : la fin part de ce même départ
+            fin = _reporter(cs.Borne(d0, 0.0, dep.source, dep.ref), d2, ctx, au, bilans, recu)
         st_fin, lib_fin, n_fin = ESTIME, "ESTIMÉ", (d2 - dep.jour).days
     e, p = ctx.entrees(d0, d2), ctx.pertes(d0, d2, au)
-    theo = cs.conso_estimee(d0, d2, ctx, bilans)
+    theo = cs.conso_estimee(d0, d2, ctx, bilans, recu)
     conso = None if deb["valeur_l"] is None or fin["valeur_l"] is None else deb["valeur_l"] + e - p - fin["valeur_l"]
+    negative = conso if conso is not None and conso < -cs.EPS_L else None
+    if negative is not None:     # C2 : une conso n'est pas négative ; n.d. avec son motif. Le stock relevé reste affiché, hors totaux (C3)
+        conso = None
     nc = sorted({m.ref for m in ctx.mouvements if not m.confirmee and d0 < m.jour <= d2})
     mesurable = fin_b is not None and conso is not None and theo["litres"] is not None
     ecart = conso - theo["litres"] if mesurable else None
+    # A2 : même règle que le mois entier ; un écart qui repose sur une borne ou une livraison estimée n'est ni dans ni hors seuil
+    non_cert = None
+    if mesurable:
+        non_cert = (dep.motif_non_certifiable or fin_b.motif_non_certifiable or ("livraison non confirmée" if nc else None)
+                    or ("fin projetée depuis un relevé antérieur" if st_fin == cs.ESTIME_PROJETE else None)
+                    or ("cuve vide probable" if deb.get("cuve_vide") or fin.get("cuve_vide") else None))
     seuil = None if theo["litres"] is None else max(ctx.seuil_fixe_l, ctx.seuil_pct / 100 * abs(theo["litres"]))
     n = (d0 - dep.jour).days
     reserves = []
@@ -193,7 +209,14 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
         if x["valeur_l"] is not None and (x["valeur_l"] < 0 or (ctx.capacite_l and x["valeur_l"] > ctx.capacite_l)):
             alertes.append(f"stock de {nom} {cs._fmt(x['valeur_l'])} hors des bornes physiques [0 ; {cs._fmt(ctx.capacite_l)}]")
     motif = None
-    if conso is None:
+    for nom, x in (("début", deb), ("fin", fin)):
+        if x.get("cuve_vide"):
+            alertes.append(f"stock de {nom} ramené à 0 : cuve vide probable, relevé à faire")
+    if negative is not None:
+        motif = (f"conso négative ({cs._fmt(negative).replace('-', '−')}) : stock au départ {cs._fmt(deb['valeur_l'])}, entrées nettes {cs._fmt(e)}, stock de fin "
+                 f"{cs._fmt(fin['valeur_l'])} ; livraison manquante ou relevé faux à corriger")
+        alertes.append(motif)
+    elif conso is None:
         motif = deb["phrase"] if deb["valeur_l"] is None else fin["phrase"]
     elif fin_b is None:
         motif = "aucun relevé de fin : conso estimée = théorique, écart non mesurable"
@@ -202,13 +225,16 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
     pref = "ESTIMÉ REPORTÉ" if dep.motif_non_certifiable else "CERTIFIÉ REPORTÉ"
     depuis_ce = dep.jour > d1
     return {
-        "statut": "ANALYSE" if conso is not None else cs.NON_CALCULABLE, "motif": motif, "reserves": reserves, "alertes": alertes,
+        "statut": "ANALYSE" if conso is not None else cs.NON_CALCULABLE, "motif": motif, "conso_negative_l": cs._r(negative),
+        "non_certifiable": non_cert, "cuve_vide": bool(deb.get("cuve_vide") or fin.get("cuve_vide")),
+        "releve_a_faire": bool(deb.get("cuve_vide") or fin.get("cuve_vide") or deb.get("zero_refuse") or fin.get("zero_refuse")), "reserves": reserves, "alertes": alertes,
         "livraison_non_confirmee": bool(nc) or bool(fin_b and not fin_b.confirmee),
         "debut": {"jour": d0.isoformat(), "stock_l": cs._r(deb["valeur_l"]), "borne": dep.libelle,
                   "statut": CERTIFIE_REPORTE if n else cs.CERTIFIE, "confiance": cs.confiance(n), "depuis_releve": depuis_ce,
                   "libelle": (f"{pref} ({n} j)" if n else ("ESTIMÉ" if dep.motif_non_certifiable else "CERTIFIÉ"))
                              + (f" · départ au {d0:%d/%m}" if depuis_ce else ""), "phrase": deb["phrase"]},
-        "fin": {"jour": d2.isoformat(), "stock_l": cs._r(fin["valeur_l"]), "statut": st_fin, "libelle": lib_fin,
+        "fin": {"jour": d2.isoformat(), "stock_l": cs._r(fin["valeur_l"]), "statut": st_fin,
+                "libelle": "ESTIMÉ — cuve vide probable" if fin.get("cuve_vide") else lib_fin,
                 "confiance": cs.confiance(n_fin, fin["methode"]), "source": cs.LIBELLE_SOURCE.get(fin_b.source, fin_b.source) if fin_b else None,
                 "ref": fin_b.ref if fin_b else None, "phrase": fin["phrase"],
                 "donnees_refusees": [{**x, "jour": x["jour"].isoformat()} for x in refus]},
@@ -216,7 +242,7 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
         "conso_theorique_l": cs._r(theo["litres"]), "conso_theorique_methode": theo["libelle"],
         "conso_estimee": fin_b is None and conso is not None, "mesurable": mesurable,
         "ecart_l": cs._r(ecart), "seuil_l": cs._r(seuil),
-        "ecart_libelle": NON_MESURABLE if not mesurable else ("dans le seuil" if abs(ecart) <= seuil else "hors seuil"),
+        "ecart_libelle": NON_MESURABLE if not mesurable else f"non certifiable ({non_cert})" if non_cert else ("dans le seuil" if abs(ecart) <= seuil else "hors seuil"),
         "livraisons_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.LIVRAISON)),
         "rajouts_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.RAJOUT)),
         "retraits_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.RETRAIT)),
@@ -265,6 +291,7 @@ def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) 
     th = CC._th(actifs, min(t0, d1.replace(day=1)), min(hi, au - timedelta(days=1)))
     cph = CC.cph_mois_sites(th, actifs, min(t0, d1), hi, au)
     caps = CC._capacites(actifs)
+    base_ge = CC.sites_base_ge()
     out = {}
     for sid in actifs:
         mv = []
@@ -275,6 +302,11 @@ def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) 
                 m = cs.Mouvement(m.jour, m.litres, m.nature, qualifie_le=m.jour, ref=m.ref or str(pk))
             mv.append(CC.marquer_declarees(m, dems[sid], jdem))
         ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}))
+        recu = ctx.recu(max(d1, departs[sid].jour), d2)
+        if recu > 0 and CC.hors_ge(dems[sid], base_ge):     # A7
+            out[sid] = {"statut": cs.NON_CALCULABLE, "motif": f"{CC.MOTIF_HORS_GE} : {cs._fmt(recu)} reçus, hors conso", "hors_ge": True,
+                        "mouvements": CC.detail_mouvements(mv, d1, d2)}
+            continue
         bil = [CC._bilan_engine(b) for b in bt.get(sid, [])]
         for x, b in zip(bil, bt.get(sid, [])):
             x.variation_retenue_l = None if b.variation_retenue_l is None else float(b.variation_retenue_l)

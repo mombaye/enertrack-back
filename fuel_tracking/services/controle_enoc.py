@@ -20,7 +20,11 @@ REFUSE, RECENT, ANCIEN, SANS_REF, PONCTION, COMPTEUR, FUTUR, MUET, NON_INTEGRE =
     "TICKET_REFUSE", "VALIDE_RECENT", "VALIDE_ANCIEN", "SANS_NUMERO", "PONCTION_SANS_RETRAIT", "COMPTEUR_SUSPECT", "DATE_FUTURE",
     "SANS_DONNEE", "NON_INTEGRE")
 CONTREDIT = "ZERO_LITRE_AVEC_CM"
+NEGATIF, RELEVE, HORS_GE = "CONSO_NEGATIVE", "RELEVE_A_FAIRE", "LIVRAISON_SANS_GE"
 TYPES = {
+    NEGATIF: "Stock ou conso négatif : à corriger, envoi bloqué",
+    RELEVE: "Relevé à faire : cuve vide probable ou conso non estimable",
+    HORS_GE: "Livraison sur un site sans GE ni cuve (S5)",
     REFUSE: "Ticket refusé comme borne (la quantité reste une entrée)",
     RECENT: "Validé non clôturé, compté, livraison non confirmée",
     ANCIEN: "Validé non clôturé depuis trop longtemps, non compté",
@@ -37,8 +41,7 @@ COLONNES = (("type_libelle", "Anomalie"), ("site_id", "Site"), ("site_name", "No
             ("apres_l", "Niveau après (L)"), ("valeur", "Autre valeur"), ("motif", "Motif"))
 PONCTION_JOURS = 7          # retrait cherché à ± 7 jours sur le site source
 COMPTEUR_SITES_MIN = 3      # même valeur relevée sur au moins 3 sites
-RECUL_J = 90                # tickets validés non clôturés : validés depuis 90 jours au plus avant le début du mois
-CACHE = "fuel-controle-enoc-v2:"
+CACHE = "fuel-controle-enoc-v3:"
 
 
 def _cc():
@@ -119,6 +122,12 @@ def anomalies(mois: str, au: date | None = None) -> dict:
     caps = CC._capacites(ge)
     lignes: list[dict] = []
     avert: list[str] = []
+    notes: list[str] = []
+    # A5 : même règle de comptage que la vue Direction = les lignes Finance du mois
+    finance = CC.resume(mois)["lignes"]
+    comptees = {(s, x["ref"]) for s, x in CC.non_confirmees(finance)}
+    lo_valide = d0 - timedelta(days=CC.age_max_ticket())     # validée plus tôt : elle relevait déjà de la clôture précédente
+    anciens = [0, 0.0]
 
     def ajouter(typ, site, motif, jour=None, ref=None, tech=None, nature=None, avant=None, q=None, apres=None, valeur=None, compte=None):
         d = dems.get(site)
@@ -144,11 +153,15 @@ def anomalies(mois: str, au: date | None = None) -> dict:
             ajouter(FUTUR, site, f"date du {jour:%d/%m/%Y}, après aujourd'hui", jour=jour, **com)
         if t.statut == "VALIDEE":
             v = t.valide_le or t.demande_le
-            if v is None or not (d0 - timedelta(days=RECUL_J) <= v <= d1):
+            if v is None or v > d1:
+                continue
+            if v < lo_valide:
+                anciens[0] += 1
+                anciens[1] += abs(q or 0)
                 continue
             if mv is None and motif and "sans clôture" in motif:
                 ajouter(ANCIEN, site, motif, jour=v, compte=False, **com)
-            elif mv is not None and d0 <= mv.jour <= d1:
+            elif mv is not None and ((site, t.ref) in comptees if finance else d0 <= mv.jour <= j):
                 ajouter(RECENT, site, f"validé le {v:%d/%m/%Y}, pas encore clôturé : quantité approuvée comptée, bilan non certifiable",
                         jour=v, compte=True, **com)
         elif t.statut == "AUTRE" and brut["non_integration_cause"] and t.realise_le and d0 <= t.realise_le <= d1 and t.realise_l:
@@ -179,14 +192,38 @@ def anomalies(mois: str, au: date | None = None) -> dict:
         src = (brut["ponction_source_site_resolved"] or "").upper() or None
         tol = max(cs.TICKET_TOLERANCE_L, cs.TICKET_TOLERANCE_PCT / 100 * mv.litres)
         r = next((x for x in retraits if not x[2] and x[0] != site and (src is None or x[0] == src) and abs(x[1].litres - mv.litres) <= tol
-                  and abs((x[1].jour - mv.jour).days) <= PONCTION_JOURS), None) if src else None
+                  and abs((x[1].jour - mv.jour).days) <= PONCTION_JOURS), None)
         if r:
             r[2] = True
             continue
-        ajouter(PONCTION, site, ("aucun site source renseigné" if src is None else
+        ajouter(PONCTION, site, (f"aucune demande « Ponction retrait » de {cs._fmt(mv.litres)} (± {cs._fmt(tol)}) sur un autre site à ± {PONCTION_JOURS} jours"
+                                 if src is None else
                                  f"aucun retrait de {cs._fmt(mv.litres)} (± {cs._fmt(tol)}) sur {src} à ± {PONCTION_JOURS} jours"),
                 jour=mv.jour, valeur=f"site source : {src}" if src else None, compte=True, **com)
     ponctions = {"ajoutes_l": round(sum(x[2].litres for x in rajouts), 1), "retires_l": round(sum(x[1].litres for x in retraits), 1)}
+    avec_source = round(sum(x[2].litres for x in rajouts if x[1]["ponction_source_site_resolved"]), 1)
+    if rajouts and ponctions["retires_l"] < ponctions["ajoutes_l"]:
+        notes.append("Un retrait n'est compté que s'il a sa propre demande « Ponction retrait » dans ENOC."
+                     + (f" {cs._fmt(avec_source)} ajoutés nomment leur site source sans cette demande." if avec_source else ""))
+    if anciens[0]:
+        notes.append(f"{anciens[0]} demande(s) validée(s) avant le {lo_valide:%d/%m/%Y} et jamais clôturée(s) ({cs._fmt(anciens[1])}) : elles "
+                     "relèvent des mois précédents et ne sont pas dans cette liste.")
+
+    # Lignes Finance du mois : négatifs (C2), relevés à faire (C2, C6), livraisons sans GE ni cuve (A7)
+    fin_mois = j
+    for x in finance:
+        neg = next((x[k] for k in ("conso_negative_l", "conso_declaree_l", "stock_fin_l", "stock_debut_l") if (x.get(k) or 0) < -cs.EPS_L), None)
+        if neg is not None:
+            ajouter(NEGATIF, x["site_id"], (x.get("phrase") or "valeur négative").split(". ")[0], jour=fin_mois, valeur=cs._fmt(neg).replace("-", "−"), compte=False)
+        if x.get("releve_a_faire"):
+            ajouter(RELEVE, x["site_id"], next((a_ for a_ in x.get("alertes") or [] if "relevé à faire" in a_), x.get("phrase")), jour=fin_mois,
+                    valeur=x.get("libelle_statut"))
+        if x.get("hors_ge"):
+            for y in x.get("mouvements") or []:
+                if (y["litres"] or 0) > 0:
+                    ajouter(HORS_GE, x["site_id"], f"{CC.MOTIF_HORS_GE} : hors conso déclarée, GE mobile ou classement à vérifier",
+                            jour=date.fromisoformat(y["jour"]), ref=y["ref"], q=y["litres"], nature="Livraison" if y["nature"] == cs.LIVRAISON else "Ponction, ajout",
+                            compte=False)
 
     # Compteurs horaires
     contredits: list[tuple] = []
@@ -247,16 +284,23 @@ def anomalies(mois: str, au: date | None = None) -> dict:
     try:
         from fuel_tracking.services import relances_periodes_ouvertes as R
 
+        base_ge, hors = CC.sites_base_ge(), 0      # A5 : le parc GE est celui de la Base GE en vigueur
         for x in R.liste_j_moins_3(mois, au):
+            if base_ge and x["site_id"] not in base_ge:
+                hors += 1
+                continue
             dern = x["dernier_releve"]
             ajouter(MUET, x["site_id"], f"dernier relevé le {date.fromisoformat(dern):%d/%m/%Y}" if dern else "aucun relevé connu depuis 120 jours",
                     jour=date.fromisoformat(dern) if dern else None, valeur=x["source"])
+        if hors:
+            notes.append(f"{hors} site(s) avec cuve dans la clôture de novembre, mais sans GE dans la Base GE en vigueur, sont aussi sans donnée : "
+                         "ils restent dans les relances J−3.")
     except Exception:  # noqa: BLE001
         logger.exception("Liste des sites sans donnée ENOC impossible")
         avert.append("Liste des sites sans donnée ENOC non calculée.")
     ordre = list(TYPES)
     lignes.sort(key=lambda x: (ordre.index(x["type"]), x["site_id"], x["jour"] or ""))
-    return {"mois": mois, "du": d0.isoformat(), "au": d1.isoformat(), "gel": gel.isoformat(), "lignes": lignes, "avertissements": avert,
+    return {"mois": mois, "du": d0.isoformat(), "au": d1.isoformat(), "gel": gel.isoformat(), "lignes": lignes, "avertissements": avert, "notes": notes,
             "ponctions": ponctions}
 
 
@@ -310,7 +354,7 @@ def excel(r: dict) -> bytes:
     ws.append([])
     ws.append(["Ponctions ajoutées (L)", r["ponctions"]["ajoutes_l"]])
     ws.append(["Ponctions retirées (L)", r["ponctions"]["retires_l"]])
-    for a in r["avertissements"]:
+    for a in [*r["avertissements"], *(r.get("notes") or [])]:
         ws.append([a])
     ws.column_dimensions["A"].width = 60
     w2 = wb.create_sheet("Anomalies")

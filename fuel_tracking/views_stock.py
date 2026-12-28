@@ -989,7 +989,9 @@ class ClosingUploadView(APIView):
         from fuel_tracking.services.closing_upload import SOURCE_TYPE, pending_files
 
         batches = FuelImportBatch.objects.filter(source_type=SOURCE_TYPE).select_related("received_by").order_by("-received_at")[:10]
-        return Response({"lots": [_closing_lot(b) for b in batches], "en_attente": pending_files(),
+        from fuel_tracking.services.sources_fuel import cloture_s5
+
+        return Response({"lots": [_closing_lot(b) for b in batches], "en_attente": pending_files(), "cloture_demarrage": cloture_s5(),
                          "peut_envoyer": _peut_importer(request.user)})
 
     def post(self, request):

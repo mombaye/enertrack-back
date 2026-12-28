@@ -350,9 +350,9 @@ class EnvoiTests(TestCase):
         from fuel_tracking.models import ClotureCarburantMois as C
 
         wb = load_workbook(BytesIO(CL.fichier_finance(C.objects.get())[1]))
-        self.assertIn("Mouvements", wb.sheetnames)
+        self.assertIn("Mouvements ENOC", wb.sheetnames)
         tetes = [c.value for c in wb["Export Finance par site"][1]]
-        for t in ("Statut du stock au dernier jour", "Confiance", "Verdict des bilans mesurés", "Écart d'inventaire (L)", "Livraison non confirmée"):
+        for t in ("Statut du stock au dernier jour", "Confiance", "Verdict du bilan terrain", "Écart d'inventaire (L)", "Livraisons non confirmées (L)"):
             self.assertIn(t, tetes)
         self.assertNotIn("Nbre de jour Mois actuel", [r[0].value for r in wb["Finance"].iter_rows()])
 
@@ -401,7 +401,7 @@ class CommandesTests(Base):
         t = out.getvalue()
         for i in range(1, 16):
             self.assertIn(f"P1-{i} ", t)
-        for x in ("P2 E7 ", "P2 Doc ", "A10 "):
+        for x in ("P2 E7 ", "P2 Doc ", "A10 ", *(f"C{i} " for i in range(1, 7)), *(f"A{i} " for i in range(1, 8))):
             self.assertIn(x, t)
         self.assertNotIn("Traceback", t)
         self.assertNotIn("interrompu", t)

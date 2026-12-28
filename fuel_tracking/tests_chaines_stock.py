@@ -211,7 +211,7 @@ class MatriceTests(Approx, SimpleTestCase):
 
     def test_c4_t19_aucune_donnee_periode_ouverte(self):
         x = self.dec([])
-        self.check(x, None, None, None, 380, "ESTIMÉ PROJETÉ (−31 j)", 620)
+        self.check(x, None, None, None, 380, "ESTIMÉ PROJETÉ depuis la clôture (−31 j)", 620)
         self.assertEqual(x["confiance"], "TRES_FAIBLE")
         v = x["certification"]
         self.assertEqual(v["libelle"], "PÉRIODE OUVERTE (31 j)")
@@ -258,7 +258,7 @@ class MatriceTests(Approx, SimpleTestCase):
 
     def test_c9_releve_hors_capacite_periode_ouverte(self):
         x = self.dec([rel(D(2026, 12, 31), 5263.0)])
-        self.check(x, None, None, None, 380, "ESTIMÉ PROJETÉ (−31 j)", 620)
+        self.check(x, None, None, None, 380, "ESTIMÉ PROJETÉ depuis la clôture (−31 j)", 620)
         self.assertIn("capacité", x["bilans"][0].refus[0]["motif"])
 
     def test_c10_site_sans_cuve(self):
@@ -488,8 +488,15 @@ class CascadeTests(Approx, SimpleTestCase):
         c = ctx()
         b = cs.bilan_mesure(Borne(D(2026, 11, 30), 100.0, cs.RELEVE_ENOC), None, c)
         sf = cs.stock_dernier_jour(D(2026, 12, 31), [b], c)
-        self.near(sf["valeur_l"], 100 - 620)
-        self.assertTrue(any("bornes physiques" in a for a in sf["alertes"]))
+        self.near(sf["valeur_l"], 0)                      # C2 (28/12/2026) : une cuve ne descend pas sous 0
+        self.near(sf["brut_l"], 100 - 620)
+        self.assertEqual(cs.libelle_statut(sf), "ESTIMÉ — cuve vide probable")
+        self.assertTrue(any("relevé à faire" in a for a in sf["alertes"]))
+        # au-dessus de la capacité : alerte, jamais de correction
+        plein = ctx(liv(D(2026, 12, 5), 3000.0))
+        haut = cs.stock_dernier_jour(D(2026, 12, 31), [cs.bilan_mesure(Borne(D(2026, 11, 30), 100.0, cs.RELEVE_ENOC), None, plein)], plein)
+        self.near(haut["valeur_l"], 100 + 3000 - 620)
+        self.assertTrue(any("bornes physiques" in a for a in haut["alertes"]))
 
     def test_confiance_paliers(self):
         self.assertEqual([cs.confiance(n) for n in (0, 3, 4, 7, 8, 15, 16)],

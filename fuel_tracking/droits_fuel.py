@@ -69,7 +69,8 @@ def peut(user, action: str) -> bool:
     if getattr(user, "role", None) == ADMIN:   # l'admin plateforme a tous les droits Fuel (décision du 17/12/2026)
         return True
     if not mode_strict():
-        return getattr(user, "role", None) in LEGACY_ROLES
+        # A3 (28/12/2026) : le Fuel Manager valide les vols et vidanges, même avant l'arrivée d'un Energy Desk Manager local
+        return getattr(user, "role", None) in LEGACY_ROLES or (action == VALIDER_QUANTITE and getattr(user, "role_fuel", "") == FUEL_MANAGER)
     return getattr(user, "role_fuel", "") in MATRICE.get(action, set())
 
 
