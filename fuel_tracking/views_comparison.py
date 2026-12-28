@@ -271,7 +271,7 @@ def _cached_totals(d_from, d_to, p, rows):
         vchaine = None
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), vchaine],
                      default=str)
-    key = "fuel-conso-totaux-v39:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v40:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -288,8 +288,9 @@ def _cached_totals(d_from, d_to, p, rows):
 
         # « Nbre de site » de l'en-tête = toujours le nombre de sites du fichier Base GE en vigueur (08/12/2026) ; le tableau ne change pas
         ref = latest_site_count()
+        # un filtre de colonne (« comme Excel ») est un filtre comme les autres : les totaux portent alors sur les seules lignes gardées
         sans_filtre = not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end",
-                                                                                              CF.PARAM, "colonne", "tri", "seuil",
+                                                                                              "colonne", "tri", "seuil",
                                                                                               "seuil_target", "seuil_mensuel")}
         from fuel_tracking.services.moteur_unique import lignes_hors_tableau
 

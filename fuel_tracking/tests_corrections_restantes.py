@@ -382,6 +382,26 @@ class AlignementTests(Base):
         self.assertNotIn("SOLAIRE", {x["site_id"] for x in c["lignes"] if x["type"] == K.MUET})
         self.assertTrue(any("1 demande(s) validée(s) avant" in x for x in c["notes"]))
 
+    def test_a1_totaux_et_perimetre_avec_un_filtre_de_colonne(self):
+        """Un filtre de colonne est un filtre : le périmètre et les totaux portent sur les seules lignes gardées, sans site ajouté."""
+        import json
+
+        for s in ("A", "B", "HORS_PARC"):
+            demarrage(s)
+            self.rythme[s] = 10          # 600 − 10 × 31 = 290 L au 31/12
+        self.base_ge("A", "B")
+        self.mois(au=D(2026, 12, 28))
+        c, _ = admin()
+        q = {"date_debut": "2026-12-01", "date_fin": "2026-12-31"}
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            tout = c.get("/api/fuel-tracking/consommations/", q).json()
+            un = c.get("/api/fuel-tracking/consommations/", {**q, "filtres_colonnes": json.dumps({"site_id": ["A"]})}).json()
+        p, f = tout["vue_ensemble"]["perimetre"], un["vue_ensemble"]["perimetre"]
+        self.assertEqual((tout["total"], p["sites"], p["hors_tableau"]), (2, 3, 1))
+        self.assertEqual((un["total"], f["sites"], f["hors_tableau"]), (1, 1, 0))
+        k = "estimation_stock_fin_l"
+        self.assertEqual([x["kpis_closing"]["kpis"][k]["valeur"] for x in (tout, un)], [870, 290])
+
     def test_a6_import_de_novembre_visible(self):
         demarrage("A")
         demarrage("B")

@@ -214,7 +214,7 @@ def perimetre(rows: list[dict], d1: date, d2: date) -> dict:
         motifs.setdefault(k, []).append(s)
     hors = sum(1 for x in rows if x.get("hors_tableau"))
     return {"sites": len(ids), "calcules": len(calc), "exclus": [{"motif": k, "sites": len(l_), "ids": sorted(l_)[:20]} for k, l_ in sorted(motifs.items(), key=lambda x: -len(x[1]))],
-            "hors_tableau": hors, "hors_tableau_note": "sites de la clôture de novembre absents du tableau (GE mobiles, sites sortis du parc) : "
+            "hors_tableau": hors, "hors_tableau_note": "sites ajoutés depuis la clôture de novembre (GE mobiles, sites boostés ou sortis du parc) : "
                                                        "comptés dans les totaux",
             "sites_boostes": sum(1 for x in rows if x.get("boost")), "chaine": len(vals), "sans_cuve": len(sc), "type": r["type"]}
 
