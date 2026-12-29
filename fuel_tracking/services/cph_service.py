@@ -465,7 +465,7 @@ def compute_period_summary(start: date, end: date, country: str | None = None, z
     """
     from django.core.cache import cache
 
-    key = "fuel_cph:" + hashlib.sha1(repr((start, end, country, zone, data_version())).encode()).hexdigest()
+    key = "fuel_cph-v2:" + hashlib.sha1(repr((start, end, country, zone, data_version())).encode()).hexdigest()
     try:
         rows = cache.get(key)
     except Exception:

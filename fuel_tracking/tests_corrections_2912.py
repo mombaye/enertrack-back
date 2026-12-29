@@ -202,8 +202,8 @@ class CertificationUnique(Base):
         return {"site_id": sid, "perimetre": E.PERIMETRE_GE, "conso_theorique_l": Decimal(th), "cph_days": 31, "rapprochement": {}, "rapprochement_statut": None}
 
     def _val(self, retenue, statut, libelle, motif=None, estimee=False):
-        return {"retenue_l": retenue, "stock_initial_l": 1000, "stock_final_l": 380, "livraisons_l": 0, "rajouts_l": 0, "retraits_l": 0, "enoc": True,
-                "certification_unique": {"statut": statut, "libelle": libelle, "motif": motif}, "estimee": estimee}
+        return {"retenue_l": retenue, "conso_comparee_l": retenue, "theorique_l": 620, "theorique_comparee_l": 620, "ecart_l": None if estimee else retenue - 620, "stock_initial_l": 1000, "stock_final_l": 380, "livraisons_l": 0, "rajouts_l": 0, "retraits_l": 0, "enoc": True,
+                "type": "MOIS", "certification_unique": {"statut": statut, "libelle": libelle, "motif": motif}, "estimee": estimee}
 
     def test_controle_cph_un_bilan_estime_n_est_jamais_certifie(self):
         rows = [self._row(s) for s in ("ESTIME", "CERTIFIE", "ECART", "LIVRAISON")]
@@ -215,7 +215,7 @@ class CertificationUnique(Base):
         x = {r["site_id"]: r for r in rows}
         self.assertEqual({s: r["rapprochement_statut"] for s, r in x.items()},
                          {"ESTIME": E.R_DONNEES_INCOMPLETES, "CERTIFIE": E.R_CERTIFIE, "ECART": E.R_NON_CERTIFIE, "LIVRAISON": E.R_DONNEES_INCOMPLETES})
-        self.assertEqual((x["ESTIME"]["rapprochement"]["ecart_l"], x["ESTIME"]["rapprochement"]["conso_stock_l"]), (None, None))
+        self.assertEqual((x["ESTIME"]["rapprochement"]["ecart_l"], x["ESTIME"]["rapprochement"]["conso_stock_l"]), (None, 620))      # montrée comme dans Suivi Conso, sans écart ni verdict
         self.assertIn("écart non mesurable", x["ESTIME"]["rapprochement"]["motifs"][0])
         self.assertEqual(x["LIVRAISON"]["rapprochement"]["ecart_l"], 10)              # l'écart reste affiché, pour information
         self.assertEqual(x["LIVRAISON"]["statut_rapprochement_calcul"], E.SR_CALCULE)

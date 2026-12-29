@@ -66,7 +66,10 @@ class Regularisation(Base):
         self.assertLess(abs(av["delta_l"]), 1)
         self.assertEqual(av["alerte"], "Conforme")
         self.assertAlmostEqual(an["meme_perimetre"]["variation_l"], mu["conso_comparee_l"], places=0)      # même base dans la synthèse
-        self.assertAlmostEqual(v["retenue_l"], mu["conso_comparee_l"], places=1)                           # et dans Contrôle CPH
+        self.assertAlmostEqual(v["conso_comparee_l"], mu["conso_comparee_l"], places=1)                    # et dans Contrôle CPH
+        self.assertAlmostEqual(v["retenue_l"], mu["conso_l"], places=1)                                    # qui affiche la même conso que Suivi Conso
+        self.assertAlmostEqual(v["regularisation_l"], regul, places=1)
+        self.assertAlmostEqual(v["ecart_l"], mu["ecart_l"], places=1)
         cert = next(g for g in an["groupes"] if g["cle"] == "certifies")
         for g in (cert, an["meme_perimetre"]):                                                             # la ligne se relit : elle donne sa régularisation
             self.assertAlmostEqual(g["regularisation_l"], regul, places=0)
@@ -262,7 +265,7 @@ class Chevauchement(BaseApi):
         k = c["kpis_closing"]["kpis"]["estimation_conso_mois_l"]
         self.assertEqual((k["chaine"], k["valeur"]), ("analyse", c["vue_ensemble"]["indicateurs"][1]["valeur"]))
         self.assertTrue(VC._periode_analyse(NOV1, D31))
-        self.assertTrue(VC._periode_analyse(D1, D(2027, 1, 31)))                                             # Contrôle CPH : bilans terrain sur un mois seulement
+        self.assertFalse(VC._periode_analyse(D1, D(2027, 1, 31)))                                            # Contrôle CPH branché sur Suivi Conso (29/12/2026) : mois pleins, mêmes statuts que lui
         self.assertFalse(VC._periode_analyse(D1, D31))
         self.assertFalse(VC._periode_analyse(NOV1, NOV30))
 
@@ -491,8 +494,8 @@ class CompteurUnique(BaseApi):
     def _row(self, th):
         return {"site_id": "A", "perimetre": E.PERIMETRE_GE, "conso_theorique_l": Decimal(th), "cph_days": 31, "blocked_days": {}, "statut_cph": "CPH_COMPLET"}
 
-    def _val(self, retenue, statut, libelle, motif=None):
-        return {"A": {"retenue_l": retenue, "stock_initial_l": 1000, "stock_final_l": 380, "enoc": True,
+    def _val(self, retenue, statut, libelle, motif=None, theo=620):
+        return {"A": {"retenue_l": retenue, "conso_comparee_l": retenue, "theorique_l": theo, "theorique_comparee_l": theo, "ecart_l": retenue - theo, "type": "MOIS", "stock_initial_l": 1000, "stock_final_l": 380, "enoc": True,
                       "certification_unique": {"statut": statut, "libelle": libelle, "motif": motif}}}
 
     def test_mois_non_calcule_pas_de_compteur_jamais_zero(self):
@@ -501,7 +504,7 @@ class CompteurUnique(BaseApi):
 
     def test_controle_cph_theorique_nulle_et_non_certifiable(self):
         rows = [self._row("0")]
-        R.appliquer(rows, D1, D31, valeurs=self._val(0, "CERTIFIE", "Certifié"))
+        R.appliquer(rows, D1, D31, valeurs=self._val(0, "CERTIFIE", "Certifié", theo=0))
         self.assertIsNone(rows[0]["rapprochement"]["ecart_pct"])
         self.assertIn("écart % non calculable", rows[0]["rapprochement"]["motifs"][0])
         rows = [self._row("620")]

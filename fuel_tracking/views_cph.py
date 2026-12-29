@@ -32,6 +32,7 @@ from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from fuel_tracking.services import cph_controle as CC
 from fuel_tracking.services import cph_engine as E
 from fuel_tracking.services import cph_matching as M
 from fuel_tracking.services.cph_health import cph_health, freshness
@@ -94,6 +95,13 @@ def _reconciliation_dict(r: dict | None):
         "statut": r["statut"], "motifs": r["motifs"],
         "certification": r.get("certification"), "statut_ancien": r.get("statut_ancien"),
         "source_comparaison": r.get("source_comparaison", "STOCK_CPH"),
+        # Suivi Conso Fuel (29/12/2026) : heures et CPH retenus par cet écran ; heures_comparees_h sert au CPH réel
+        "heures_h": _f(r.get("heures_h"), 1), "heures_source": r.get("heures_source"), "heures_comparees_h": _f(r.get("heures_comparees_h"), 1),
+        "cph_l_h": _f(r.get("cph_l_h")), "regularisation_l": _f(r.get("regularisation_l")),
+        # affiché = chiffre de Suivi Conso Fuel ; comparé = terme de l'écart (théorique ramenée à tous les jours, conso hors régularisation)
+        "conso_comparee_l": _f(r.get("conso_comparee_l")), "theorique_comparee_l": _f(r.get("theorique_comparee_l")),
+        "conso_estimee": bool(r.get("conso_estimee")), "borne_estimee": bool(r.get("borne_estimee")), "conso_motif": r.get("conso_motif"), "theorique_motif": r.get("theorique_motif"),
+        "stock_initial_statut": r.get("stock_initial_statut"), "stock_final_statut": r.get("stock_final_statut"),
     }
 
 
@@ -111,11 +119,12 @@ BLOCAGE_LABELS = {
     "RUNTIME_ABSENT": ("cph", "Aucune heure de marche GE fiable"),
     "PUISSANCE_ABSENTE": ("cph", "Puissance GE non disponible"),
     "HORS_COURBE": ("cph", "Charge GE hors du domaine de la courbe"),
-    "CPH_PARTIEL": ("cph", "CPH incomplet sur la période du relevé"),
+    "CPH_PARTIEL": ("cph", "Conso théorique absente : heures de marche ou CPH incomplets"),
     "OBSERVATION_ABSENTE": ("rapprochement", "Aucun relevé de stock sur la période"),
     "OBSERVATION_INCOMPLETE": ("rapprochement", "Relevé de stock incomplet ou non validé"),
     "NON_CERTIFIABLE": ("rapprochement", "Écart calculé mais non certifiable : borne ou livraison estimée"),
     "LIVRAISONS_ENOC": ("rapprochement", "Livraisons ENOC à contrôler"),
+    "HORS_SUIVI_CONSO": ("rapprochement", "Site absent de Suivi Conso Fuel, ou suivi à part (boosté)"),
     "HORS_PERIMETRE_GE": ("cph", "Site sans GE confirmé par Snowflake : hors calcul carburant"),
 }
 
@@ -141,9 +150,27 @@ def _ge(r: dict) -> bool:
     return r.get("perimetre", E.PERIMETRE_GE) == E.PERIMETRE_GE
 
 
+def _blocage_stock(rec: dict) -> str:
+    if rec.get("certification_unique_calculee"):
+        return "NON_CERTIFIABLE"
+    if rec.get("livraisons_statut") == E.LIVRAISONS_ENOC_A_CONTROLER:
+        return "LIVRAISONS_ENOC"
+    return "OBSERVATION_INCOMPLETE"
+
+
 def _blocage_code(r: dict) -> str | None:
     if not _ge(r):
         return "HORS_PERIMETRE_GE"
+    rec = r["rapprochement"]
+    if r.get("rapprochement_statut") in (E.R_CERTIFIE, E.R_NON_CERTIFIE):
+        return None                  # un site qui a un verdict n'est pas bloqué
+    if rec and rec.get("hors_suivi"):
+        return "HORS_SUIVI_CONSO"
+    # Comparaison faite sur Suivi Conso Fuel : ce qui manque est lu dans cet écran (stock, heures ou CPH), pas dans l'abaque
+    if rec and rec.get("source_comparaison") == "CONSO_RETENUE":
+        if rec["statut"] == E.R_DONNEES_INCOMPLETES:
+            return _blocage_stock(rec)
+        return "RUNTIME_ABSENT" if rec.get("heures_h") is None else "CPH_PARTIEL"
     if r["data_issue"]:
         return "DONNEES_SITE"
     if r["curve"] is None:
@@ -157,15 +184,10 @@ def _blocage_code(r: dict) -> str | None:
         return _DAY_STATUS_CODES[max(blocking, key=blocking.get)] if blocking else "RUNTIME_ABSENT"
     # Un CPH partiel sur la période ne bloque que s'il manque sur la fenêtre du
     # relevé : c'est le rapprochement qui le dit (statut CPH_NON_CALCULE).
-    rec = r["rapprochement"]
     if rec is None:
         return "OBSERVATION_ABSENTE"
     if rec["statut"] == E.R_DONNEES_INCOMPLETES:
-        if rec.get("certification_unique_calculee"):
-            return "NON_CERTIFIABLE"
-        if rec.get("livraisons_statut") == E.LIVRAISONS_ENOC_A_CONTROLER:
-            return "LIVRAISONS_ENOC"
-        return "OBSERVATION_INCOMPLETE"
+        return _blocage_stock(rec)
     if rec["statut"] == E.R_CPH_NON_CALCULE:
         return "CPH_PARTIEL"
     return None
@@ -181,10 +203,10 @@ def _blocage(r: dict) -> dict | None:
         detail = r["data_issue"]
     elif code == "HORS_PERIMETRE_GE":
         detail = (r["motif_cph"] or {}).get("detail")
+    elif etape == "rapprochement" or code == "CPH_PARTIEL" or rec.get("source_comparaison") == "CONSO_RETENUE":
+        detail = next((m for m in rec.get("motifs", []) if m), None)
     elif r["curve"] is None:
         detail = r["curve_reason"]
-    elif etape == "rapprochement" or code == "CPH_PARTIEL":
-        detail = next((m for m in rec.get("motifs", []) if m), None)
     else:
         day_status = {v: k for k, v in _DAY_STATUS_CODES.items()}.get(code)
         detail = next((m for m in r["motifs"] if day_status and m.startswith(day_status)), None)
@@ -192,7 +214,9 @@ def _blocage(r: dict) -> dict | None:
 
 
 def _site_summary(r: dict) -> dict:
+    reel, reel_motif = CC.cph_reel(r)
     return {
+        "controle": CC.groupe(r), "cph_reel_l_h": _f(reel), "cph_reel_motif": reel_motif,
         "blocage": _blocage(r),
         "perimetre": r.get("perimetre", E.PERIMETRE_GE),
         "hors_referentiel": r.get("hors_referentiel", False),
@@ -440,6 +464,9 @@ def _apply_table_filters(rows: list[dict], params) -> list[dict]:
     pw = (params.get("power_source") or "").strip()
     if pw:
         rows = [r for r in rows if (r["power_source_main"] or "AUCUNE") == pw]
+    gr = (params.get("controle") or "").strip()
+    if gr:
+        rows = [r for r in rows if CC.groupe(r) == gr]
     st = (params.get("statut") or "").strip()
     if st:
         rows = [r for r in rows if r["rapprochement_statut"] == st]
@@ -513,6 +540,7 @@ def _synthesis(all_rows: list[dict]) -> dict:
                                      != (r["rapprochement_statut"] == E.R_CERTIFIE))),
         "donnees_incompletes": count(lambda r: r["rapprochement_statut"] == E.R_DONNEES_INCOMPLETES),
         "rapprochement_cph_non_calcule": count(lambda r: r["rapprochement_statut"] == E.R_CPH_NON_CALCULE),
+        "controle": CC.synthese(rows),
         "blocages": _blocages_summary(rows),
         "couvertures": _couvertures(rows),
         "diagnostic_blocages": _diagnostic_blocages(rows),
@@ -607,7 +635,7 @@ def _compute(request, with_daily: bool = True):
     fn = compute_period if with_daily else compute_period_summary
     rows = fn(start, end, country=request.query_params.get("country") or None,
               zone=request.query_params.get("zone") or None)
-    # Lot R3 § 3.3 : sur un mois entier, comparaison à la conso retenue de Suivis Consommations (période libre : inchangé)
+    # Toute période : conso réelle, théorique, heures, CPH, écart et statut de Suivi Conso Fuel (29/12/2026)
     from fuel_tracking.services.cph_conso_retenue import appliquer
 
     request._cph_comparaison = appliquer(rows, start, end)
@@ -665,6 +693,8 @@ class CphPeriodView(APIView):
                                 regle_ecran="Inventaire Snowflake (dg_count > 0)")
         cible = _cible_verdict(rows, perimetre_ge)
         filtered = _apply_table_filters(rows, request.query_params)
+        if request.query_params.get("tri") == "priorite":
+            filtered = sorted(filtered, key=CC.priorite)
         try:
             page = max(1, int(request.query_params.get("page", 1)))
             limit = min(200, max(1, int(request.query_params.get("limit", 50))))
@@ -756,21 +786,24 @@ EXPORT_HEADER = [
     "load_ac_mediane_kw", "load_ac_mediane_p_dc_entree_kw", "load_ac_diviseur", "load_ac_motif",
     "batterie",
     "formule", "version_regle",
+    # Base de la comparaison (29/12/2026) : valeurs de Suivi Conso Fuel ; écart = conso_comparee_l − conso_theorique_comparee_l
+    "base_comparaison", "conso_theorique_retenue_l", "conso_comparee_l", "conso_theorique_comparee_l", "regularisation_hors_ecart_l", "heures_retenues_h", "source_heures_retenues", "cph_retenu_l_h", "cph_reel_l_h", "groupe_controle",
 ]
 FORMULA = ("charge = P_GE / (kVA × 0,8) ; CPH = a·charge² + b·charge + c ; conso estimée = runtime × CPH ; "
-           "conso_stock = initial + livraisons + rajouts − retraits − vols − vidanges − final ; écart = conso_stock − conso_théorique")
+           "conso_stock = initial + livraisons + rajouts − retraits − vols − vidanges − final ; écart = conso comparée − conso théorique comparée "
+           "(Suivi Conso Fuel : heures retenues × CPH retenu, ramené à tous les jours de la période ; conso hors régularisation d'un mois déjà envoyé)")
 
 
 HORS_CERTIFICATION = {"CERTIFIE": "ECART_DANS_SEUIL", "NON_CERTIFIE": "ECART_HORS_SEUIL"}
 
 
 def _periode_analyse(start, end) -> bool:
-    """À partir de décembre 2026, seul un mois entier lit les bilans terrain (`cph_conso_retenue`) : toute autre période est dite dans ou
-    hors seuil, jamais « certifiée » (écran et export)."""
-    from fuel_tracking.services import cph_conso_retenue as CR
+    """À partir de décembre 2026, seuls des mois entiers lisent les bilans terrain : toute autre période est dite dans ou hors seuil,
+    jamais « certifiée » (écran et export), comme Suivi Conso Fuel."""
     from fuel_tracking.services import moteur_unique as MU
+    from fuel_tracking.services import periode_chaines as PC
 
-    return MU.concerne(end) and not CR.mois_entier(start, end)
+    return MU.concerne(end) and PC.type_periode(start, end)[0] == PC.ANALYSE
 
 
 def _csv_rows(rows: list[dict], only_anomalies: bool, analyse: bool = False):
@@ -820,6 +853,9 @@ def _csv_rows(rows: list[dict], only_anomalies: bool, analyse: bool = False):
                 " ; ".join(rec.get("motifs", [])) or ("aucune observation de stock sur la période" if not rec else ""),
                 *_power_columns(r, d, ac),
                 FORMULA, E.RULE_VERSION,
+                rec.get("source_comparaison") or ("STOCK_CPH" if rec else ""), _f(rec.get("conso_theorique_l")), *(_f(x) for x in (CC.compare(rec) if rec else (None, None))),
+                _f(rec.get("regularisation_l")), _f(rec.get("heures_h"), 1), rec.get("heures_source") or "",
+                _f(rec.get("cph_l_h")), _f(CC.cph_reel(r)[0]), CC.groupe(r) or "",
             ]
 
 

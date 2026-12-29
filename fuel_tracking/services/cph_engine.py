@@ -916,6 +916,7 @@ def reconcile(obs: Observation, day_rows: dict, settings: EngineSettings) -> dic
     days = list(daterange(obs.start, obs.end))
     computed = [day_rows[d]["conso_l"] for d in days if d in day_rows and day_rows[d]["conso_l"] is not None]
     conso_th = sum(computed, D0) if len(computed) == len(days) else None
+    heures = [day_rows[d]["runtime_h"] for d in days if d in day_rows and day_rows[d]["runtime_h"] is not None]
     livraisons_statut = LIVRAISONS_ENOC_RACCORDEES if settings.enoc_deliveries_connected else LIVRAISONS_ENOC_A_CONTROLER
     base = {
         "observation_start": obs.start, "observation_end": obs.end,
@@ -925,6 +926,7 @@ def reconcile(obs: Observation, day_rows: dict, settings: EngineSettings) -> dic
         "observation_status": obs.observation_status, "import_file": obs.import_file,
         "livraisons_statut": livraisons_statut,
         "conso_theorique_l": conso_th, "jours_conso_calculee": len(computed), "jours_observation": len(days),
+        "heures_h": sum(heures, D0) if len(heures) == len(days) else None,
         "conso_stock_l": None, "ecart_l": None, "ecart_pct": None,
     }
     motifs = []
