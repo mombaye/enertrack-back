@@ -38,7 +38,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **o):
         self.n = {"OK": 0, "KO": 0, "INFO": 0}
-        for f in (self.novembre, self.finance, self.tickets, self.vols, self.controle, self.moteur, self.points_p2, self.corrections_c, self.corrections_a, self.version5):
+        for f in (self.novembre, self.finance, self.tickets, self.vols, self.controle, self.moteur, self.points_p2, self.corrections_c, self.corrections_a, self.version5, self.lot1):
             try:
                 f(o)
             except Exception as e:  # noqa: BLE001 — un contrôle en erreur n'arrête pas les autres
@@ -464,6 +464,32 @@ class Command(BaseCommand):
                   + (", ".join(f"{x['ref']} ({_l(x['quantite_l'])}) {x['motif']}" for x in dem if "site non reconnu" in str(x["motif"])) or "aucun"))
         co = [s for s, z in rows.items() if (z.get("inventaire") or {}).get("coherence_inventaire") == "À vérifier"]
         self.dire(None, "A9 v5", "Cohérence inventaire : facturé sans GE, mais GE ou stock présent", f"{len(co)} site(s) à vérifier {co[:10]}")
+
+    def lot1(self, o):
+        """Lot 1 de l'audit du 29/12/2026 : ce qui peut fausser ou bloquer l'envoi de décembre sans que personne le voie."""
+        from core.mail import motif_mail_non_pret
+        from core.sync_freshness import EN_RETARD, sync_freshness
+        from fuel_tracking.models import FuelCommandeCycle
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services import cloture_mois as CM
+        from fuel_tracking.services import commande_cycle as C
+        from fuel_tracking.services import relances_periodes_ouvertes as R
+
+        muettes = CC.sources_bloquantes(CC.dernieres_sources_non_lues(o["mois"]))
+        self.dire(not muettes, "Audit 1", "Toutes les sources ont répondu au dernier calcul du mois",
+                  " ; ".join(muettes) + (" → relancer calculer_chaine_comptable" if muettes else ""))
+        retard = [x["libelle"] for x in sync_freshness()["sources"] if x["cle"] in ("fuel_enoc", "fuel_daily_facts") and x["etat"] == EN_RETARD]
+        self.dire(not retard, "Audit 1", "Synchronisations ENOC et heures Snowflake à l'heure", " ; ".join(retard))
+        motif, dest = motif_mail_non_pret(), CM.destinataires()
+        self.dire(motif is None and bool(dest), "Audit 2", "Mail à la Finance prêt : serveur réglé et destinataires connus",
+                  " ; ".join(x for x in (motif, None if dest else "FUEL_FINANCE_DESTINATAIRES vide") if x) or f"{len(dest)} destinataire(s)")
+        a_refaire = [(c.mois, m) for c in FuelCommandeCycle.objects.filter(gelee=False) for m in [C.recalcul_requis(c)] if m]
+        self.dire(not a_refaire, "Audit 3", "Commandes en préparation calculées avec la clôture de novembre",
+                  " ; ".join(f"{m} : {motif_}" for m, motif_ in a_refaire))
+        rouges = {"non_partie", "manquee"}
+        for e in R.etat_relances(o["mois"])["etapes"]:
+            self.dire(False if e["statut"] in rouges else True if e["partie"] else None, "Audit 7", f"Relance {e['etape'].upper()}",
+                      f"{e['statut']} ; fenêtre du {e['due_du']:%d/%m} au {e['due_au']:%d/%m}" + (f" ; {e['motif']}" if e["motif"] else ""))
 
     def points_p2(self, o):
         """Points P2 du document et remarque A10 de l'audit (le chaînage, la certification et les relances : verifier_addendum_v121)."""

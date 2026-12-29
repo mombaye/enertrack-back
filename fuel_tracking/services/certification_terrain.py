@@ -144,6 +144,8 @@ def _recalculer_site(site_id: str) -> None:
         m = CC.mois_ouvert()
         if m and CC.mois_calculable(m)[0]:
             CC.calculer_mois(m, {site_id})
+    except CC.SourcesNonLues as e:       # décision enregistrée ; elle entre dans les chiffres au prochain calcul complet
+        logging.getLogger(__name__).warning("Site %s pas recalculé après la décision : %s", site_id, e)
     except Exception:  # noqa: BLE001
         logging.getLogger(__name__).exception("Recalcul du site %s après qualification impossible", site_id)
 

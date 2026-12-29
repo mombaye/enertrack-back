@@ -19,7 +19,7 @@ from datetime import date, timedelta
 from fuel_tracking.services import chaines_stock as cs
 
 logger = logging.getLogger(__name__)
-CACHE = "fuel-moteur-unique-v12:"
+CACHE = "fuel-moteur-unique-v13:"
 TTL = 6 * 3600
 REGULARISEE = "régularisée"          # statut d'une perte validée après l'envoi de son mois (chaine_comptable)
 SOURCE_THEO = "Heures GE retenues × CPH"
@@ -136,6 +136,29 @@ def temps_non_fiable(detail: dict | None, baisse: float | None, du: str, au: str
     return f"temps de marche non fiable : 0 h lue ({detail.get('source') or 'source n.d.'}), alors que la cuve a baissé de {cs._fmt(baisse)} entre les relevés du {j(du)} et du {j(au)}"
 
 
+def _debut_fige(d1: date, ligne: dict) -> dict:
+    return {"jour": d1.isoformat(), "stock_l": ligne.get("stock_debut_l"), "libelle": "STOCK FIGÉ AU 1ER", "statut": "FIGE",
+            "phrase": "stock comptable figé du mois précédent, reçu par la Finance"}
+
+
+def _mois_bloque(t: str, mois: list[str], d1: date, motif: str, du_mois: dict[str, dict[str, dict]], mvts: dict[str, list[dict]]) -> dict:
+    """Un mois demandé n'est pas encore calculable (mois précédent pas envoyé à la Finance) : tous les sites de la clôture restent dans la
+    chaîne, n.d. avec ce motif. Seul un site absent de la clôture de novembre est « hors chaîne »."""
+    from fuel_tracking.models import DemarrageChaineStock as Dem
+    from fuel_tracking.services import chaine_comptable as CC
+
+    vals, sans_cuve = {}, []
+    for d in Dem.objects.all():
+        s = d.site_id
+        if CC.sans_cuve(d):
+            sans_cuve.append(s)
+            continue
+        a = (du_mois.get(s) or {}).get(mois[0])       # premier mois déjà calculé (décembre et janvier) : son stock au 1er reste connu
+        vals[s] = {"statut": cs.NON_CALCULABLE, "motif": motif, "mois_bloque": True, "site_name": d.site_name, "region": d.region,
+                   "debut": _debut_fige(d1, a) if a else None, "mouvements": mvts.get(s, [])}
+    return {"type": t, "mois": mois, "sites": vals, "sans_cuve": sorted(sans_cuve)}
+
+
 def _mois_entiers(t: str, mois: list[str], d1: date, d2: date, au: date) -> dict:
     """Mois entier(s) : lignes Finance (stock au 1er figé, flux, conso déclarée, stock au dernier jour) + certification terrain."""
     from fuel_tracking.services import certification_terrain as CT
@@ -144,16 +167,23 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date, au: date) -> dict
     par: dict[str, list[dict]] = {}
     du_mois: dict[str, dict[str, dict]] = {}
     mvts: dict[str, list[dict]] = {}
+    bloque = None
     for m in mois:
         ls = CC.resume(m)["lignes"]
-        if not ls and CC.mois_calculable(m)[0]:
-            ls = CC.calculer_mois(m, persister=False)["lignes"]   # calcul de la nuit pas encore passé
+        if not ls:
+            ok, motif = CC.mois_calculable(m)
+            if ok:
+                ls = CC.calculer_mois(m, persister=False)["lignes"]   # calcul de la nuit pas encore passé
+            else:
+                bloque = bloque or motif
         for x in ls:
             par.setdefault(x["site_id"], []).append(x)
             du_mois.setdefault(x["site_id"], {})[m] = x
             # la ligne d'un mois garde les mouvements jusqu'à J+5, repris par celle du mois suivant : chacun n'est compté que dans son mois
             mvts.setdefault(x["site_id"], []).extend(y for y in x.get("mouvements") or [] if y["jour"][:7] == m or y["jour"][:7] not in mois
                                                      or str(y["statut"]).startswith(REGULARISEE))
+    if bloque:
+        return _mois_bloque(t, mois, d1, bloque, du_mois, mvts)
     certs = [CT.statuts_par_site(m) for m in mois]
     prec_l = _conso_mois_precedent(mois[0]) if len(mois) == 1 else {}
     vals, sans_cuve = {}, []
@@ -187,8 +217,7 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date, au: date) -> dict
         if faux:
             det.update(litres=None, motif=faux, non_fiable=True)
         v = {"statut": "MOIS" if conso is not None else cs.NON_CALCULABLE, "site_name": z.get("site_name"), "region": z.get("region"),
-             "debut": {"jour": d1.isoformat(), "stock_l": a.get("stock_debut_l"), "libelle": "STOCK FIGÉ AU 1ER", "statut": "FIGE",
-                       "phrase": "stock comptable figé du mois précédent, reçu par la Finance"},
+             "debut": _debut_fige(d1, a),
              "fin": {"jour": d2.isoformat(), "stock_l": fin, "libelle": z.get("libelle_statut"), "statut": z.get("statut_stock"),
                      "confiance": z.get("confiance"), "phrase": z.get("phrase"), "source": "chaîne comptable"},
              "livraisons_l": som("livraisons_l"), "rajouts_l": lit(cs.RAJOUT), "retraits_l": lit(cs.RETRAIT),
@@ -407,6 +436,7 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
     cartes = _refs_carte({m["ref"] for v in r["sites"].values() for m in v.get("mouvements") or [] if m["nature"] == cs.LIVRAISON and m["ref"]})
     for row in rows:
         if row.get("boost"):
+            row.setdefault("stock", {})["action"] = AUCUNE_ACTION       # sans GE fixe : hors du bilan, rien à relever ni à qualifier
             continue
         s = str(row.get("site_id") or "").upper()
         v = r["sites"].get(s)
@@ -419,7 +449,7 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
                                                "conso_prec_l", "regularisation_cloture_l", "non_certifiable", "conso_negative_l", "cuve_vide",
                                                "releve_a_faire", "hors_ge", "bilan_terrain", "theorique_detail", "theorique_comparee_l",
                                                "taux_projection_l_j", "taux_projection_source", "borne_estimee", "borne_estimee_motif", "mesure",
-                                               "conso_mesuree")}
+                                               "conso_mesuree", "mois_bloque")}
         t_ = v.get("terrain") or {}
         row["stock_initial_terrain"] = dict(t_.get("initial") or cs.bloc_vide(v.get("motif")))
         row["stock_final_terrain"] = dict(t_.get("final") or cs.bloc_vide(v.get("motif")))
@@ -446,7 +476,112 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
         e = row.setdefault("estimation_theorique", {})
         poser_theorique(e, v.get("theorique_detail"), v.get("motif"))
         row["conso_estimee"] = None
+        row.setdefault("stock", {})["action"] = action(row["moteur"], d1, d2)
     return True
+
+
+AUCUNE_ACTION = "Aucune action"
+
+
+def action(mu: dict, d1: date, d2: date) -> str:
+    """Colonne « Action » : une phrase par site, la plus urgente d'abord, tirée du statut du moteur et jamais de l'ancien bilan."""
+    from django.utils import timezone
+
+    from fuel_tracking.services import certification_terrain as CT
+
+    L_ = lambda x: cs._fmt(round(abs(x)))  # noqa: E731
+    mois, cert, motif = mu.get("type") in ("MOIS", "MOIS_MULTIPLES"), mu.get("certification"), str(mu.get("motif") or "motif non précisé").rstrip(".")
+    a_traiter = cert in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, CT.A_RECERTIFIER, CT.NON_CERTIFIE)      # bilan déjà fermé : c'est lui qui attend
+    if mu.get("conso_negative_l") is not None:
+        return f"Conso négative (−{L_(mu['conso_negative_l'])}) à corriger : livraison manquante dans ENOC ou relevé faux"
+    if mu.get("mois_bloque"):
+        return f"En attente : {motif}"
+    if mu.get("conso_l") is None:
+        return f"Livraison à vérifier : {motif}" if mu.get("hors_ge") else f"Donnée manquante : {motif}"
+    if mu.get("livraison_non_confirmee"):
+        return _livraison_a_confirmer(mu, d1, d2)
+    if mu.get("certifie"):
+        return AUCUNE_ACTION
+    if mois and cert == cs.NON_CERTIFIABLE and mu.get("borne_estimee"):
+        return "Relevé réel à faire : le relevé de départ ou de fin est estimé"
+    if mois and not a_traiter and (mu.get("borne_estimee") or mu.get("releve_a_faire") or cert == cs.PERIODE_OUVERTE):
+        fin = d2 + timedelta(days=cs.FENETRE_APRES_J)
+        if timezone.localdate() > fin:
+            return f"Relevé réel à faire : aucun reçu entre le {d2:%d/%m/%Y} et le {fin:%d/%m/%Y}"
+        return f"Relevé de fin à faire entre le {d2:%d/%m/%Y} et le {fin:%d/%m/%Y}"
+    if mu.get("releve_a_faire") and not a_traiter:
+        return "Relevé à faire : cuve vide probable" if mu.get("cuve_vide") else "Relevé à faire : conso à 0 L refusée"
+    if a_traiter and cert != cs.A_QUALIFIER:
+        return {cs.A_VALIDER_RESERVE: "Réserve à valider : relevé converti en litres avec réserve",
+                CT.A_RECERTIFIER: "Bilan à recertifier : chiffres changés depuis la décision",
+                CT.NON_CERTIFIE: "Bilan refusé ou contesté : corriger la donnée en cause"}[cert]
+    if (mu.get("theorique_detail") or {}).get("non_fiable"):      # théorique n.d. à l'écran : l'écart ne se qualifie pas, l'heure se corrige
+        return "Temps de marche à vérifier : " + str(mu["theorique_detail"].get("motif") or motif).removeprefix("temps de marche non fiable : ")
+    e, b = mu.get("ecart_l"), mu.get("bilan_terrain")
+    if cert == cs.A_QUALIFIER and b and (e is None or motif_bilan(mu)):
+        deb, fin = (date.fromisoformat(b[k]) for k in ("debut", "fin"))
+        return f"Écart de {L_(b['ecart_l'])} à qualifier sur le bilan terrain du {deb:%d/%m/%Y} au {fin:%d/%m/%Y}"
+    if cert == cs.A_QUALIFIER or (not mois and mu.get("mesurable") and e is not None and abs(e) > seuil_unique(theo_comparee(mu))):
+        fait = "à qualifier" if mois else "à vérifier"
+        return f"Écart {fait}" if e is None else f"Écart {fait} : {L_(e)} consommés de {'plus' if e > 0 else 'moins'} que la conso théorique"
+    if mois and cert == cs.NON_CERTIFIABLE and mu.get("non_certifiable"):      # livraison entre la fin du mois et le relevé de fin
+        return _livraison_a_confirmer(mu, d1, d2 + timedelta(days=cs.FENETRE_APRES_J))
+    if theo_comparee(mu) is None or (mois and cert == cs.NON_CALCULABLE):      # théorique connue sur le mois, pas sur le bilan terrain
+        return f"Donnée manquante : {motif}"
+    return AUCUNE_ACTION
+
+
+def _livraison_a_confirmer(mu: dict, d1: date, d2: date) -> str:
+    refs = list(dict.fromkeys(str(m["ref"]) for m in mu.get("mouvements") or []
+                              if m.get("ref") and m["statut"] == "livraison non confirmée" and d1.isoformat() <= m["jour"] <= d2.isoformat()))
+    return "Livraison à confirmer dans ENOC" + (f" : {', '.join(refs[:3])}{'…' if len(refs) > 3 else ''}" if refs else "")
+
+
+def statuts_bilan(rows: list[dict], d1: date, d2: date) -> dict[str, str]:
+    """{site: code du statut affiché dans la colonne Statut}, sans enrichir le tableau : sert au filtre « Statut du bilan » et à ses compteurs."""
+    from fuel_tracking.services import certification_terrain as CT
+
+    xs = [{"site_id": r["site_id"], "boost": r.get("boost")} for r in rows]
+    appliquer(xs, d1, d2)
+    codes = {lib: c for c, lib in CT.LIBELLES.items()}
+    # site boosté : hors bilan, la colonne Statut dit « Non calculable »
+    return {x["site_id"]: codes.get(certification(x)["libelle"], SANS_OBJET) if x.get("moteur") else cs.NON_CALCULABLE for x in xs}
+
+
+SANS_OBJET = "SANS_OBJET"
+
+
+def libelles_statuts() -> dict[str, str]:
+    """Statuts proposés par le filtre, dans l'ordre d'affichage."""
+    from fuel_tracking.services import certification_terrain as CT
+
+    return {**CT.LIBELLES, SANS_OBJET: "Sans objet"}
+
+
+def kpis_target(rows: list[dict], motif: str | None = None) -> dict:
+    """« Consommation face au target » du Dashboard : conso déclarée et target de l'analyse « Vs TARGET », additionnés par la même fonction que
+    la ligne Total, sur les sites qui ont les deux. C10 : `sites_non_mesures` dit combien n'ont pas de conso mesurée (aucun verdict)."""
+    from collections import Counter
+
+    from fuel_tracking.services import stock_initial_sources as S
+
+    at = lambda r: r.get("analyse_target") or {}  # noqa: E731
+    tab = [r for r in rows if not r.get("boost")]
+    avec = [r for r in tab if at(r).get("target_mois_l") is not None]
+    comp = [r for r in avec if at(r).get("delta_l") is not None]
+    t = {k: x["total"] for k, x in S.totals(comp, enriched=True)["analyse_target"].items()}
+    ecart, tgt = None if t["delta_l"] is None else round(-t["delta_l"], 2), t["target_mois_l"]
+    pas_un_mois = any((r.get("moteur") or {}).get("type") in ("ANALYSE", "MOIS_MULTIPLES") for r in tab)
+    if not comp and motif is None:
+        causes = Counter(at(r).get("delta_motif") or "motif non précisé" for r in tab)
+        motif = MOTIF_PAS_DE_PROJECTION if pas_un_mois else causes.most_common(1)[0][0] if causes else "aucun site dans le tableau avec ces filtres"
+    som = lambda xs, k: round(sum(at(r)[k] for r in xs), 1) if xs else None  # noqa: E731
+    return {"total_periode_l": None if pas_un_mois else som(avec, "target_mois_l"), "sites_avec_target": len(avec), "sites_sans_target": len(tab) - len(avec),
+            "target_moyen_site_l": round(tgt / len(comp), 1) if comp else None,
+            "variation_moyenne_site_l": round(t["estimation_mois_l"] / len(comp), 1) if comp else None, "sites_comparables": len(comp),
+            "ecart_global_l": ecart, "ecart_global_pct": round(ecart / tgt * 100, 1) if comp and tgt else None,
+            "couverture_pct": round(len(avec) / len(tab) * 100, 1) if tab else None,
+            "sites_non_mesures": sum(1 for r in comp if non_mesuree(r.get("moteur"))), "motif_nd": None if comp else motif}
 
 
 def poser_theorique(e: dict, d: dict | None, motif: str | None) -> None:

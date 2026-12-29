@@ -71,7 +71,7 @@ from fuel_tracking.views_cph import (
 )
 
 from fuel_tracking.views_cloture import (BilanTerrainDecisionView, CalculTestView, ControleEnocView, DeclarationsClotureView, ComparaisonClotureView, BilansTerrainView, ChainesPeriodeView, JournalEstimationsView, RelancesPeriodesOuvertesView, ChaineComptableCommentaireView, ChaineComptableRecalculerView, ChaineComptableView,
-                                         ClotureEnvoyerView, ClotureEtatView, ClotureExportErpView, ClotureExportFinanceView)
+                                         ClotureEnvoyerView, ClotureEtatView, ClotureExportErpView, ClotureExportFinanceView, ClotureRenvoyerMailView)
 
 urlpatterns = [
     path("bi/conso/", BiConsoView.as_view(), name="fuel-bi-conso"),
@@ -184,6 +184,7 @@ path("cph/file-plaques/", CphFilePlaquesView.as_view(), name="fuel-cph-file-plaq
     # Clôture carburant (vue Direction, 23/12/2026) : gel + envoi Finance, export ERP
     path("cloture/", ClotureEtatView.as_view(), name="fuel-cloture-etat"),
     path("cloture/envoyer/", ClotureEnvoyerView.as_view(), name="fuel-cloture-envoyer"),
+    path("cloture/renvoyer-mail/", ClotureRenvoyerMailView.as_view(), name="fuel-cloture-renvoyer-mail"),
     path("cloture/export-finance/", ClotureExportFinanceView.as_view(), name="fuel-cloture-export-finance"),
     path("cloture/export-erp/", ClotureExportErpView.as_view(), name="fuel-cloture-export-erp"),
     path("chaine-comptable/", ChaineComptableView.as_view(), name="fuel-chaine-comptable"),

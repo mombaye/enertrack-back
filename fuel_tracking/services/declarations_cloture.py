@@ -64,7 +64,7 @@ def liste(mois: str, user=None) -> dict:
                         "litres": round(sum(x["litres"] for x in l_), 1),
                         "valides_l": round(sum(x["litres"] for x in l_ if x["statut"] in ("VALIDATED", "CLOSED")), 1)})
     return {"mois": mois, "familles": familles, "natures": natures, "mode": "strict" if DF.mode_strict() else "transition", "valideur": _nom(user), "total": len(lignes), "lignes": lignes, "peut_valider": bool(user and DF.peut(user, DF.VALIDER_QUANTITE)),
-            "gele": mois == CC.mois_demarrage() or CC.L_fige(mois),
+            "gele": mois <= (CC.mois_demarrage() or "") or CC.L_fige(mois),
             "note": "Un vol n'est une perte qu'une fois validé. Validé après le gel du mois, il passe en régularisation dans le mois ouvert. "
                     "Un écart d'inventaire n'est ni une conso, ni une perte."}
 

@@ -279,6 +279,41 @@ def demander_referentiel_ge() -> None:
     transaction.on_commit(_go)
 
 
+def demander_chaine_comptable(batches) -> None:
+    """Relevés de gardiennage ajoutés (Loliforce, SCSS) : la conso du mois ouvert est recalculée en tâche de fond, une seule fois pour
+    tous les fichiers reçus ensemble. Jamais bloquant pour l'import ; l'avancement est écrit sur chaque lot."""
+    from fuel_tracking.models import FuelImportBatch as B, FuelStockObservation as Obs
+    from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services.closing_upload import CHAINE_KEY, _set_progress
+    from fuel_tracking.services.stock_period_balance import GUARD_SOURCES
+
+    lots = [b for b in batches if b.source_type in GUARD_SOURCES and b.status in (B.Status.ACCEPTED, B.Status.VALIDATION_REQUIRED)]
+    avec_releves = set(Obs.objects.filter(batch_id__in=[b.pk for b in lots]).values_list("batch_id", flat=True)) if lots else set()
+    lots = [b for b in lots if b.pk in avec_releves]       # fichier déjà importé : aucun relevé nouveau, rien à recalculer
+    if not lots:
+        return
+    try:
+        mois = CC.mois_ouvert()
+        if mois is None:
+            return
+        _set_progress(lots, {"statut": "EN_ATTENTE", "mois": mois, "demande_le": timezone.now().isoformat()}, CHAINE_KEY)
+    except Exception:  # noqa: BLE001 — l'import est fait ; le calcul de la nuit prendra les relevés
+        logger.exception("[stock_registry] calcul de la chaîne comptable non demandé après import")
+        return
+
+    def _go():
+        try:
+            from fuel_tracking.tasks import chaine_comptable_apres_import
+
+            chaine_comptable_apres_import.delay([b.pk for b in lots])
+        except Exception:  # noqa: BLE001 — file de tâches indisponible
+            logger.exception("[stock_registry] calcul de la chaîne comptable non lancé après import")
+            _set_progress(lots, {"statut": "NON_LANCE", "mois": mois, "motif": "file de calcul indisponible, relevés repris au calcul de la nuit"},
+                          CHAINE_KEY)
+
+    transaction.on_commit(_go)
+
+
 PROCESSING_MAX_S = 2 * 3600   # un lot « En traitement » depuis plus longtemps a été interrompu (worker tué, limite de temps)
 
 
@@ -316,14 +351,17 @@ def scan_incoming(user=None) -> list:
     r = ensure_dirs()
     recover_stale_processing(r)
     batches = []
-    for folder, source_type in INCOMING.items():
-        for path in sorted((r / "incoming" / folder).iterdir()):
-            if not path.is_file() or path.name.startswith((".", "~$")):
-                continue
-            if path.suffix.lower() not in ACCEPTED_EXT:
-                logger.warning("[stock_registry] fichier ignoré (extension) : %s", path)
-                continue
-            batches.append(process_bytes(path.read_bytes(), path.name, source_type, origin="FOLDER", user=user, src_path=path))
+    try:
+        for folder, source_type in INCOMING.items():
+            for path in sorted((r / "incoming" / folder).iterdir()):
+                if not path.is_file() or path.name.startswith((".", "~$")):
+                    continue
+                if path.suffix.lower() not in ACCEPTED_EXT:
+                    logger.warning("[stock_registry] fichier ignoré (extension) : %s", path)
+                    continue
+                batches.append(process_bytes(path.read_bytes(), path.name, source_type, origin="FOLDER", user=user, src_path=path))
+    finally:       # un fichier illisible n'empêche pas de compter les relevés déjà importés
+        demander_chaine_comptable(batches)
     return batches
 
 
@@ -338,8 +376,10 @@ def relaunch(batch, reason: str, user=None):
         raise ValueError("Fichier archivé introuvable : relance impossible.")
     data = src.read_bytes()
     log_correction("BATCH", batch.pk, "RELAUNCH", reason, user=user, author_label=None if user else "système")
-    return process_bytes(data, batch.file_name, batch.source_type, origin=batch.origin, user=user, relaunch_of=batch,
-                         relaunch_reason=reason, src_path=None)
+    nouveau = process_bytes(data, batch.file_name, batch.source_type, origin=batch.origin, user=user, relaunch_of=batch,
+                            relaunch_reason=reason, src_path=None)
+    demander_chaine_comptable([nouveau])
+    return nouveau
 
 
 def guard_months_to_recompute(batch) -> list[str]:

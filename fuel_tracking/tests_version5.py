@@ -541,7 +541,11 @@ class PointsA(Base):
 
         from django.core.management import call_command
 
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+
         self.parc()
+        F.objects.bulk_create([F(country="Senegal", data_id=1, site_id="OK1", date=j, dse_runtime_h=5, dg_on_runtime_h=5)
+                               for j in cs.jours(D(2026, 11, 20), AU - timedelta(days=1))])
         self.mois(au=AU)
         out = StringIO()
         with mock.patch.object(timezone, "localdate", side_effect=lambda *a, **k: AU):
@@ -552,3 +556,9 @@ class PointsA(Base):
             self.assertIn(x, t)
         self.assertNotIn("[KO  ] C", "\n".join(y for y in t.splitlines() if " v5" in y))
         self.assertNotRegex(t, r"Error|Exception|illisible")
+        F.objects.all().delete()
+        out = StringIO()
+        with mock.patch.object(timezone, "localdate", side_effect=lambda *a, **k: AU):
+            with contextlib.suppress(SystemExit):
+                call_command("verifier_corrections_decembre", stdout=out)
+        self.assertRegex(out.getvalue(), r"\[KO  \] C9 v5  Heures de marche reçues[^\n]*\n +aucune heure de marche en base")

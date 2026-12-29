@@ -507,6 +507,14 @@ def _kpis(rows: list[dict]) -> dict:
     }
 
 
+def bloc_kpis(rows: list[dict], d_from: date, d_to: date, n_sans_ge: int, n_base: int) -> dict:
+    """Bloc `kpis` de l'écran sur les lignes gardées (refait par la vue quand le filtre de statut passe après ce calcul)."""
+    utiles = [r for r in rows if r["correspondance"]["utilise"] and not r.get("boost")]
+    return {**_kpis(utiles), "suivi": _suivi_kpis(utiles, d_from, d_to), "sans_ge_exclus": n_sans_ge,
+            "sans_correspondance": {"sites": sum(1 for r in rows if not r["correspondance"]["utilise"]), "base_closing_sites": n_base,
+                                    "note": "Sites hors du fichier Closing : affichés, non utilisés dans les totaux."}}
+
+
 def _date_releve(b, which: str) -> str | None:
     """Date de Relevé Initiale / Finale affichée. Date du relevé retenu ; à partir de FUEL_APP_STOCK_START, sans relevé : bornes de
     la période lue par le bilan (Date de Relevé Finale du mois = date initiale + même nombre de jours qu'au mois précédent, sinon
@@ -721,11 +729,7 @@ def build(d_from: date, d_to: date, params=None, with_cph_quality: bool = True) 
                     "libelle": f"{d_from:%d/%m/%Y} 00:00:00 → {d_to:%d/%m/%Y} 23:59:59",
                     "bilan_disponible": bool(balances), "sites_avec_bilan": len(balances),
                     "sites_calculables": sum(1 for b in balances.values() if bilan_status(b) != NON_CALCULABLE), "regle": current_rule_version()},
-        "kpis": {**_kpis([r for r in rows if r["correspondance"]["utilise"] and not r.get("boost")]),
-                 "suivi": _suivi_kpis([r for r in rows if r["correspondance"]["utilise"] and not r.get("boost")], d_from, d_to),
-                 "sans_ge_exclus": n_sans_ge,
-                 "sans_correspondance": {"sites": sum(1 for r in rows if not r["correspondance"]["utilise"]), "base_closing_sites": len(base),
-                                         "note": "Sites hors du fichier Closing : affichés, non utilisés dans les totaux."}},
+        "kpis": bloc_kpis(rows, d_from, d_to, n_sans_ge, len(base)),
         "rows": rows, "labels": LABELS, "aide": HELP, "perimetre_ge": perimetre_ge,
         # KPI dynamiques : période exacte affichée et, si un filtre est actif, seulement les sites affichés
         "kpis_closing": _closing_kpis(d_from, d_to, {r["site_id"].upper() for r in rows if r["correspondance"]["utilise"]}

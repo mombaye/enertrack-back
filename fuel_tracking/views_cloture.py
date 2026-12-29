@@ -2,6 +2,7 @@
 
   GET  /api/fuel-tracking/cloture/?mois=AAAA-MM              état (gelé ?, envoi, export ERP, droits, destinataires configurés)
   POST /api/fuel-tracking/cloture/envoyer/  {mois, justification}  gel du mois + mail Finance
+  POST /api/fuel-tracking/cloture/renvoyer-mail/  {mois}      mail Finance d'un mois déjà gelé, si le premier n'est pas parti
   GET  /api/fuel-tracking/cloture/export-finance/?mois=       Excel envoyé à la Finance (mois gelé)
   GET  /api/fuel-tracking/cloture/export-erp/?mois=           Excel stock valorisé (mois gelé), tracé
 """
@@ -45,6 +46,17 @@ class ClotureEnvoyerView(APIView):
     def post(self, request):
         try:
             return Response(CL.envoyer(str(request.data.get("mois") or ""), request.user, str(request.data.get("justification") or "")))
+        except CL.ClotureRefusee as e:
+            return _erreur(e)
+
+
+class ClotureRenvoyerMailView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser]
+
+    def post(self, request):
+        try:
+            return Response(CL.renvoyer_mail(str(request.data.get("mois") or ""), request.user))
         except CL.ClotureRefusee as e:
             return _erreur(e)
 
@@ -149,7 +161,8 @@ class ChaineComptableRecalculerView(APIView):
         if not CL.peut_envoyer(request.user):
             return Response({"detail": "Réservé au Fuel Manager, au rôle ESCO Carburant et aux administrateurs."}, status=403)
         try:
-            r = CC.calculer_mois(str(request.data.get("mois") or ""), persister=True)
+            with CC.seul_sur_la_chaine():
+                r = CC.calculer_mois(str(request.data.get("mois") or ""), persister=True)
         except CC.ChaineIndisponible as e:
             return Response({"detail": str(e)}, status=409)
         r.pop("lignes", None)
@@ -217,7 +230,7 @@ class BilanTerrainDecisionView(APIView):
 
 
 #   GET /api/fuel-tracking/chaine-comptable/periode/?debut=&fin=[&site=][&page=][&limite=]   toute période (§ 5, S6)
-#   GET /api/fuel-tracking/chaine-comptable/relances/?mois=&etape=j-3|j+5|45j[&fichier=xlsx]  relances (§ 3.4)
+#   GET /api/fuel-tracking/chaine-comptable/relances/?mois=&etape=j-3|j+5|45j[&fichier=xlsx][&etat=1]  relances (§ 3.4) et leur état d'envoi
 #   GET /api/fuel-tracking/chaine-comptable/journal/?mois=                                     journal estimation − relevé (§ 6)
 
 class ChainesPeriodeView(APIView):
@@ -258,6 +271,8 @@ class RelancesPeriodesOuvertesView(APIView):
         etape = (request.query_params.get("etape") or "j-3").lower().replace(" ", "+")
         if etape not in R.COLONNES:
             return Response({"detail": "etape : j-3, j+5 ou 45j."}, status=400)
+        if request.query_params.get("etat"):       # parties ou non, sans recalculer les listes
+            return Response(R.etat_relances(mois))
         try:
             if etape == "j-3":
                 lignes = R.liste_j_moins_3(mois)

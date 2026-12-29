@@ -21,6 +21,7 @@ suivant le démarrage (décembre 2026) ; ensuite, un mois n'est calculable que s
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -40,6 +41,125 @@ PERTE_QUALIFIEE = {"validated", "done", "closed", "valide", "validé", "validee"
 
 class ChaineIndisponible(Exception):
     pass
+
+
+class SourcesNonLues(ChaineIndisponible):
+    """Une source n'a pas répondu pendant le calcul du parc entier : les lignes déjà enregistrées sont gardées, rien n'est réécrit.
+    Sous-classe de ChaineIndisponible : la tâche de nuit, le bouton et la commande disent déjà ce motif au lieu d'annoncer un calcul réussi."""
+
+    def __init__(self, motifs: list[str]):
+        super().__init__(f"{' ; '.join(motifs)} : le calcul précédent est gardé, rien n'a été réécrit. Réessayer dans quelques minutes")
+        self.motifs = motifs
+
+
+class CalculEnCours(ChaineIndisponible):
+    """Un autre calcul, un envoi ou un import tient déjà la chaîne comptable."""
+
+
+@contextmanager
+def seul_sur_la_chaine():
+    """Calcul du parc, envoi à la Finance, import d'une clôture : un seul à la fois, avec le verrou du calcul de la nuit."""
+    from django.core.cache import cache
+
+    from fuel_tracking.tasks import VERROU_CHAINE, VERROU_CHAINE_S
+
+    try:
+        acquis = cache.add(VERROU_CHAINE, timezone.now().isoformat(), VERROU_CHAINE_S)
+    except Exception:  # noqa: BLE001 — cache en panne : pas de blocage ; `ecriture_permise` protège encore les mois envoyés
+        acquis = None
+    if acquis is False:
+        raise CalculEnCours("Un calcul de la chaîne comptable est en cours : réessayer dans quelques minutes")
+    try:
+        yield
+    finally:
+        if acquis:
+            try:
+                cache.delete(VERROU_CHAINE)
+            except Exception:  # noqa: BLE001 — le verrou expire seul
+                pass
+
+
+def verrouiller_ecritures() -> None:
+    """À appeler dans une transaction : calcul, envoi et import de clôture écrivent l'un après l'autre."""
+    from fuel_tracking.models import DemarrageChaineStock as Dem
+
+    Dem.objects.select_for_update().order_by("pk").values_list("pk", flat=True).first()
+
+
+def ecriture_permise(mois: str) -> None:
+    """Relu au moment d'écrire : le mois a pu être envoyé, ou le départ remplacé, pendant que le calcul tournait."""
+    from fuel_tracking.models import ClotureCarburantMois as C
+
+    verrouiller_ecritures()
+    if C.objects.filter(mois=mois).exists():
+        raise ChaineIndisponible(f"{mois} a été envoyé à la Finance pendant ce calcul : rien n'a été réécrit")
+    if mois < (premier_mois() or ""):
+        raise ChaineIndisponible(f"la clôture de {mois} a été importée pendant ce calcul : rien n'a été réécrit")
+
+
+class Lecture(dict):
+    """Résultat d'une lecture ; `erreurs` : motifs des sources qui n'ont pas répondu. Un dict simple (données fixes des tests) n'en a pas."""
+
+    def __init__(self, *a, erreurs=()):
+        super().__init__(*a)
+        self.erreurs: set[str] = set(erreurs)
+
+
+GARDIENS_NON_LUS = "Relevés de gardien ENOC non lus"
+THEORIQUE_NON_LUE = "Heures de marche et CPH non lus"
+SOURCES_TTL = 7 * 24 * 3600      # motif du dernier calcul gardé en cache : le calcul de la nuit le renouvelle ou l'efface
+
+
+def _motif_gardiens(err: str) -> str:
+    from fuel_tracking.services.stock_initial_sources import ENOC_NON_REGLE
+
+    return ENOC_NON_REGLE.rstrip(".") if err == ENOC_NON_REGLE else GARDIENS_NON_LUS
+
+
+def sources_bloquantes(motifs) -> list[str]:
+    """Motifs qui empêchent de réécrire le mois et de l'envoyer. Une adresse ENOC non réglée (poste local, tests) reste seulement dite :
+    en production, c'est la synchro ENOC en échec qui bloque alors l'envoi."""
+    from fuel_tracking.services.stock_initial_sources import ENOC_NON_REGLE
+
+    return sorted(m for m in motifs if m != ENOC_NON_REGLE.rstrip("."))
+
+
+def _cle_sources(mois: str) -> str:
+    return f"fuel-chaine:sources-non-lues:{mois}"
+
+
+def noter_sources(mois: str, motifs) -> None:
+    """Garde les sources non lues du dernier calcul du mois ; aucune : le motif précédent est effacé."""
+    from django.core.cache import cache
+
+    try:
+        if motifs:
+            cache.set(_cle_sources(mois), sorted(motifs), SOURCES_TTL)
+        else:
+            cache.delete(_cle_sources(mois))
+    except Exception:  # noqa: BLE001 — cache en panne : l'envoi relit de toute façon les sources
+        logger.warning("Sources non lues du mois %s non gardées en mémoire", mois)
+
+
+def dernieres_sources_non_lues(mois: str) -> list[str]:
+    """Motifs du dernier calcul du mois ; vide si toutes les sources ont répondu. Aucune lecture d'ENOC."""
+    from django.core.cache import cache
+
+    try:
+        return cache.get(_cle_sources(mois)) or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _garder_si_non_lue(mois: str, motifs, sites) -> None:
+    """Calcul enregistré avec une source muette : s'arrête si tous les sites demandés ont déjà leur ligne, elles valent mieux qu'un stock
+    estimé à tort. Un premier calcul du parc, même après celui d'un site seul, est enregistré avec son motif."""
+    from fuel_tracking.models import LigneFinanceSite as L
+
+    bloquantes = sources_bloquantes(motifs)
+    if bloquantes and L.objects.filter(mois=mois, site_id__in=sites).count() >= len(sites):
+        noter_sources(mois, motifs)
+        raise SourcesNonLues(bloquantes)
 
 
 def _f(v) -> float | None:
@@ -159,21 +279,24 @@ def tickets_enoc(sites: set[str] | None = None):
 
 
 def _donnees_terrain(sites: set[str], d0: date, d1: date, gel: date | None = None) -> dict[str, list[cs.Donnee]]:
-    """Bornes terrain candidates. `gel` : date de référence des tickets validés non clôturés (défaut : d1)."""
+    """Bornes terrain candidates. `gel` : date de référence des tickets validés non clôturés (défaut : d1).
+    Le dict rendu porte `erreurs` : une panne d'ENOC ne passe pas pour une absence de relevé."""
     from fuel_tracking.services import releves_terrain_enoc as TE
     from fuel_tracking.services import stock_initial_sources as SI
 
-    out: dict[str, list[cs.Donnee]] = {s: [] for s in sites}
+    out: dict[str, list[cs.Donnee]] = Lecture({s: [] for s in sites})
     for (sid, j), r in TE.releves(sites, d0, d1).items():
         if sid in out and r.get("litres") is not None:
             out[sid].append(cs.Donnee(j, cs.RELEVE_ENOC, stock_l=r["litres"], ref=str(r.get("ref") or ""),
                                       conversion_incertaine=bool(r.get("estime")), estimee=bool(r.get("estimation"))))
     pairs = {(s, j) for s in sites for j in _jours(d0, d1)}
     try:
-        guards, _err = SI._guard_readings(pairs)
+        guards, err = SI._guard_readings(pairs)
     except Exception as e:  # noqa: BLE001 — ENOC injoignable : relevés de gardien absents, jamais inventés
         logger.warning("Relevés de gardien ENOC non lus : %s", e)
-        guards = {}
+        guards, err = {}, type(e).__name__
+    if err:                      # un seul lot en erreur suffit : on ne sait pas quels relevés manquent
+        out.erreurs.add(_motif_gardiens(err))
     for (sid, j), g in (guards or {}).items():
         s = str(sid).upper()
         if s in out and (g or {}).get("litres") is not None:
@@ -192,17 +315,17 @@ def _donnees_terrain(sites: set[str], d0: date, d1: date, gel: date | None = Non
     return out
 
 
-def _relire_gardiens(sites: set[str], au: date) -> str | None:
-    """Relevés de gardien saisis dans ENOC après la première lecture du jour : relus avant un calcul enregistré. Jamais bloquant."""
+def _relire_gardiens(sites: set[str], au: date, depuis: date | None = None) -> set[str]:
+    """Relevés de gardien saisis dans ENOC après la première lecture du jour : relus avant un calcul enregistré. Rend le motif si ENOC est muet."""
     from fuel_tracking.services import stock_initial_sources as SI
 
     try:
-        err = SI.relire_gardiens_vides(sites, au)
-    except Exception as e:  # noqa: BLE001 — le calcul continue avec ce qui a déjà été lu
+        err = SI.relire_gardiens_vides(sites, au, depuis=depuis)
+    except Exception as e:  # noqa: BLE001 — l'appelant décide : lignes gardées, ou premier calcul du mois avec son motif
         err = f"relevés de gardien ENOC non relus ({type(e).__name__})"
     if err:
         logger.warning("Calcul du mois : %s", err)
-    return err
+    return {_motif_gardiens(err)} if err else set()
 
 
 def _mouvements(sites: set[str], d0: date, d1: date, gel: date | None = None) -> dict[str, list[tuple[cs.Mouvement, int | None, bool]]]:
@@ -279,12 +402,13 @@ def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | Non
 
     if not sites or d1 < d0:
         return {}
-    out: dict[str, dict] = {}
+    out: dict[str, dict] = Lecture()
     try:
         rows = compute_period(d0, d1, site_ids=sorted(sites), include_out_of_scope=False, max_jours=400)
     except Exception as e:  # noqa: BLE001 — moteur CPH indisponible : th absente (cascade § 6)
         logger.warning("Conso théorique journalière indisponible : %s", e)
         rows = []       # les heures de marche restent lues : un GE en marche n'est pas compté à 0 L pendant la panne
+        out.erreurs.add(THEORIQUE_NON_LUE)
     for r in rows:
         dd = out.setdefault(str(r.get("site_id") or "").upper(), JoursTh())
         for x in r.get("daily") or []:
@@ -411,9 +535,10 @@ def th_par_bilan(th: dict[str, dict], periodes: dict[str, list[tuple[date, date,
         for a, b, fin in ps:
             if any((th.get(s) or {}).get(j) is None for j in cs.jours(a, min(b, fin))):
                 groupes.setdefault((a, b), {})[s] = min(b, fin)
-    out: dict[str, JoursTh] = {}
+    out: dict[str, JoursTh] = Lecture()
     for (a, b), sites in sorted(groupes.items()):
         lus = _th(set(sites), a + timedelta(days=1), b)
+        out.erreurs |= getattr(lus, "erreurs", set())
         for s, fin in sites.items():
             x, y = out.get(s), lus.get(s) or {}
             if x is None:
@@ -481,7 +606,7 @@ def theorique_mois(annee: int, mois: int, sites: set[str], au: date) -> dict[str
             vals = theorique_hcph({s: (deb, fin) for s in tous})
         except Exception:  # noqa: BLE001 — la théorique manquante laisse le site « non calculable », avec son motif
             logger.exception("Conso théorique de l'écran illisible (%s → %s)", deb, fin)
-            return {}
+            return Lecture(erreurs=[THEORIQUE_NON_LUE])
         try:
             cache.set(cle, vals, 6 * 3600)
         except Exception:  # noqa: BLE001
@@ -784,7 +909,9 @@ def _bilan_engine(b) -> cs.Bilan:
 
 def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: bool = True) -> dict:
     """Calcule (et enregistre, si `persister`) les bilans terrain et les lignes Finance du mois. Un mois déjà figé n'est
-    jamais réécrit : ses lignes sont relues telles quelles."""
+    jamais réécrit : ses lignes sont relues telles quelles.
+    Calcul enregistré du parc entier alors qu'une source ne répond pas : SourcesNonLues si le mois a déjà des lignes (gardées telles
+    quelles) ; sinon le premier calcul est enregistré et `sources_non_lues` donne le motif."""
     from fuel_tracking.models import (BilanTerrain, ClotureCarburantMois as C, DemarrageChaineStock as Dem, LigneFinanceSite as L,
                                       StockComptableFige as Fig)
 
@@ -818,9 +945,15 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
     d1 = min(j + timedelta(days=cs.FENETRE_APRES_J), au)
     base_ge = sites_base_ge()
     actifs = {s for s, d in dems.items() if not sans_cuve(d) or s in base_ge}
-    if persister and actifs and site_ids is None:        # calcul du parc entier ; une décision sur un site n'attend pas ENOC
-        _relire_gardiens(actifs, au)
+    entier = persister and site_ids is None        # calcul du parc entier ; une décision sur un site n'attend pas ENOC
+    non_lues: set[str] = set()
+    if entier and actifs:
+        non_lues |= _relire_gardiens(actifs, au, d0)
+        _garder_si_non_lue(mois, non_lues, sites)         # tout de suite : sans attendre ENOC lot par lot
     donnees = _donnees_terrain(actifs, d0, d1, ref_gel) if actifs else {}
+    non_lues |= getattr(donnees, "erreurs", set())
+    if persister:          # site seul compris : sa bonne ligne n'est pas remplacée par une estimation faute de relevé
+        _garder_si_non_lue(mois, non_lues, sites)
     mvts = _mouvements(sites, d0, max(d1, j), ref_gel)
     for sid, pk, fj, nat, litres in (BilanTerrain.objects.filter(site_id__in=sites, decision="QUALIFIE", qualification_l__gt=0,
                                                                   fin_jour__isnull=False)
@@ -841,6 +974,10 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
             (debut, min(d1, hier), d1)]
     th_lu = th_par_bilan(th, periodes)
     caps, taux_prec, theo_mois = _capacites(actifs), taux_mois_precedent(mois, actifs), theorique_mois(a, m, actifs, au)
+    for lu in (th, th_lu, theo_mois):
+        non_lues |= getattr(lu, "erreurs", set())
+    if persister:          # site seul compris : sa bonne ligne n'est pas remplacée par une estimation faute de relevé
+        _garder_si_non_lue(mois, non_lues, sites)
     recu_au, attendus = jours_attendus(au)
     fin_th = min(j, recu_au or au - timedelta(days=1))       # un bilan ouvert est contrôlé jusque-là (`etat_theorique`)
     deja = set()
@@ -924,15 +1061,17 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         bilans_out[sid] = bilans
     if persister:
         _persister(mois, lignes, bilans_out)
+        if entier or sources_bloquantes(non_lues):       # un site recalculé seul peut poser le motif, jamais le lever
+            noter_sources(mois, non_lues)
         try:
             journaliser_estimations(mois, lignes, bilans_out)
         except Exception:  # noqa: BLE001 — le journal ne bloque jamais le calcul
             logger.exception("Journal des estimations (§ 6) impossible pour %s", mois)
-        return resume(mois)          # relu en base : commentaires de régularisation compris
+        return resume(mois, sources=non_lues)          # relu en base : commentaires de régularisation compris
     coms = dict(L.objects.filter(mois=mois).values_list("site_id", "commentaire_regularisation"))
     for x in lignes:
         x["commentaire_regularisation"] = coms.get(x["site_id"], "")
-    return resume(mois, lignes)
+    return resume(mois, lignes, sources=non_lues)
 
 
 DRAPEAUX = ("nature_regularisation", "cuve_vide", "zero_refuse", "conso_negative_l", "releve_a_faire", "hors_ge",
@@ -946,8 +1085,10 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
               "conso_courante_l", "regularisation_cloture_l", "reclassement_l", "regularisation_livraisons_l", "ecart_inventaire_l",
               "conso_declaree_l", "stock_fin_l", "bouclage_l")
     with transaction.atomic():
+        ecriture_permise(mois)
         for sid, bl in bilans.items():
-            garder = set()
+            # bornes disparues d'abord : un bilan provisoire parti d'une ancienne borne romprait le chaînage des nouveaux
+            BilanTerrain.objects.filter(site_id=sid, bornes_figees=False).exclude(debut_jour__in={b.debut.jour for b in bl}).delete()
             for b in bl:
                 v = b.as_dict()
                 vals = {"mois": _mois(*b.mois) if b.mois else mois, "debut_stock_l": _dec(b.debut.stock_l), "debut_source": b.debut.source,
@@ -967,8 +1108,6 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
                 for k, x in vals.items():
                     setattr(obj, k, x)
                 obj.save()
-                garder.add(b.debut.jour)
-            BilanTerrain.objects.filter(site_id=sid, bornes_figees=False).exclude(debut_jour__in=garder).delete()
         for x in lignes:
             obj = L.objects.filter(mois=mois, site_id=x["site_id"]).first() or L(mois=mois, site_id=x["site_id"])
             if obj.fige:
@@ -1070,9 +1209,10 @@ def attendu_conso(x: dict) -> float:
             - g("ecart_inventaire_l"))
 
 
-def resume(mois: str, lignes: list[dict] | None = None, limite: int | None = 50) -> dict:
+def resume(mois: str, lignes: list[dict] | None = None, limite: int | None = 50, sources=None) -> dict:
     """Totaux, compteurs et contrôles bloquants (§ 8.3) du mois ; lignes relues en base si non fournies. `limite` : nombre de sites cités
-    par contrôle (None : tous, pour l'audit) ; `nb` donne toujours le total."""
+    par contrôle (None : tous, pour l'audit) ; `nb` donne toujours le total. `sources` : sources non lues de ce calcul (défaut : celles du
+    dernier calcul enregistré)."""
     from fuel_tracking.models import LigneFinanceSite as L, StockComptableFige as Fig
 
     if lignes is None:
@@ -1110,6 +1250,7 @@ def resume(mois: str, lignes: list[dict] | None = None, limite: int | None = 50)
     certifs = compteurs(mois)   # compteur unique (§ 15.3, T21)
     ouvertes = [x for x in lignes if (x.get("certification") or {}).get("statut") == cs.PERIODE_OUVERTE]
     return {
+        "sources_non_lues": sorted(sources if sources is not None else dernieres_sources_non_lues(mois)),
         "mois": mois, "sites": len(lignes), "totaux": tot, "sites_calcules": sum(1 for x in calcules if x.get("statut_stock") != cs.PAS_DE_BILAN), "non_calculables": a_part,
         "totaux_parc": {k: som(k, lignes) for k in FLUX}, "bilan": bilan, "regularisations": regs,
         "releves_a_faire": sum(1 for x in lignes if x.get("releve_a_faire")), "cuves_vides": sum(1 for x in lignes if x.get("cuve_vide")),
@@ -1279,14 +1420,20 @@ def chiffres_ecran(mois: str, site_ids: set[str] | None = None) -> dict | None:
     from fuel_tracking.models import LigneFinanceSite as L, StockComptableFige as Fig
 
     dem = mois_demarrage()
-    if not dem or mois < dem:
+    # clôture importée puis remplacée comme départ par celle du mois suivant : ses chiffres figés restent lisibles
+    remplace = bool(dem) and mois < dem and Fig.objects.filter(mois=mois, origine=Fig.Origine.IMPORT_CLOTURE).exists()
+    if not dem or (mois < dem and not remplace):
         return None
     filtre = (lambda qs: qs.filter(site_id__in=site_ids)) if site_ids is not None else (lambda qs: qs)  # noqa: E731
-    if mois == dem:
+    if mois == dem or remplace:
         from fuel_tracking.models import DemarrageChaineStock as Dem, LigneFinanceCloture as LC
+        from fuel_tracking.services.import_cloture_s5 import conso_depart_remplace
 
         verrou = {x.cle: float(x.valeur_l) for x in LC.objects.filter(mois=mois)} if site_ids is None else {}
-        fb = list(filtre(Dem.objects.filter(mois_cloture=mois)).values_list("conso_finance_l", flat=True))
+        if remplace:
+            fb = [v for s, v in conso_depart_remplace(mois).items() if site_ids is None or s in site_ids]
+        else:
+            fb = list(filtre(Dem.objects.filter(mois_cloture=mois)).values_list("conso_finance_l", flat=True))
         fb = None if not fb or any(v is None for v in fb) else round(sum(float(v) for v in fb), 1)
         vals = list(filtre(Fig.objects.filter(mois=mois)).values_list("stock_fin_l", flat=True))
         if not vals:
@@ -1487,15 +1634,16 @@ def aligner_lignes_finance(kp: dict, d_from: date, d_to: date, site_ids: set[str
 
     # Plus aucune projection « taux × jours » de la conso (P1-2) : la base de projection disparaît du tableau
     kp.pop("nb_jours", None)
+    nom = lambda m: f"{MOIS_FR[int(m[5:7]) - 1]} {m[:4]}"  # noqa: E731
     if c["demarrage"]:   # deux couches pour le mois clôturé (P1-1, 1 bis) : l'import figé, et le calcul de l'écran, à part
         kp["_calcul_enertrack"] = {"libelle": "Calcul EnerTrack (test)", "note": "Recalcul sans le fichier de clôture : mesure la "
-                                   "fiabilité du moteur ; ne remplace jamais le mois clôturé ni le stock de départ de décembre.",
+                                   "fiabilité du moteur ; ne remplace jamais le mois clôturé ni le stock de départ du mois suivant.",
                                    "lignes": [{"cle": k, "libelle": (kp.get(k) or {}).get("libelle"), "calcul_l": (kp.get(k) or {}).get("valeur"),
                                                "cloture_l": c.get(cc)} for k, cc in (
                                        ("estimation_conso_mois_l", "conso_declaree_l"), ("estimation_stock_fin_l", "stock_fin_l"),
                                        ("estimation_stock_fin_prec_l", "stock_debut_l"), ("estimation_livraison_l", "livraisons_l"),
                                        ("ecart_theorique_l", "ecart_inventaire_l"), ("vol_probable_l", "vol_a_instruire_l"))]}
-        src = "valeur reçue par la Finance, verrouillée (clôture Excel de novembre 2026)."
+        src = f"valeur reçue par la Finance, verrouillée (clôture Excel de {nom(c['mois'])})."
         for cle, champ in (("estimation_conso_mois_l", "conso_declaree_l"), ("estimation_stock_fin_prec_l", "stock_debut_l"),
                            ("estimation_livraison_l", "livraisons_l"), ("ecart_theorique_l", "ecart_inventaire_l"),
                            ("vol_probable_l", "vol_a_instruire_l")):

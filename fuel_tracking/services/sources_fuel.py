@@ -137,6 +137,26 @@ def mois_attendus(aujourd_hui: date, n: int = 3) -> list[str]:
     return sorted(out)
 
 
+def mois_enertrack(mois: list[str]) -> dict[str, dict]:
+    """Mois clôturés dans EnerTrack (à partir du premier mois de la chaîne comptable) : aucun fichier n'est attendu pour eux."""
+    from fuel_tracking.models import ClotureCarburantMois as C, LigneFinanceSite as L
+    from fuel_tracking.services.chaine_comptable import premier_mois
+
+    premier = premier_mois()
+    mois = [m for m in mois if premier and m >= premier]
+    envoyes = dict(C.objects.filter(mois__in=mois).values_list("mois", "envoye_le"))
+    calcules = set(L.objects.filter(mois__in=mois).order_by().values_list("mois", flat=True).distinct())
+    out = {}
+    for m in mois:
+        if m in envoyes:
+            out[m] = {"statut": "ENVOYE", "libelle": f"envoyé à la Finance le {timezone.localtime(envoyes[m]):%d/%m/%Y}", "envoye_le": envoyes[m]}
+        elif m in calcules:
+            out[m] = {"statut": "CALCULE", "libelle": "calculé dans EnerTrack", "envoye_le": None}
+        else:       # ex. janvier tant que décembre n'est pas envoyé : dire « calculé » serait faux
+            out[m] = {"statut": "A_CALCULER", "libelle": "se calcule dans EnerTrack, pas encore calculé", "envoye_le": None}
+    return out
+
+
 VERSION_REGLES = "Addendum v1.2.1, corrections du 28/12/2026"
 
 
@@ -158,7 +178,16 @@ def sources(journal: int = 30) -> dict:
     from core.sync_freshness import sync_freshness
     from fuel_tracking.models import FuelImportBatch as B
 
-    now = timezone.now()
+    now, today = timezone.now(), timezone.localdate()
+    cl = closings_par_mois()
+    s5 = _cloture_importee()       # P1-1 : un mois clôturé importé (fichier S5) n'est plus « à importer »
+    if s5:
+        cl.setdefault(*s5)
+    attendus = mois_attendus(today)
+    if s5:        # la chaîne démarre à cette clôture : les mois d'avant ne sont plus attendus
+        attendus = [m for m in attendus if m >= s5[0]]
+    enertrack = mois_enertrack(attendus)
+    manquants = [m for m in attendus if m not in cl and m not in enertrack]
     lignes = []
     for s in sync_freshness(now)["sources"]:
         if not s["cle"].startswith("fuel_"):
@@ -174,10 +203,12 @@ def sources(journal: int = 30) -> dict:
             continue
         b = B.objects.filter(source_type=code, status="ACCEPTED").order_by("-received_at").first()
         age_j = None if b is None else round((now - b.received_at).total_seconds() / 86400, 1)
-        st = _statut(age_j, code in PONCTUELS)
-        lignes.append({"cle": code, "libelle": libelle, "mode": "Fichier", "frequence": FREQUENCES.get(code, "—"),
+        plus_attendu = code == "CLOSING" and s5 is not None and not manquants      # clôtures faites dans EnerTrack : fichier jamais « en retard »
+        st = _statut(age_j, code in PONCTUELS or plus_attendu)
+        lignes.append({"cle": code, "libelle": libelle, "mode": "Fichier",
+                       "frequence": "plus attendu : clôture calculée dans EnerTrack" if plus_attendu else FREQUENCES.get(code, "—"),
                        "derniere_mise_a_jour": b.received_at if b else None, "age_jours": age_j, "statut": st,
-                       "alerte": st != "A_JOUR", "detail": b.file_name if b else "aucun fichier accepté"})
+                       "alerte": st != "A_JOUR" and not plus_attendu, "detail": b.file_name if b else "aucun fichier accepté"})
     j = []
     for b in B.objects.select_related("received_by").order_by("-received_at")[:journal]:
         j.append({"id": b.id, "type": b.source_type, "type_libelle": b.get_source_type_display(), "fichier": b.file_name,
@@ -192,15 +223,7 @@ def sources(journal: int = 30) -> dict:
                   "rejetees": 0, "en_attente": 0, "sites_inconnus": 0,
                   "message": f"{s5b['sites']} sites, conso par site (colonne K) sur {s5b['sites_conso']}"})
         j.sort(key=lambda x: x["recu_le"], reverse=True)
-    today = timezone.localdate()
-    cl = closings_par_mois()
-    s5 = _cloture_importee()       # P1-1 : un mois clôturé importé (fichier S5) n'est plus « à importer »
-    if s5:
-        cl.setdefault(*s5)
-    attendus = mois_attendus(today)
-    if s5:        # la chaîne démarre à cette clôture : les mois d'avant ne sont plus attendus
-        attendus = [m for m in attendus if m >= s5[0]]
     return {"genere_le": now, "alerte_jours": ALERTE_JOURS, "sources": lignes, "regles": regles_en_vigueur(),
             "nb_alertes": sum(1 for x in lignes if x["alerte"]), "journal": j,
-            "closing": {"mois": {m: cl.get(m) for m in attendus}, "manquants": [m for m in attendus if m not in cl],
+            "closing": {"mois": {m: cl.get(m) for m in attendus}, "manquants": manquants, "enertrack": enertrack,
                         "couverture_enoc": couverture_enoc(today)}}

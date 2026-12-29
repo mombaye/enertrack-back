@@ -5,15 +5,19 @@ POST commandes/cycle/calculer/        {mois}                         étape 1  (
                                                                      le calcul continue en tâche de fond (« calcul » du GET)
 POST commandes/cycle/lignes/<id>/     {quantite_l, justification}    étape 2  (valider une quantité)
 POST commandes/cycle/valider-ops/     {mois, justifications_typologie} étape 2 — refusé tant qu'un contrôle n'est pas justifié (A7)
-POST commandes/cycle/geler/           {mois}                         étape 3  bon fournisseur, commande gelée
+POST commandes/cycle/geler/           {mois}                         étape 3  bon fournisseur, commande gelée — mêmes contrôles qu'à
+                                                                     l'étape 2, refaits au gel
 GET  commandes/cycle/bon/?mois=                                       étape 3  export CSV du bon (EYDON / cartes TOTAL)
 POST commandes/cycle/cloturer/        {mois, note}                   étape 5  rapprochement (Energy Desk Manager local)
+
+Un refus (400) n'enregistre rien. Un nouveau calcul, ou une ligne modifiée, après la validation Ops la remet « à faire ».
 """
 from __future__ import annotations
 
 import csv
 import io
 
+from django.db import transaction
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
@@ -47,7 +51,21 @@ def _etapes(cycle) -> list[dict]:
     return out
 
 
-def _ligne(x, livre: dict, p: dict) -> dict:
+def _sources_cloture(p: dict) -> dict | None:
+    """Sites dont la conso ou le stock vient de la clôture reçue par la Finance ; retiré des paramètres rendus (une liste de sites).
+    None : commande calculée avant que la source soit notée."""
+    s = p.pop("sources_cloture", None)
+    if s is None:
+        return None
+    return {"libelle": C.libelle_cloture(s["mois"]) if s.get("mois") else None, "conso": set(s["conso"]), "stock": set(s["stock"])}
+
+
+def _source(sources: dict | None, quoi: str, x, connue: bool, calcul: str) -> dict:
+    code = None if sources is None or not connue else C.CLOTURE if x.site_id in sources[quoi] else C.CALCUL
+    return {f"source_{quoi}": code, f"source_{quoi}_libelle": sources["libelle"] if code == C.CLOTURE else calcul if code else None}
+
+
+def _ligne(x, livre: dict, p: dict, sources: dict | None = None) -> dict:
     lv = livre.get(x.site_id)
     justifie = bool(x.justification.strip())
     d = {"id": x.id, "site_id": x.site_id, "site_name": x.site_name, "statut_ge": x.statut_ge or None, "typologie": x.typologie or None,
@@ -64,6 +82,8 @@ def _ligne(x, livre: dict, p: dict) -> dict:
          "besoin_rationnel_l": _f(x.besoin_rationnel_l), "commande_sans_marge_l": _f(x.commande_sans_marge_l),
          "marge_prevue_l": _f(x.marge_prevue_l), "capacite_exploitable_l": _f(x.capacite_exploitable_l), "plafonne_cuve": x.plafonne_cuve,
          "typologie_resumee": x.typologie_resumee or None, "zone": x.zone or None}
+    d.update(_source(sources, "conso", x, x.conso_mois_ref_l is not None, "calcul EnerTrack"))
+    d.update(_source(sources, "stock", x, x.date_stock is not None, "calcul EnerTrack, relevé ou ticket ENOC"))
     d["voie"] = C.voie(x.quantite_validee_l, p)   # « Commande Via EYDON » / « Via Carte » du fichier
     d.update(C.rapprochement(x.quantite_validee_l, lv if lv is not None else (0.0 if x.cycle.gelee else None), p))
     return d
@@ -216,8 +236,9 @@ class CommandeCycleView(APIView):
         if cycle is None:
             return Response({**base, "existe": False, "etapes": _etapes(None)})
         p = {**C.PARAMS_DEFAUT, **(cycle.parametres or {})}
+        sources = _sources_cloture(p)
         livre = C.livraisons_enoc(mois) if cycle.gelee else {}
-        toutes = [_ligne(x, livre, p) for x in cycle.lignes.all().select_related("cycle")]
+        toutes = [_ligne(x, livre, p, sources) for x in cycle.lignes.all().select_related("cycle")]
         typos = _typologies(cycle, toutes, p)
         lignes = toutes
         if q.get("statut"):
@@ -266,6 +287,8 @@ class CommandeCycleView(APIView):
                             "conforme": None if ecart_bascule is None else ecart_bascule < p["bascule_ecart_pct"]}}
         return Response({**base, "existe": True, "gelee": cycle.gelee, "etapes": _etapes(cycle), "parametres": p,
                          "calcule_le": cycle.calcule_le, "calcule_par": cycle.calcule_par or None, "kpis": kpis,
+                         "recalcul_requis": C.recalcul_requis(cycle),
+                         "cloture_reference": sources["libelle"] if sources and (sources["conso"] or sources["stock"]) else None,
                          "controles_typologie": typos, "synthese": _synthese(cycle, toutes),
                          "suivi_livraisons": _suivi_livraisons(cycle), "zones": _zones_et_exces(toutes),
                          "ajustements_libelles": C.AJUSTEMENTS, "total": len(lignes),
@@ -311,17 +334,21 @@ class CommandeCycleCalculerView(APIView):
 class CommandeLigneView(APIView):
     permission_classes = [D.permission(D.VALIDER_QUANTITE)]
 
+    @transaction.atomic
     def post(self, request, pk):
         from decimal import Decimal, InvalidOperation
 
-        from fuel_tracking.models import FuelCommandeLigne
+        from fuel_tracking.models import FuelCommandeCycle
 
-        x = FuelCommandeLigne.objects.select_related("cycle").filter(pk=pk).first()
+        # cycle verrouillé d'abord : ni gel ni nouveau calcul pendant la saisie
+        cyc = FuelCommandeCycle.objects.select_for_update(of=("self",)).filter(lignes__pk=pk).first()
+        x = cyc.lignes.filter(pk=pk).first() if cyc else None
         if x is None:
             return Response({"detail": "Ligne introuvable."}, status=404)
-        if x.cycle.gelee:
+        if cyc.gelee:
             return Response({"detail": "Commande gelée : la quantité n'est plus modifiable."}, status=409)
-        p = {**C.PARAMS_DEFAUT, **(x.cycle.parametres or {})}
+        p = {**C.PARAMS_DEFAUT, **(cyc.parametres or {})}
+        q_avant, just_avant = x.quantite_validee_l, x.justification.strip()
         if "quantite_l" in request.data:
             try:
                 q = Decimal(str(request.data["quantite_l"]).replace(",", "."))
@@ -332,19 +359,20 @@ class CommandeLigneView(APIView):
             x.quantite_validee_l = q
         just = (request.data.get("justification") or "").strip()
         x.controles = C.controles_ligne(x.quantite_validee_l, x.besoin_l, x.commande_m1_l, x.conso_connue_3m_l, x.statut_ge, p)
-        if x.controles and not just:
-            x.save(update_fields=["quantite_validee_l", "controles"])
+        if x.controles and not just:   # refus : rien n'est enregistré, la quantité en base reste celle d'avant
             return Response({"detail": "Justification obligatoire : " + " ; ".join(c["libelle"] for c in x.controles),
                              "controles": x.controles}, status=400)
         x.justification = just
         x.justifie_par, x.justifie_le = request.user.username, timezone.now()
         x.save(update_fields=["quantite_validee_l", "controles", "justification", "justifie_par", "justifie_le"])
-        cyc = x.cycle
-        e = cyc.etapes or {}
-        if (e.get("VALIDATION_OPS") or {}).get("statut") != "FAIT":
-            e["VALIDATION_OPS"] = {"statut": "EN_COURS", "par": request.user.username, "le": timezone.now().isoformat()}
-            cyc.etapes = e
-            cyc.save(update_fields=["etapes"])
+        etape = (cyc.etapes or {}).get("VALIDATION_OPS") or {}
+        if x.quantite_validee_l != q_avant:
+            C.validation_a_refaire(cyc, request.user.username, f"quantité de {x.site_id} modifiée ({_litres(q_avant)} → {_litres(x.quantite_validee_l)})")
+        elif just != just_avant:
+            C.validation_a_refaire(cyc, request.user.username, f"justification de {x.site_id} modifiée")
+        if etape.get("statut") != "FAIT" and not etape.get("note"):   # une validation « à refaire » le reste, avec son motif
+            cyc.etapes = {**(cyc.etapes or {}), "VALIDATION_OPS": {"statut": "EN_COURS", "par": request.user.username, "le": timezone.now().isoformat()}}
+        cyc.save(update_fields=["etapes"])
         return Response({"id": x.id, "quantite_validee_l": _f(x.quantite_validee_l), "controles": x.controles})
 
 
@@ -376,10 +404,15 @@ class CommandeAjustementsView(APIView):
         return Response({"mois": cycle.mois, "ajustements": aj})
 
 
-def _cycle(request):
+def _litres(q) -> str:
+    return "n.d." if q is None else f"{q.normalize():f} L"
+
+
+def _cycle(request, verrou: bool = False):
     from fuel_tracking.models import FuelCommandeCycle
 
-    return FuelCommandeCycle.objects.filter(mois=_mois(request.data.get("mois") or request.query_params.get("mois"))).first()
+    qs = FuelCommandeCycle.objects.select_for_update() if verrou else FuelCommandeCycle.objects
+    return qs.filter(mois=_mois(request.data.get("mois") or request.query_params.get("mois"))).first()
 
 
 def _marquer(cycle, etape, user, note=""):
@@ -388,39 +421,56 @@ def _marquer(cycle, etape, user, note=""):
     cycle.etapes = e
 
 
+def _refus_blocages(cycle, action: str) -> Response | None:
+    """Contrôles bloquants (A7), les mêmes à la validation Ops et au gel : 400 avec les sites et les typologies sans justification."""
+    motif = C.recalcul_requis(cycle)
+    if motif:
+        return Response({"detail": f"{action} : {motif}."}, status=400)
+    sites = [x.site_id for x in cycle.lignes.all() if x.controles and not x.justification.strip()]
+    p = {**C.PARAMS_DEFAUT, **(cycle.parametres or {})}
+    lignes = [{"typologie": t, "quantite_validee_l": _f(q)} for t, q in cycle.lignes.values_list("typologie", "quantite_validee_l")]
+    typos = [t["typologie"] for t in _typologies(cycle, lignes, p) if not t["justification"]]
+    if not sites and not typos:
+        return None
+    return Response({"detail": f"{action} : {len(sites)} site(s) et {len(typos)} typologie(s) sans justification.",
+                     "sites": sites[:200], "typologies": typos}, status=400)
+
+
 class CommandeValiderOpsView(APIView):
     permission_classes = [D.permission(D.VALIDER_QUANTITE)]
 
+    @transaction.atomic
     def post(self, request):
-        cycle = _cycle(request)
+        cycle = _cycle(request, verrou=True)
         if cycle is None:
             return Response({"detail": "Aucun cycle pour ce mois : calculer le besoin d'abord."}, status=404)
         if cycle.gelee:
             return Response({"detail": "Commande déjà gelée."}, status=409)
         jt = {**(cycle.justifications_typologie or {}), **{k: v.strip() for k, v in (request.data.get("justifications_typologie") or {}).items() if v and v.strip()}}
         cycle.justifications_typologie = jt
-        bloquants = [x.site_id for x in cycle.lignes.all() if x.controles and not x.justification.strip()]
-        cycle.save(update_fields=["justifications_typologie"])
-        p = {**C.PARAMS_DEFAUT, **(cycle.parametres or {})}
-        lignes = [{"typologie": t, "quantite_validee_l": _f(q)} for t, q in cycle.lignes.values_list("typologie", "quantite_validee_l")]
-        typos = [t["typologie"] for t in _typologies(cycle, lignes, p) if not t["justification"]]
-        if bloquants or typos:
-            return Response({"detail": f"Validation Ops bloquée : {len(bloquants)} site(s) et {len(typos)} typologie(s) sans justification.",
-                             "sites": bloquants[:200], "typologies": typos}, status=400)
+        refus = _refus_blocages(cycle, "Validation Ops bloquée")
+        if refus is not None:   # rien n'est enregistré, justifications par typologie comprises
+            return refus
         _marquer(cycle, "VALIDATION_OPS", request.user)
-        cycle.save(update_fields=["etapes"])
+        cycle.save(update_fields=["justifications_typologie", "etapes"])
         return Response({"mois": cycle.mois, "etapes": _etapes(cycle)})
 
 
 class CommandeGelerView(APIView):
     permission_classes = [D.permission(D.ENVOYER_DEMANDE)]
 
+    @transaction.atomic
     def post(self, request):
-        cycle = _cycle(request)
+        cycle = _cycle(request, verrou=True)
         if cycle is None:
             return Response({"detail": "Aucun cycle pour ce mois."}, status=404)
-        if ((cycle.etapes or {}).get("VALIDATION_OPS") or {}).get("statut") != "FAIT":
-            return Response({"detail": "La validation Ops (étape 2) doit être faite avant le bon fournisseur."}, status=400)
+        etape = (cycle.etapes or {}).get("VALIDATION_OPS") or {}
+        if etape.get("statut") != "FAIT":
+            note = f" ({etape['note']})" if etape.get("note") else ""
+            return Response({"detail": f"La validation Ops (étape 2) doit être faite avant le bon fournisseur{note}."}, status=400)
+        refus = _refus_blocages(cycle, "Bon fournisseur bloqué")
+        if refus is not None:
+            return refus
         cycle.gelee = True
         _marquer(cycle, "BON_FOURNISSEUR", request.user)
         cycle.save(update_fields=["gelee", "etapes"])

@@ -8,7 +8,11 @@ Lit `Import_S5_cloture_novembre_2026.xlsx` (une ligne par site, colonnes repér�
 Ré-import : sans effet si rien ne change ; les colonnes autres que CM peuvent être rafraîchies (ex. livraisons déjà
 déclarées, à rafraîchir avec la version finale du suivi refueling) ; un CM différent d'un stock déjà figé fait
 **refuser tout l'import** (la correction passe par une régularisation R6). Annulation possible tant que le mois suivant
-n'a pas été envoyé à la Finance."""
+n'a pas été envoyé à la Finance.
+
+Clôture Excel du mois suivant (ex. décembre, si l'Excel reste officiel) : elle remplace le départ des chaînes. Les bilans et
+lignes provisoires de ce mois sont retirés dans la même opération, sinon le mois d'après ne se calcule pas ; la conso par site
+et les décisions retirées restent dans le journal (FuelValidationAudit). Un fichier incomplet est refusé."""
 from __future__ import annotations
 
 import hashlib
@@ -45,6 +49,8 @@ LIGNES_FINANCE_CLOTUREES = {"2026-11": (
 A_FIABILISER = "stock de fuel a fiabiliser"
 OBLIGATOIRES = ("site_id", "ce", "ck", "cm")
 SANS_CUVE = "site sans ge et sans cuve"
+ACTION_DEPART = "DEPART_REMPLACE"      # journal : départ remplacé par la clôture du mois suivant (objet = mois remplacé)
+MANQUANTS_AFFICHES = 100
 
 
 class ImportS5Erreur(Exception):
@@ -219,12 +225,89 @@ def _controles_enoc(lignes: list[Ligne], j: date) -> dict:
     return {"disponible": True, "apres_j": apres, "avant_j": avant}
 
 
+def _nom(mois: str) -> str:
+    from fuel_tracking.services.chaine_comptable import MOIS_FR
+
+    return f"{MOIS_FR[int(mois[5:7]) - 1]} {mois[:4]}"
+
+
+def _controler_changement_depart(mois: str, dem: str, lignes: list[Ligne], anciens: set[str]) -> None:
+    """La chaîne peut-elle repartir de cette clôture ? Sinon refus, avec la solution : un départ à moitié changé bloque les calculs."""
+    from fuel_tracking.models import ClotureCarburantMois as C
+
+    if mois < dem:
+        raise ImportS5Erreur(f"La chaîne démarre à la clôture de {_nom(dem)} : celle de {_nom(mois)} ne peut plus être importée. Pour y revenir, "
+                             f"retirer d'abord l'import de {_nom(dem)} (importer_cloture_s5 --mois {dem} --annuler).")
+    envoyes = list(C.objects.filter(mois__gt=dem).order_by("mois").values_list("mois", flat=True))
+    if mois in envoyes:
+        raise ImportS5Erreur(f"{_nom(mois).capitalize()} a déjà été envoyé à la Finance depuis EnerTrack : sa clôture Excel ne peut plus être "
+                             "importée. Une correction passe par une régularisation du mois suivant (R6).")
+    if envoyes:
+        raise ImportS5Erreur(f"{_nom(envoyes[-1]).capitalize()} a été envoyé à la Finance depuis EnerTrack : ses bilans sont figés, la chaîne ne "
+                             f"peut plus repartir d'une clôture Excel. Clôturer {_nom(mois)} dans EnerTrack.")
+    suivant = "%04d-%02d" % mois_suivant(int(dem[:4]), int(dem[5:7]))
+    if mois > suivant:
+        raise ImportS5Erreur(f"La clôture de {_nom(suivant)} manque : l'importer avant celle de {_nom(mois)}.")
+    manquants = sorted(anciens - {x.site_id for x in lignes})
+    if manquants:
+        a, m = int(mois[:4]), int(mois[5:7])
+        reste = len(manquants) - MANQUANTS_AFFICHES
+        raise ImportS5Erreur(
+            f"{len(manquants)} site(s) de la clôture de {_nom(dem)} absent(s) du fichier : {', '.join(manquants[:MANQUANTS_AFFICHES])}"
+            + (f" et {reste} autre(s)" if reste > 0 else "") + f". Rien n'est enregistré : sans eux, la chaîne resterait sur {_nom(dem)} et "
+            f"{_nom('%04d-%02d' % mois_suivant(a, m))} ne pourrait pas être calculé. Solution : ajouter ces sites au fichier avec leur date de relevé (CE), "
+            f"leur stock relevé (CK) et leur stock au {dernier_jour(a, m):%d/%m/%Y} (CM), tels que dans la clôture envoyée à la Finance, puis relancer.")
+
+
+def _retirer_provisoire(mois: str, sites: list[str]) -> dict:
+    """Bilans et lignes Finance provisoires du mois importé : retirés, pour que la chaîne reparte de la nouvelle borne. Les décisions
+    du validateur et les commentaires perdus avec eux sont rendus, pour le rapport et le journal."""
+    from fuel_tracking.models import BilanTerrain, LigneFinanceSite as L
+
+    bilans = BilanTerrain.objects.filter(site_id__in=sites, bornes_figees=False)
+    lignes = L.objects.filter(site_id__in=sites, mois=mois, fige=False)
+    decisions = [{"site_id": b.site_id, "debut": b.debut_jour.isoformat(), "fin": b.fin_jour.isoformat() if b.fin_jour else None,
+                  "decision": b.decision or None, "motif": b.decision_motif or None, "nature": b.qualification_nature or None,
+                  "litres": None if b.qualification_l is None else float(b.qualification_l),
+                  "par": getattr(b.decision_par, "username", None), "le": b.decision_le.isoformat() if b.decision_le else None}
+                 for b in bilans.select_related("decision_par").exclude(decision="", qualification_nature="")]
+    commentaires = [{"site_id": s, "commentaire": c} for s, c in
+                    lignes.exclude(commentaire_regularisation="").values_list("site_id", "commentaire_regularisation")]
+    return {"bilans_retires": bilans.delete()[0], "lignes_retirees": lignes.delete()[0], "decisions_retirees": decisions,
+            "commentaires_retires": commentaires}
+
+
+def conso_depart_remplace(mois: str) -> dict[str, float | None]:
+    """Conso par site (colonne FB) d'un mois de départ remplacé depuis par la clôture du mois suivant, gardée dans le journal."""
+    from fuel_tracking.models import FuelValidationAudit
+
+    avant = FuelValidationAudit.objects.filter(action=ACTION_DEPART, objet=mois).values_list("avant", flat=True).first()
+    return (avant or {}).get("conso_finance_l") or {}
+
+
 def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = False, controle_enoc: bool = True) -> dict:
+    """Voir `_importer`. Changement de départ : aucun calcul de la chaîne pendant l'import, il réécrirait les bilans provisoires juste
+    après leur retrait."""
+    from fuel_tracking.services import chaine_comptable as CC
+
+    if dry_run or CC.mois_demarrage() in (None, mois):
+        return _importer(chemin, mois, user, dry_run, controle_enoc)
+    try:
+        with CC.seul_sur_la_chaine():
+            return _importer(chemin, mois, user, False, controle_enoc)
+    except CC.CalculEnCours as e:
+        raise ImportS5Erreur("Un calcul de la chaîne comptable est en cours : relancer l'import dans quelques minutes.") from e
+
+
+def _importer(chemin: str, mois: str, user, dry_run: bool, controle_enoc: bool) -> dict:
     """Importe le fichier S5 pour le mois de démarrage `mois` (AAAA-MM). Tout ou rien."""
     from django.db import transaction
+    from django.utils import timezone
 
     from core.models import Site
-    from fuel_tracking.models import ClotureCarburantMois, DemarrageChaineStock as Dem, StockComptableFige as Fig
+    from fuel_tracking.models import ClotureCarburantMois, DemarrageChaineStock as Dem, FuelValidationAudit, StockComptableFige as Fig
+    from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services.chaine_comptable import mois_demarrage
 
     a, m = int(mois[:4]), int(mois[5:7])
     j = dernier_jour(a, m)
@@ -235,6 +318,11 @@ def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = Fals
         raise ImportS5Erreur("Fichier refusé : aucune ligne de site.")
     if ClotureCarburantMois.objects.filter(mois="%04d-%02d" % mois_suivant(a, m)).exists():
         raise ImportS5Erreur("Le mois suivant est déjà envoyé à la Finance : l'import de démarrage n'est plus modifiable.")
+    existants = {d.site_id: d for d in Dem.objects.all()}
+    dem = mois_demarrage()
+    nouveau_depart = dem is not None and mois != dem
+    if nouveau_depart:
+        _controler_changement_depart(mois, dem, lu.lignes, set(existants))
     empreinte = sha256(chemin)
     figes = dict(Fig.objects.filter(mois=mois).values_list("site_id", "stock_fin_l"))
     conflits = [f"{x.site_id} : figé {figes[x.site_id]} L, fichier {round(x.cm, 3)} L" for x in lu.lignes
@@ -257,15 +345,24 @@ def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = Fals
             alertes.append(f"{x.site_id} : « sans GE et sans cuve » mais CM {x.cm:.1f} L / CK {x.ck:.1f} L : calculé comme un site avec cuve")
         if x.ce > j + timedelta(days=15) or x.ce < j - timedelta(days=45):
             alertes.append(f"{x.site_id} : relevé du {x.ce:%d/%m/%Y} loin du {j:%d/%m/%Y}")
-    existants = {d.site_id: d for d in Dem.objects.all()}
     cr = {"crees": 0, "mis_a_jour": 0, "inchanges": 0, "figes_crees": 0}
+    depart = None
     with transaction.atomic():
+        CC.verrouiller_ecritures()
+        if nouveau_depart:
+            depart = {"mois_remplace": dem, **_retirer_provisoire(mois, [x.site_id for x in lu.lignes])}
+            FuelValidationAudit.objects.create(
+                utilisateur=getattr(user, "username", None) or "import de clôture", action=ACTION_DEPART, objet=dem,
+                avant={"conso_finance_l": {s: None if d.conso_finance_l is None else float(d.conso_finance_l) for s, d in existants.items()},
+                       "decisions_retirees": depart["decisions_retirees"], "commentaires_retires": depart["commentaires_retires"]},
+                apres={"mois": mois, "fichier": chemin.rsplit("/", 1)[-1], "fichier_sha256": empreinte,
+                       "bilans_retires": depart["bilans_retires"], "lignes_retirees": depart["lignes_retirees"]})
         for x in lu.lignes:
             valeurs = {"site_name": x.site_name, "region": x.region, "mois_cloture": mois, "date_releve": x.ce,
                        "stock_releve_l": _dec(x.ck), "stock_fige_l": _dec(x.cm), "livraisons_mois_l": _dec(x.bg),
                        "releve_posterieur": x.ce > j, "livraisons_declarees_l": _dec(x.declarees),
                        "etat_fiabilisation": x.etat[:64], "sans_cuve": x.sans_cuve}
-            if x.fb is not None:     # colonne absente d'une ancienne version du fichier : la valeur déjà lue est gardée
+            if x.fb is not None or nouveau_depart:     # colonne absente d'une ancienne version du même mois : la valeur déjà lue est gardée
                 valeurs["conso_finance_l"] = _dec(x.fb)
             d = existants.get(x.site_id)
             if d is None:
@@ -275,6 +372,8 @@ def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = Fals
             elif any(getattr(d, k) != v for k, v in valeurs.items()):
                 for k, v in valeurs.items():
                     setattr(d, k, v)
+                if nouveau_depart:       # date d'arrêt de la nouvelle clôture (contrôle « ticket clôturé après l'Excel »), pas celle de novembre
+                    d.importe_le = timezone.now()
                 d.fichier, d.fichier_sha256, d.importe_par = chemin.rsplit("/", 1)[-1][:255], empreinte, user
                 d.save()
                 cr["mis_a_jour"] += 1
@@ -288,6 +387,10 @@ def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = Fals
         finance = verrouiller_lignes_finance(mois, lu.lignes, user) if len(lu.lignes) >= 1000 else {}   # fichier complet seulement
         if dry_run:
             transaction.set_rollback(True)
+    if depart and depart["decisions_retirees"]:     # une seule alerte, en tête : jamais coupée par la limite d'affichage de la commande
+        alertes.insert(0, f"{len(depart['decisions_retirees'])} décision(s) du validateur retirée(s) avec les bilans provisoires de {_nom(mois)} : "
+                       + " ; ".join(f"{d['site_id']} du {d['debut']} au {d['fin'] or '…'}, {d['decision'] or d['nature']} par {d['par'] or 'auteur inconnu'}"
+                                    for d in depart["decisions_retirees"]))
     L = lu.lignes
     rapport = {
         "mois": mois, "dry_run": dry_run, "fichier_sha256": empreinte, "lignes": len(L), **cr,
@@ -300,6 +403,7 @@ def importer(chemin: str, mois: str = "2026-11", user=None, dry_run: bool = Fals
         "sites_avec_stock_ou_flux": sum(bool(x.ck or x.cm or x.bg) for x in L),
         "sites_sans_cuve": sum(x.sans_cuve for x in L),
         "sites_inconnus_referentiel": inconnus, "alertes": alertes, "doublons_ignores": lu.doublons_ignores,
+        "depart_remplace": depart,
     }
     if controle_enoc:
         rapport["controle_enoc"] = _controles_enoc(L, j)
@@ -312,9 +416,14 @@ def annuler(mois: str = "2026-11") -> dict:
 
     from fuel_tracking.models import LigneFinanceCloture, ClotureCarburantMois, DemarrageChaineStock as Dem, StockComptableFige as Fig
 
+    from fuel_tracking.services.chaine_comptable import mois_demarrage
+
     a, m = int(mois[:4]), int(mois[5:7])
     if ClotureCarburantMois.objects.filter(mois="%04d-%02d" % mois_suivant(a, m)).exists():
         raise ImportS5Erreur("Le mois suivant est déjà envoyé à la Finance : annulation impossible.")
+    dem = mois_demarrage()
+    if dem and mois < dem:       # sinon les stocks figés de novembre partiraient alors que la chaîne démarre en décembre
+        raise ImportS5Erreur(f"La chaîne démarre à la clôture de {_nom(dem)} : celle de {_nom(mois)} est gardée, elle ne s'annule plus.")
     with transaction.atomic():
         nf = Fig.objects.filter(mois=mois, origine=Fig.Origine.IMPORT_CLOTURE).delete()[0]
         nd = Dem.objects.filter(mois_cloture=mois).delete()[0]

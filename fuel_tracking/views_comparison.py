@@ -57,6 +57,11 @@ class ConsommationsView(APIView):
         if cf:   # filtres de colonnes « comme Excel » : sur les valeurs affichées, avant pagination
             idx = _cached_index(d_from, d_to, p, rows)
             rows = [r for r in rows if CF.keep(idx, cf, r["site_id"])]
+        from fuel_tracking.services import moteur_unique as MU
+
+        unique = MU.concerne(d_to)      # décembre 2026 et après : statuts, écart au target et actions viennent du moteur unique
+        if unique:
+            rows = _filtre_statut(data, rows, p, d_from, d_to)
         try:
             size = max(1, min(int(p.get("page_size", 50)), 1000))   # « Tous les sites » côté interface
             page = max(1, int(p.get("page", 1)))
@@ -65,14 +70,18 @@ class ConsommationsView(APIView):
         data["total"] = len(rows)
         data["page"], data["page_size"] = page, size
         data["totaux"], synth = _cached_totals(d_from, d_to, p, rows)   # ligne de totaux : tous les sites du filtre
+        face_target = None
         if synth:   # synthèse du mois = totaux du tableau (décision du 25/11/2026)
             synth = dict(synth)
             analyse = synth.pop("_analyse", None)   # synthèse de l'analyse variation de stock Vs estimation théorique
             data["totaux_lignes"] = synth.pop("_totaux_lignes", None)   # C11 : Total, sites boostés, sites hors tableau, ensemble du parc
             data["vue_ensemble"] = synth.pop("_vue", None)   # vue Analyste « Vue d'ensemble » (refonte, 17/12/2026)
+            face_target = synth.pop("_kpis_target", None)
             prev = data.get("kpis_closing") or {"mois": d_from.strftime("%Y-%m"), "debut": d_from.isoformat(), "fin": d_to.isoformat()}
             data["kpis_closing"] = {**prev, "source": "TABLEAU_SUIVI_CONSO", "fichier": None, "kpis": {**(prev.get("kpis") or {}), **synth},
                                     "analyse": analyse}
+        if unique:   # totaux illisibles : n.d. avec son motif, jamais l'ancien écart
+            data["kpis"]["target"] = {**data["kpis"]["target"], **(face_target or MU.kpis_target([], "totaux du tableau indisponibles"))}
         data["rows"] = rows[(page - 1) * size: page * size]
         # Blocs « INVENTAIRE », « DONNÉES DE STOCK INITIAL » et « RAVITAILLEMENT » pour la page affichée seulement.
         # Les valeurs Snowflake / ENOC déjà en cache s'affichent tout de suite ; celles qui manquent sont lues EN TÂCHE DE FOND
@@ -89,6 +98,31 @@ class ConsommationsView(APIView):
         data["analyse_mensuelle"] = monthly_labels(d_from, d_to)   # mois N / N-1 des en-têtes (jamais figés)
         data["periode"]["par_defaut"] = is_default
         return Response(data)
+
+
+def _garder_statut(rows, p, d_from, d_to):
+    """(lignes du statut choisi, nombre de lignes par statut avant ce choix), avec les statuts de la colonne Statut (moteur unique)."""
+    from collections import Counter
+
+    from fuel_tracking.services import moteur_unique as MU
+
+    codes = MU.statuts_bilan(rows, d_from, d_to)
+    voulu = p.get("statut_bilan")
+    return [r for r in rows if not voulu or codes[r["site_id"]] == voulu], dict(Counter(codes[r["site_id"]] for r in rows))
+
+
+def _filtre_statut(data, rows, p, d_from, d_to):
+    """Menu « Statut du bilan » à partir de décembre 2026 : le calcul en cache ne connaît que l'ancien statut, le filtre passe donc ici, après
+    les autres filtres et avant les totaux et la pagination. Compteur d'un statut = nombre de lignes obtenues en le choisissant."""
+    from fuel_tracking.services import moteur_unique as MU
+
+    out, n = _garder_statut(rows, p, d_from, d_to)
+    libs = MU.libelles_statuts()
+    data["facettes"].update(statuts_bilan=list(libs), statuts_compte=n, statuts_libelles=libs)
+    if p.get("statut_bilan"):
+        data["kpis"] = C.bloc_kpis(out, d_from, d_to, data["kpis"]["sans_ge_exclus"], data["kpis"]["sans_correspondance"]["base_closing_sites"])
+        data["kpis_closing"] = C._closing_kpis(d_from, d_to, {r["site_id"].upper() for r in out if r["correspondance"]["utilise"]})
+    return out
 
 
 def mois_en_cours(auj):
@@ -141,13 +175,17 @@ class ConsommationsExportView(APIView):
             return Response({"detail": str(e)}, status=400)
         if d_from is None:
             return Response({"detail": "Aucun bilan de stock calculé."}, status=404)
-        pre = None
-        if kind != "rapport_imports" and (d_to - d_from).days + 1 > JOURS_CALCUL_DIRECT:   # période longue : résultat de la simulation
+        from fuel_tracking.services import moteur_unique as MU
+
+        pre, statut = None, bool(request.query_params.get("statut_bilan")) and MU.concerne(d_to)
+        if kind != "rapport_imports" and (statut or (d_to - d_from).days + 1 > JOURS_CALCUL_DIRECT):   # période longue : résultat de la simulation
             try:
                 pre = _cached_build(d_from, d_to, request.query_params)
             except CalculEnCours as e:
                 return Response(e.reponse(), status=409)
-        name, content, n = C.export_csv(kind, d_from, d_to, request.query_params, data=pre)
+            if statut:      # mêmes lignes que l'écran
+                pre["rows"] = _garder_statut(pre["rows"], request.query_params, d_from, d_to)[0]
+        name, content, n = C.export_csv(kind, d_from, d_to, request.query_params.dict(), data=pre)
         r = HttpResponse(content, content_type="text/csv; charset=utf-8")
         r["Content-Disposition"] = f'attachment; filename="{name}"'
         r["X-Row-Count"] = str(n)
@@ -264,9 +302,9 @@ def _cached_totals(d_from, d_to, p, rows):
 
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
-    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), _vchaine()],
+    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), _vchaine(d_to)],
                      default=str)
-    key = "fuel-conso-totaux-v42:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v43:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -287,7 +325,7 @@ def _cached_totals(d_from, d_to, p, rows):
         sans_filtre = not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end",
                                                                                               "colonne", "tri", "seuil",
                                                                                               "seuil_target", "seuil_mensuel")}
-        from fuel_tracking.services.moteur_unique import concerne, lignes_hors_tableau, totaux_lignes
+        from fuel_tracking.services.moteur_unique import concerne, kpis_target, lignes_hors_tableau, totaux_lignes
 
         hors = lignes_hors_tableau(full, d_from, d_to) if sans_filtre else []
         tous = full + hors
@@ -300,7 +338,7 @@ def _cached_totals(d_from, d_to, p, rows):
         # addendum v1.2.1 § 15.5 : un seul chiffre de stock et de conso, celui de la chaîne comptable (même que l'export Finance)
         kp = aligner_lignes_finance(kp, d_from, d_to, None if sans_filtre else {str(r.get("site_id") or "").upper() for r in full})
         mois_entier = d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month
-        out = (lt[0]["totaux"] if lt else S.totals(full, enriched=True), {**kp, "_analyse": an, "_totaux_lignes": lt,
+        out = (lt[0]["totaux"] if lt else S.totals(full, enriched=True), {**kp, "_analyse": an, "_totaux_lignes": lt, "_kpis_target": kpis_target(full) if lt else None,
                                                "_vue": vue_ensemble(tous, kp, an, d_from, d_to, enregistrer=sans_filtre and mois_entier)})
     except Exception:  # noqa: BLE001 — jamais bloquant : le tableau s'affiche sans la ligne de totaux
         import logging
@@ -314,12 +352,14 @@ def _cached_totals(d_from, d_to, p, rows):
     return out
 
 
-def _vchaine():
-    """Version des chaînes de stock : un nouveau calcul du mois périme les totaux et les listes de filtres."""
+def _vchaine(d_to):
+    """Version des chaînes de stock : un nouveau calcul du mois périme les totaux et les listes de filtres. Décembre 2026 et après : une
+    décision sur un bilan aussi, car elle change les sites du filtre « Statut du bilan »."""
+    from fuel_tracking.services import moteur_unique as MU
     from fuel_tracking.services.chaine_comptable import version_ecran
 
     try:
-        return version_ecran()
+        return MU._version() if MU.concerne(d_to) else version_ecran()
     except Exception:  # noqa: BLE001
         return None
 
@@ -338,8 +378,8 @@ def _cached_index(d_from, d_to, p, rows):
 
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
-    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), _vchaine()], default=str)
-    key = "fuel-conso-colonnes-v33:" + hashlib.sha1(raw.encode()).hexdigest()
+    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), _vchaine(d_to)], default=str)
+    key = "fuel-conso-colonnes-v34:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -375,6 +415,10 @@ class ConsommationsValeursView(APIView):
         except CalculEnCours:
             return Response({"colonne": col, "valeurs": [], "calcul_en_cours": True})
         idx = _cached_index(d_from, d_to, p, rows)
+        from fuel_tracking.services.moteur_unique import concerne
+
+        if p.get("statut_bilan") and concerne(d_to):
+            rows = _garder_statut(rows, p, d_from, d_to)[0]
         return Response({"colonne": col, "valeurs": CF.distinct(idx, CF.parse(p.get(CF.PARAM)), [r["site_id"] for r in rows], col)})
 
 
@@ -426,7 +470,11 @@ def _cached_build(d_from, d_to, p):
 
     from django.core.cache import cache
 
+    from fuel_tracking.services.moteur_unique import concerne
+
     params = _build_params(p)
+    if concerne(d_to):      # statut de la règle unique : filtré après le calcul (`_filtre_statut`), jamais sur l'ancien statut
+        params.pop("statut_bilan", None)
     key = _build_key(d_from, d_to, params)
     try:   # 14/12/2026 : Redis indisponible → calcul direct, l'écran ne tombe pas en 500
         data = cache.get(key)

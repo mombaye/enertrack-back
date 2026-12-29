@@ -312,11 +312,15 @@ def recompute_after_guard_import(self, batch_id: int):
         raise
 
 
-@shared_task(bind=True, name="fuel_tracking.chaine_comptable_quotidienne", soft_time_limit=50 * 60, time_limit=55 * 60)
-@_exclusive("chaine_comptable_quotidienne", 3600)
-def chaine_comptable_quotidienne(self):
-    """Addendum v1.2.1 : calcul provisoire des deux chaînes (bilans terrain, lignes Finance) du premier mois non envoyé à la
-    Finance. Rien à faire tant que l'import de démarrage (S5) n'est pas fait. Un mois envoyé n'est jamais recalculé."""
+VERROU_CHAINE = "fuel_tracking:lock:chaine_comptable_quotidienne"      # un seul calcul de la chaîne à la fois
+VERROU_CHAINE_S = 3600
+CHAINE_ATTENTE_S = 5 * 60
+REPRISE_S, REPRISES = 3600, 6      # source muette pendant le calcul de la nuit : nouvel essai chaque heure, 6 fois au plus
+CHAINE_ESSAIS = 13           # 65 min d'attente : plus que le verrou, qui expire seul si le worker a été arrêté
+
+
+def _calculer_chaine() -> dict:
+    """Calcul du mois ouvert. Le statut dit « ok » seulement si le calcul a eu lieu avec toutes ses sources, sinon le motif."""
     from fuel_tracking.services import chaine_comptable as CC
 
     mois = CC.mois_ouvert()
@@ -324,12 +328,72 @@ def chaine_comptable_quotidienne(self):
         return {"statut": "sans_demarrage"}
     try:
         r = CC.calculer_mois(mois, persister=True)
+    except CC.SourcesNonLues as e:
+        return {"statut": "indisponible", "mois": mois, "motif": str(e), "reessayer": True}
     except CC.ChaineIndisponible as e:
         return {"statut": "indisponible", "mois": mois, "motif": str(e)}
-    except Exception:
+    except Exception as e:
         logger.exception("[fuel_tracking] Échec du calcul de la chaîne comptable %s", mois)
-        return None
+        return {"statut": "erreur", "mois": mois, "motif": f"calcul interrompu ({type(e).__name__}) : prévenir l'IT si cela se répète"}
+    manque = [str(x) for x in r.get("sources_non_lues") or []]
+    if manque:
+        logger.warning("[fuel_tracking] Chaîne comptable %s, sources non lues : %s", mois, " ; ".join(manque))
+        return {"statut": "sources_non_lues", "mois": mois, "motif": " ; ".join(manque), "reessayer": bool(CC.sources_bloquantes(manque))}
     return {"statut": "ok", "mois": mois, "sites": r["sites"], "bloquant": r["bloquant"]}
+
+
+@shared_task(bind=True, name="fuel_tracking.chaine_comptable_quotidienne", soft_time_limit=50 * 60, time_limit=55 * 60)
+@_exclusive("chaine_comptable_quotidienne", VERROU_CHAINE_S)
+def chaine_comptable_quotidienne(self, reprise: int = 0):
+    """Addendum v1.2.1 : calcul provisoire des deux chaînes (bilans terrain, lignes Finance) du premier mois non envoyé à la
+    Finance. Rien à faire tant que l'import de démarrage (S5) n'est pas fait. Un mois envoyé n'est jamais recalculé.
+    Source muette : les chiffres de la veille sont gardés et le calcul est repris une heure plus tard, sans attendre la nuit suivante."""
+    r = _calculer_chaine()
+    if r.get("reessayer") and reprise < REPRISES:
+        chaine_comptable_quotidienne.apply_async(kwargs={"reprise": reprise + 1}, countdown=REPRISE_S)
+        r["reprise_dans_s"] = REPRISE_S
+    return r
+
+
+@shared_task(bind=True, name="fuel_tracking.chaine_comptable_apres_import", soft_time_limit=50 * 60, time_limit=55 * 60, max_retries=CHAINE_ESSAIS)
+def chaine_comptable_apres_import(self, batch_ids: list[int]):
+    """Relevés de gardiennage importés : même calcul que la nuit, tout de suite. Si un calcul tourne déjà, il a pu lire les données avant
+    l'import : nouvel essai toutes les 5 min, 13 fois au plus. Avancement écrit sur les lots, visible dans Configuration."""
+    from django.core.cache import cache
+
+    from fuel_tracking.models import FuelImportBatch
+    from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services.closing_upload import CHAINE_KEY, _set_progress
+
+    lots = list(FuelImportBatch.objects.filter(pk__in=batch_ids))
+
+    def suivre(statut, **infos):
+        _set_progress(lots, {"statut": statut, "mois": mois, **infos}, CHAINE_KEY)
+
+    mois, debut = CC.mois_ouvert(), timezone.now().isoformat()
+    try:
+        acquis = cache.add(VERROU_CHAINE, debut, timeout=VERROU_CHAINE_S)
+    except Exception:  # noqa: BLE001 — cache indisponible : on calcule quand même
+        acquis = None
+    if acquis is False:
+        if self.request.retries >= self.max_retries:
+            suivre("NON_LANCE", fin=debut, motif="un autre calcul est resté en cours, relevés repris au calcul de la nuit")
+            return {"statut": "non_lance", "mois": mois}
+        suivre("EN_ATTENTE", demande_le=debut, motif="un calcul est déjà en cours, nouvel essai dans 5 min")
+        raise self.retry(countdown=CHAINE_ATTENTE_S)
+    try:
+        suivre("EN_COURS", debut=debut)
+        r = _calculer_chaine()
+        mois = r.get("mois") or mois
+        statut = {"ok": "TERMINE", "sources_non_lues": "INCOMPLET"}.get(r["statut"], "ECHEC")       # incomplet : chiffres écrits sans une source
+        suivre(statut, debut=debut, fin=timezone.now().isoformat(), motif=r.get("motif"))
+        return r
+    finally:
+        if acquis:
+            try:
+                cache.delete(VERROU_CHAINE)
+            except Exception:  # noqa: BLE001 — le verrou expire seul
+                pass
 
 
 @shared_task(bind=True, name="fuel_tracking.relances_periodes_ouvertes", soft_time_limit=20 * 60, time_limit=25 * 60)

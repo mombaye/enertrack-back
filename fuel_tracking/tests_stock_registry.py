@@ -237,7 +237,8 @@ class TankLibraryAndAssignmentTests(TmpRootMixin, TestCase):
             Site.objects.create(site_id=sid, name=sid)
 
     def test_import_steve_models(self):
-        b = P.process_bytes(steve_workbook(), "Senegal_Tank_DB_Calculateur.xlsx", "TANK_MODELS", origin="UPLOAD")
+        fichier = steve_workbook()      # un seul fichier : l'heure est écrite dans le .xlsx, deux fabrications n'ont pas la même empreinte
+        b = P.process_bytes(fichier, "Senegal_Tank_DB_Calculateur.xlsx", "TANK_MODELS", origin="UPLOAD")
         self.assertEqual(FuelTankModel.objects.count(), 8)
         st = dict(FuelTankModel.objects.values_list("tank_model_id", "model_status"))
         self.assertEqual(st["SEN-TDB-03"], "COMPLET")
@@ -249,7 +250,7 @@ class TankLibraryAndAssignmentTests(TmpRootMixin, TestCase):
         self.assertEqual((m2.source_sheet, m2.shape_code, m2.bottom_profile), ("Tank DB", "h-circ", "ellip"))
         self.assertEqual(b.summary["profils"]["statut"], "IDENTIQUES")
         self.assertEqual(FuelTankMaster.objects.count(), 0)  # un modèle n'est jamais une cuve de site
-        again = P.process_bytes(steve_workbook() + b"", "copie.xlsx", "TANK_MODELS", origin="UPLOAD")
+        again = P.process_bytes(fichier, "copie.xlsx", "TANK_MODELS", origin="UPLOAD")
         self.assertEqual(again.status, "REJECTED")  # même empreinte : doublon technique
 
     def closing(self, rows):

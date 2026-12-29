@@ -165,6 +165,11 @@ def _parse_guard_doc(doc) -> dict:
             "cm_sans_litres": _f(contredit), "estimation": est_estimation(*(v for v in doc.values() if isinstance(v, str)))}
 
 
+ENOC_INJOIGNABLE = "ENOC injoignable : relevés de gardien non lus."
+# même panne, mais reconnaissable : poste local et tests n'ont pas d'adresse ENOC
+ENOC_NON_REGLE = "ENOC injoignable (adresse non réglée sur ce serveur) : relevés de gardien non lus."
+
+
 def _fetch_guard(pairs: set[tuple[str, date]]) -> tuple[dict[tuple[str, date], dict], str | None]:
     """ENOC « Relevé de gardien » : pour chaque (site, jour) demandé, le relevé de CE site fait CE jour-là, sinon rien.
 
@@ -184,7 +189,7 @@ def _fetch_guard(pairs: set[tuple[str, date]]) -> tuple[dict[tuple[str, date], d
         client = _connect()
     except Exception as e:  # noqa: BLE001 — ENOC injoignable : colonne vide, jamais bloquant
         logger.warning("ENOC injoignable pour les relevés de gardien : %s", e)
-        return {}, "ENOC injoignable : relevés de gardien non lus."
+        return {}, ENOC_INJOIGNABLE if settings.ENOC_MONGO_HOST else ENOC_NON_REGLE
     out: dict[tuple[str, date], dict] = {}
     try:
         db = client[settings.ENOC_MONGO_DB_NAME]
@@ -365,10 +370,11 @@ def _points(prefix: str, fetch_fn, pairs, fetch: bool = True):
     """(valeurs par (site, jour), message d'erreur, paires encore non lues). Ne relit la source que pour les paires absentes du cache."""
     found, missing = _cached(prefix, pairs)
     if missing and fetch:
-        todo = sorted(missing)
+        todo, coupe = sorted(missing), None
         for i in range(0, len(todo), FETCH_CHUNK):
             chunk = set(todo[i:i + FETCH_CHUNK])
-            out, err = fetch_fn(chunk)
+            out, err = ({}, coupe) if coupe else fetch_fn(chunk)
+            coupe = err if err in (ENOC_INJOIGNABLE, ENOC_NON_REGLE) else None      # serveur coupé : pas 8 s d'attente de plus par lot
             vals = {pr: ({**out.get(pr, {}), "_err": err} if err else out.get(pr, {})) for pr in chunk}
             try:
                 cache.set_many({_pkey(prefix, *pr): v for pr, v in vals.items()}, PAIR_TTL_ERR if err else PAIR_TTL_OK)
@@ -1085,15 +1091,18 @@ def _guard_readings(pairs, fetch: bool = True):
 GUARD_RELECTURE_J = 7   # jours récents : un gardien peut saisir son relevé après la première lecture
 
 
-def relire_gardiens_vides(sites, au: date | None = None, jours: int = GUARD_RELECTURE_J) -> str | None:
+def relire_gardiens_vides(sites, au: date | None = None, jours: int = GUARD_RELECTURE_J, depuis: date | None = None) -> str | None:
     """Relit dans ENOC (find seulement) les relevés de gardien des derniers jours gardés en cache « aucun relevé » : lus trop tôt, ils
     resteraient vides 24 h et le calcul de la nuit ne verrait pas une saisie de l'après-midi. Appelée avant le calcul du mois et l'audit,
-    pas par les écrans. ENOC muet : le cache est gardé et le message rendu."""
+    pas par les écrans. ENOC muet : le cache est gardé et le message rendu. `depuis` : les jours marqués par une panne d'ENOC sont relus
+    depuis cette date, sinon le calcul resterait refusé 10 minutes après le retour d'ENOC."""
     from django.utils import timezone
 
     au = au or timezone.localdate()
-    vus, _ = _cached(PREFIX_GUARD, {(s, au - timedelta(days=i)) for s in sites for i in range(jours)})
-    vides = sorted(k for k, v in vus.items() if not v or v.get("_err"))          # vides, ou marqués par une panne d'ENOC
+    recents = {(s, au - timedelta(days=i)) for s in sites for i in range(jours)}
+    avant = {(s, depuis + timedelta(days=i)) for s in sites for i in range((au - depuis).days + 1)} if depuis else set()
+    vus, _ = _cached(PREFIX_GUARD, recents | avant)
+    vides = sorted(k for k, v in vus.items() if v.get("_err") or (not v and k in recents))     # marqués par une panne d'ENOC, ou vides
     for i in range(0, len(vides), FETCH_CHUNK):
         lot = set(vides[i:i + FETCH_CHUNK])
         out, err = _fetch_guard(lot)

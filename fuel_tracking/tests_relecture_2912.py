@@ -678,7 +678,9 @@ class EnocInjoignable(Base):
             self.mois()
             self.assertEqual(m.call_count, 1)
         with mock.patch.object(S, "relire_gardiens_vides", side_effect=RuntimeError("x")), self.assertLogs("fuel_tracking.services.chaine_comptable", "WARNING"):
-            self.assertIn("SIM_01", self.mois())                                                                    # jamais bloquant
+            with self.assertRaises(CC.SourcesNonLues):                                                              # ENOC muet : les lignes sont gardées
+                self.mois()
+        self.assertTrue(L.objects.filter(mois="2026-12", site_id="SIM_01").exists())
 
 
 class TousLesSitesBloquants(Base):

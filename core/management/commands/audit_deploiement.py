@@ -89,9 +89,9 @@ class Command(BaseCommand):
         (self._ok(ok) if cond else self._ko(ko))
 
     def _mail_reel(self) -> bool:
-        backend = getattr(settings, "EMAIL_BACKEND", "") or ""
-        hote = getattr(settings, "EMAIL_HOST", "") or ""
-        return bool(hote) and hote != "localhost" and "console" not in backend and "locmem" not in backend
+        from core.mail import motif_mail_non_pret
+
+        return motif_mail_non_pret() is None and "locmem" not in (getattr(settings, "EMAIL_BACKEND", "") or "")
 
     # ── blocs ────────────────────────────────────────────────────────────────
     def _migrations(self):
@@ -139,14 +139,14 @@ class Command(BaseCommand):
         from fuel_tracking.models import ClotureCarburantMois
         from fuel_tracking.services import cloture_mois as C
 
-        routes = ("fuel-cloture-etat", "fuel-cloture-envoyer", "fuel-cloture-export-finance", "fuel-cloture-export-erp")
+        routes = ("fuel-cloture-etat", "fuel-cloture-envoyer", "fuel-cloture-export-finance", "fuel-cloture-export-erp", "fuel-cloture-renvoyer-mail")
         manquantes = []
         for r in routes:
             try:
                 reverse(r)
             except Exception:
                 manquantes.append(r)
-        self._check(not manquantes, "4 routes clôture présentes (état, envoi, fichier Finance, export ERP)",
+        self._check(not manquantes, "5 routes clôture présentes (état, envoi, fichier Finance, export ERP, renvoi du mail)",
                     "routes absentes : " + ", ".join(manquantes))
         gelés = list(ClotureCarburantMois.objects.order_by("-mois").values_list("mois", "mail_statut")[:6])
         self._info(f"mois déjà gelés : {', '.join(f'{m} ({s})' for m, s in gelés) if gelés else 'aucun'}")
@@ -158,6 +158,8 @@ class Command(BaseCommand):
                     "FUEL_FINANCE_DESTINATAIRES vide : l'envoi gèle le mois sans mail (fichier à télécharger) — côté IT")
         self._check(self._mail_reel(), "serveur mail réel configuré",
                     "pas de serveur SMTP réel (EMAIL_*) : aucun mail ne part (Finance, alertes) — côté IT")
+        self._check(bool(getattr(settings, "ENOC_MONGO_HOST", "")), "adresse ENOC réglée (relevés de gardien lus au calcul du mois)",
+                    "adresse ENOC (ENOC_MONGO_HOST) non réglée : aucun relevé de gardien dans le stock, envoi Finance bloqué — côté IT")
         prec = date.today().replace(day=1) - timedelta(days=1)
         m = prec.strftime("%Y-%m")
         self._info(f"mois à envoyer à la Finance : {m} — {'déjà gelé' if C.mois_gele(m) else 'pas encore envoyé'}")

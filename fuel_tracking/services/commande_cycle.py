@@ -13,6 +13,8 @@ fichiers d'août (3 256 sites) et de décembre 2026 (3 406 sites) : seules les q
     besoin net arrondi ≥ 1 000 L : marge 300 L et livraison par camion, donc arrondi au millier supérieur
     stock final      = stock début + avec marge − besoin rationnel, jamais < 0
     voie             = EYDON (camion) si la quantité est un multiple de 1 000 L, sinon carte TOTAL
+  Mois de démarrage de la chaîne comptable (novembre 2026), clôturé dans l'Excel : la conso (FB) et le relevé final (CK à la date CE) de
+  la clôture reçue par la Finance font foi, pas le calcul « test » du même mois. Les autres mois gardent le calcul EnerTrack.
   Gardé en plus du fichier (données que le Fuel Manager vérifie à l'œil) :
   - stock inconnu (ni stock de clôture du mois de référence, ni relevé de moins de 30 j à la date de la commande) : pas de besoin,
     « relevé requis » ; jamais supposé nul ;
@@ -169,6 +171,8 @@ def besoin_site(h: dict, stock: dict, jours_mois: int, p: dict, p99: float | Non
     age = (au - stock["date"]).days
     if age > p["releve_max_j"] and not stock.get("cloture"):   # le stock de clôture du mois de référence sert toujours, comme au fichier
         return {**out, "statut_calcul": "RELEVE_REQUIS", "motif_calcul": f"relevé de {age} j, plus de {p['releve_max_j']} j"}
+    if stock.get("a_fiabiliser"):
+        motifs.append("stock de la clôture à fiabiliser")
     pas = p["arrondi_l"]
     # Stock au début de la livraison : relevé projeté jusqu'à la fin du mois précédent, + commandé non livré ; le tout ≥ 0.
     # Jour du relevé inclus, comme dans le fichier (relevé du 30/10 → 32 jours jusqu'au 30/11).
@@ -244,10 +248,43 @@ def rapprochement(commande, livre, p: dict) -> dict:
 
 # ─── Lecture des données (base) ──────────────────────────────────────────────────────────────────────────────────────────
 
-def historique_certifie(mois: list[str]) -> tuple[dict[str, dict], dict[str, float], dict[str, dict], dict[str, dict]]:
+CLOTURE, CALCUL = "CLOTURE", "CALCUL"   # source de la conso et du stock d'une ligne
+
+
+def libelle_cloture(mois: str) -> str:
+    from fuel_tracking.services.chaine_comptable import MOIS_FR
+
+    nom = MOIS_FR[mois_bornes(mois)[0].month - 1]
+    return ("clôture d'" if nom[0] in "ao" else "clôture de ") + f"{nom} {mois[:4]} reçue par la Finance"
+
+
+def cloture_recue(mois: str, au: date | None = None) -> dict[str, dict]:
+    """Clôture Excel du mois de démarrage, reçue par la Finance : site → {conso ?, stock ?}, vide pour tout autre mois.
+    Conso = FB sur les jours du mois (absente : pas de clé, le calcul EnerTrack reste). Stock = relevé final CK à sa date CE, jamais le stock
+    figé CM, qui n'est pas un relevé ; ni pour un site sans cuve, ni pour un relevé fait après le jour `au` où la commande est arrêtée.
+    `certifie` reste None : reçu par la Finance ne veut pas dire certifié."""
+    from fuel_tracking.models import DemarrageChaineStock as Dem
+    from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services.import_cloture_s5 import ck_estimee
+
+    if mois != CC.mois_demarrage():
+        return {}
+    jours = mois_bornes(mois)[1].day
+    out: dict[str, dict] = {}
+    for d in Dem.objects.filter(mois_cloture=mois):
+        x = out.setdefault(d.site_id.upper(), {})
+        if d.conso_finance_l is not None:
+            x["conso"] = {"mois": mois, "conso_l": float(d.conso_finance_l), "jours": jours, "certifie": None, "source": CLOTURE}
+        if not CC.sans_cuve(d) and (au is None or d.date_releve <= au):
+            x["stock"] = {"stock_l": float(d.stock_releve_l), "date": d.date_releve, "source": CLOTURE, "a_fiabiliser": ck_estimee(d)}
+    return out
+
+
+def historique_certifie(mois: list[str], au: date | None = None) -> tuple[dict[str, dict], dict[str, float], dict[str, dict], dict[str, dict]]:
     """Lignes de Suivis Consommations (mêmes valeurs, aucun second calcul), pour chaque mois demandé :
     (site → {conso_3m_l, jours_couverts, mois_certifies} des mois certifiés, site → conso retenue connue, certifiée ou non,
-     mois → site → {conso_l, jours, certifie}, mois → site → {stock_l, date} de fin de mois)."""
+     mois → site → {conso_l, jours, certifie}, mois → site → {stock_l, date} de fin de mois).
+    Le mois clôturé reçu par la Finance passe devant le calcul (voir cloture_recue) ; il sert d'historique sans compter comme certifié."""
     from fuel_tracking.services import stock_initial_sources as S
     from fuel_tracking.views_comparison import _cached_build
 
@@ -263,7 +300,8 @@ def historique_certifie(mois: list[str]) -> tuple[dict[str, dict], dict[str, flo
             logger.exception("Commande : bilan de %s illisible", m)
             if m == mois[0]:   # mois de référence : sans lui, tous les besoins seraient faux ; la commande déjà calculée est gardée
                 raise BilanIllisible(f"bilan de {m} illisible ({type(e).__name__}) : commande non calculée, rien n'a été modifié. Réessayer.") from e
-            continue           # mois de repli : le calcul continue sans lui
+            rows = []          # mois de repli : le calcul continue sans lui
+        recus = cloture_recue(m, au)
         for r in rows:
             sid = (r.get("site_id") or "").upper()
             if not sid:
@@ -271,6 +309,8 @@ def historique_certifie(mois: list[str]) -> tuple[dict[str, dict], dict[str, flo
             fin = r.get("stock_final_sources") or {}
             if fin.get("retenue_l") is not None and S._day(fin.get("date")):
                 fins.setdefault(m, {})[sid] = {"stock_l": float(fin["retenue_l"]), "date": S._day(fin["date"])}
+            if "conso" in recus.get(sid, {}):
+                continue
             av = r.get("analyse_variation") or {}
             var = av.get("variation_l")
             if var is None:
@@ -286,6 +326,17 @@ def historique_certifie(mois: list[str]) -> tuple[dict[str, dict], dict[str, flo
                 e["conso_3m_l"] += float(var)
                 e["jours_couverts"] += nj
                 e["mois_certifies"] += 1
+        for sid, x in recus.items():   # sites absents du calcul EnerTrack compris
+            if "stock" in x:
+                fins.setdefault(m, {})[sid] = x["stock"]
+            if "conso" in x:
+                c = x["conso"]
+                par_mois.setdefault(m, {})[sid] = c
+                connue[sid] = connue.get(sid, 0.0) + c["conso_l"]
+                if c["conso_l"] >= 0:
+                    e = cert.setdefault(sid, {"conso_3m_l": 0.0, "jours_couverts": 0, "mois_certifies": 0})
+                    e["conso_3m_l"] += c["conso_l"]
+                    e["jours_couverts"] += c["jours"]
     return cert, connue, par_mois, fins
 
 
@@ -410,7 +461,8 @@ def stocks_commande(au: date, fins: dict[str, dict], complets: list[str]) -> tup
             elif t.apres_l is not None:
                 x = {"stock_l": float(t.apres_l), "date": jour}
             elif q is not None and x is not None:
-                x = {**x, "stock_l": max(0.0, x["stock_l"] + signe * abs(q))}
+                # quantité ajoutée au relevé : ce n'est plus le chiffre de la clôture
+                x = {**{k: v for k, v in x.items() if k != "source"}, "stock_l": max(0.0, x["stock_l"] + signe * abs(q))}
         if x is not None:
             out[sid] = x
     caps = {s: x["capacite_l"] for s, x in releves.items() if x.get("capacite_l") is not None}
@@ -514,14 +566,47 @@ def mois_a_preparer(mois: str, aujourd_hui: date | None = None) -> list[str]:
     return out
 
 
+COMMANDE_GELEE = "Commande gelée (bon fournisseur émis) : plus de recalcul."
+
+
+def validation_a_refaire(cycle, par: str, motif: str) -> None:
+    """La validation Ops ne vaut que pour les quantités vues : un changement fait après elle la remet « à faire », avec son motif."""
+    from django.utils import timezone
+
+    etapes = cycle.etapes or {}
+    if (etapes.get("VALIDATION_OPS") or {}).get("statut") == "FAIT":
+        etapes["VALIDATION_OPS"] = {"statut": "A_FAIRE", "par": par, "le": timezone.now().isoformat(), "note": f"à refaire : {motif}"}
+    cycle.etapes = etapes
+
+
+def recalcul_requis(cycle, aujourd_hui: date | None = None) -> str | None:
+    """Commande pas encore gelée, calculée avant que la clôture de son mois de référence soit prise en compte : ses quantités viennent
+    d'un autre chiffre que celui reçu par la Finance. Rend le motif, à lever par un nouveau calcul."""
+    from django.utils import timezone
+
+    from fuel_tracking.services.chaine_comptable import mois_demarrage
+
+    dem = mois_demarrage()
+    if cycle.gelee or cycle.calcule_le is None or not dem:
+        return None
+    if ((cycle.parametres or {}).get("sources_cloture") or {}).get("mois") == dem:
+        return None
+    au, _ = date_calcul(cycle.mois, aujourd_hui or timezone.localdate())
+    if mois_complets(cycle.mois, au, 1) != [dem]:
+        return None
+    return f"commande calculée avant la prise en compte de la {libelle_cloture(dem)} : relancer le calcul du besoin"
+
+
 def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date | None = None,
              historique=None, stocks=None, batches=None, typos_ops=None, zones=None):
-    """Étape 1 : (re)calcule les lignes du cycle. Les quantités et justifications saisies sont conservées. Refusé si gelé."""
+    """Étape 1 : (re)calcule les lignes du cycle. Les quantités et justifications saisies sont conservées, la validation Ops est à
+    refaire. Refusé si gelé."""
     from django.db import transaction
     from django.utils import timezone
 
     from core.models import Site
     from fuel_tracking.models import FuelCommandeCycle, FuelCommandeLigne, FuelSuiviCommandeSite
+    from fuel_tracking.services.chaine_comptable import mois_demarrage
     from fuel_tracking.services.perimetre_ge import ensemble
 
     p = {**PARAMS_DEFAUT, **(params or {})}
@@ -529,10 +614,10 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
     if aujourd_hui is None:
         aujourd_hui, retro = date_calcul(mois, timezone.localdate())
     if FuelCommandeCycle.objects.filter(mois=mois, gelee=True).exists():
-        raise ValueError("Commande gelée (bon fournisseur émis) : plus de recalcul.")
+        raise ValueError(COMMANDE_GELEE)
     # Mois terminés à la date de la commande ; le plus récent est le mois de référence du fichier (« Mois N-1 »).
     complets = mois_complets(mois, aujourd_hui, p["mois_historique"])
-    cert, connue, par_mois, fins = historique if historique is not None else historique_certifie(complets)
+    cert, connue, par_mois, fins = historique if historique is not None else historique_certifie(complets, aujourd_hui)
     stocks, non_livres = stocks if stocks is not None else stocks_commande(aujourd_hui, fins, complets)
     ge = ensemble()
     sites = {s.site_id.upper(): s for s in Site.objects.all()}
@@ -552,9 +637,13 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
     p99 = centile([v["conso_3m_l"] / v["jours_couverts"] for v in cert.values() if v["jours_couverts"] and v["conso_3m_l"] > 0],
                   p["centile_aberrant"])
     with transaction.atomic():
-        cycle, _ = FuelCommandeCycle.objects.get_or_create(mois=mois)
+        FuelCommandeCycle.objects.get_or_create(mois=mois)
+        cycle = FuelCommandeCycle.objects.select_for_update().get(mois=mois)
+        if cycle.gelee:   # gelée pendant la lecture des sources (calcul en tâche de fond) : le bon émis ne change plus
+            raise ValueError(COMMANDE_GELEE)
         anciennes = {x.site_id: x for x in cycle.lignes.all()}
         gardees = set()
+        src = {"conso": [], "stock": []}   # sites dont la valeur vient de la clôture reçue par la Finance
         for sid in sorted(perimetre):
             site = sites.get(sid)
             old = anciennes.get(sid)
@@ -575,11 +664,16 @@ def calculer(mois: str, user=None, params: dict | None = None, aujourd_hui: date
             champs = {k: (Decimal(str(v)) if isinstance(v, float) else v) for k, v in champs.items()}
             FuelCommandeLigne.objects.update_or_create(cycle=cycle, site_id=sid, defaults=champs)
             gardees.add(sid)
+            for k, v in (("conso", mref), ("stock", stocks.get(sid))):
+                if (v or {}).get("source") == CLOTURE:
+                    src[k].append(sid)
         cycle.lignes.exclude(site_id__in=gardees).delete()
-        etapes = cycle.etapes or {}
+        validation_a_refaire(cycle, getattr(user, "username", "auto"), "besoin recalculé après la validation")
+        etapes = cycle.etapes
         etapes["BESOIN"] = {"statut": "FAIT", "par": getattr(user, "username", "auto"), "le": timezone.now().isoformat()}
         etapes.setdefault("VALIDATION_OPS", {"statut": "A_FAIRE"})
-        cycle.etapes, cycle.parametres = etapes, {**p, "date_calcul": aujourd_hui.isoformat(), "retroactif": retro}
+        cycle.etapes, cycle.parametres = etapes, {**p, "date_calcul": aujourd_hui.isoformat(), "retroactif": retro,
+                                                      "sources_cloture": {"mois": mois_demarrage(), **src}}
         cycle.calcule_le, cycle.calcule_par = timezone.now(), getattr(user, "username", "auto")
         cycle.save()
     return cycle

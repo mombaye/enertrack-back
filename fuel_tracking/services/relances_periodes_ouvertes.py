@@ -7,6 +7,9 @@
 * Au-delà de 45 jours de période ouverte : alerte au Fuel Manager et à l'Energy Desk local, une fois par période ; la
   projection est alors en confiance « très faible » (§ 4.4).
 
+Rattrapage (29/12/2026) : J − 3 est due de J − 3 à J, J + 5 de J + 5 à J + 10, tant qu'elle n'est pas partie. Chaque essai laisse une
+ligne dans le journal (FuelValidationAudit, sans adresse mail) ; c'est lui qui dit si la relance est partie.
+
 Destinataires : FUEL_RELANCE_DESTINATAIRES (réglage) sinon les utilisateurs actifs Fuel Manager et Energy Desk local.
 Aucune donnée n'est inventée : un site sans relevé connu affiche « aucun relevé » (n.d.)."""
 from __future__ import annotations
@@ -24,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 J_MOINS = 3
 DEPUIS_J = 15
+RATTRAPAGE_APRES_J5 = 5       # J + 5 rejouée jusqu'à J + 10
+ACTION_JOURNAL = "RELANCE_RELEVES"
+PARTIE = ("envoye", "rien_a_envoyer")       # une relance sans rien à envoyer est faite
 STATUTS_ANNULES = ("cancel", "reject", "refus", "annul")
 
 
@@ -192,9 +198,63 @@ def destinataires() -> list[str]:
                    .exclude(email="").values_list("email", flat=True) if e})
 
 
-def envoyer(etape: str, mois: str, lignes: list[dict]) -> dict:
-    """Mail + Excel au Fuel Manager et à l'Energy Desk local. Sans destinataire : rien n'est envoyé (statut renvoyé)."""
+def fenetre(etape: str, mois: str) -> tuple[date, date]:
+    """Jours où la relance est due (compris), tant qu'elle n'est pas partie."""
+    jm3, j, jp5 = bornes(mois)
+    return (jm3, j) if etape == "j-3" else (jp5, jp5 + timedelta(days=RATTRAPAGE_APRES_J5))
+
+
+def _journal(etape: str, mois: str):
+    from fuel_tracking.models import FuelValidationAudit
+
+    return FuelValidationAudit.objects.filter(action=ACTION_JOURNAL, objet=f"{mois} {etape}")
+
+
+def _tracer(etape: str, mois: str, r: dict, au: date) -> dict:
+    from fuel_tracking.models import FuelValidationAudit
+
+    FuelValidationAudit.objects.create(utilisateur="relance des relevés", action=ACTION_JOURNAL, objet=f"{mois} {etape}", apres={
+        "le": au.isoformat(), "statut": r["statut"], "sites": r.get("sites"), "destinataires": r.get("destinataires", 0), "motif": r.get("detail")})
+    return r
+
+
+def _partie(etape: str, mois: str) -> dict | None:
+    """Essai qui a fait partir la relance. Un envoi à la main avant la fenêtre ne compte pas : la liste aurait changé depuis."""
+    debut = fenetre(etape, mois)[0].isoformat()
+    return next((x for x in _journal(etape, mois).order_by("ts").values_list("apres", flat=True)
+                 if x and x.get("statut") in PARTIE and (x.get("le") or "") >= debut), None)
+
+
+def etat_relances(mois: str, au: date | None = None) -> dict:
+    """État des relances J − 3 et J + 5 du mois : partie, à venir, non partie (réessayée chaque matin) ou manquée, avec le motif."""
+    premier = _chaine().premier_mois()
+    if not mois or premier is None or mois < premier:
+        return {"mois": mois, "etapes": []}
+    au = au or timezone.localdate()
+    out = []
+    for etape in ("j-3", "j+5"):
+        debut, fin = fenetre(etape, mois)
+        essais = list(_journal(etape, mois).order_by("ts").values_list("apres", flat=True))
+        fait, dernier = _partie(etape, mois), (essais[-1] or {}) if essais else {}
+        x = fait or dernier
+        statut = (fait["statut"] if fait else "a_venir" if au < debut else "manquee" if au > fin else "non_partie" if essais else "en_attente")
+        out.append({"etape": etape, "titre": TITRES[etape], "due_du": debut, "due_au": fin, "statut": statut, "partie": fait is not None,
+                    "le": x.get("le"), "sites": x.get("sites"), "destinataires": x.get("destinataires"),
+                    "motif": None if fait else dernier.get("motif"), "essais": len(essais)})
+    return {"mois": mois, "etapes": out}
+
+
+def envoyer(etape: str, mois: str, lignes: list[dict], au: date | None = None) -> dict:
+    """Mail + Excel au Fuel Manager et à l'Energy Desk local. Le statut dit si le message est parti, sinon le motif ; l'essai est gardé
+    dans le journal (l'alerte 45 jours, elle, se marque sur chaque bilan)."""
+    r = _envoyer(etape, mois, lignes)
+    return r if etape == "45j" else _tracer(etape, mois, r, au or timezone.localdate())
+
+
+def _envoyer(etape: str, mois: str, lignes: list[dict]) -> dict:
     from django.core.mail import EmailMessage
+
+    from core.mail import motif_mail_non_pret
 
     dest = destinataires()
     if not lignes:
@@ -202,38 +262,72 @@ def envoyer(etape: str, mois: str, lignes: list[dict]) -> dict:
     if not dest:
         return {"statut": "non_configure", "sites": len(lignes),
                 "detail": "Aucun destinataire : FUEL_RELANCE_DESTINATAIRES vide et aucun Fuel Manager / Energy Desk local avec e-mail."}
+    motif = motif_mail_non_pret()
+    if motif:
+        return {"statut": "non_envoye", "sites": len(lignes), "detail": motif}
     corps = [f"{TITRES[etape]} — {mois}", "", f"{len(lignes)} site(s) : détail dans le fichier joint.", "",
              "Addendum v1.2.1 § 3.4 : un relevé réel entre J et J+5 ferme la période ; sinon le stock du dernier jour reste projeté "
              "(non certifiable).", "", "Message automatique EnerTrack."]
     m = EmailMessage(f"[EnerTrack] {TITRES[etape]} — {mois}", "\n".join(corps), settings.DEFAULT_FROM_EMAIL, dest)
     m.attach(f"enertrack_{etape.replace('+', 'plus').replace('-', 'moins')}_{mois}.xlsx", excel(etape, mois, lignes),
              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    m.send(fail_silently=False)
+    try:
+        m.send(fail_silently=False)
+    except Exception as e:  # noqa: BLE001 — réessayé le lendemain ; le texte de l'erreur peut contenir des adresses : journal du serveur seulement
+        logger.exception("Relance %s de %s non partie", etape, mois)
+        return {"statut": "echec", "sites": len(lignes), "detail": f"le serveur mail a refusé l'envoi ({type(e).__name__})"}
     return {"statut": "envoye", "sites": len(lignes), "destinataires": len(dest)}
 
 
-def tache_du_jour(au: date | None = None, envoyer_mails: bool = True) -> dict:
-    """Appelée chaque matin : J − 3 du mois en cours, J + 5 du mois précédent, alertes 45 jours (une fois par période)."""
-    CC = _chaine()
-    au = au or timezone.localdate()
-    out: dict = {"au": au.isoformat()}
-    if CC.premier_mois() is None:
-        return {**out, "statut": "sans_demarrage"}
-    mois = f"{au.year}-{au.month:02d}"
-    prec = CC._mois(*cs.mois_precedent(au.year, au.month))
-    if au == bornes(mois)[0] and mois >= CC.premier_mois():
-        lg = liste_j_moins_3(mois, au)
-        out["j-3"] = envoyer("j-3", mois, lg) if envoyer_mails else {"sites": len(lg)}
-    if au == bornes(prec)[2] and prec >= CC.premier_mois():
-        lg = liste_residuelle(prec)
-        out["j+5"] = envoyer("j+5", prec, lg) if envoyer_mails else {"sites": len(lg)}
-    qs = list(periodes_ouvertes_45j(au))
-    if qs:
+def _relancer(etape: str, mois: str, au: date, envoyer_mails: bool) -> dict:
+    """Une étape, liste recalculée au jour de l'envoi. Une erreur est gardée dans le journal et n'empêche pas les autres étapes."""
+    from fuel_tracking.models import LigneFinanceSite as L
+
+    try:
+        lg = liste_j_moins_3(mois, au) if etape == "j-3" else liste_residuelle(mois)
+        if not envoyer_mails:
+            return {"sites": len(lg)}
+        if etape == "j+5" and not L.objects.filter(mois=mois).exists():      # liste vide faute de calcul : pas « rien à envoyer »
+            return _tracer(etape, mois, {"statut": "echec", "sites": None, "detail": "lignes du mois pas encore calculées"}, au)
+        return envoyer(etape, mois, lg, au)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Relance %s de %s impossible", etape, mois)
+        r = {"statut": "echec", "sites": None, "detail": f"liste ou fichier non préparé ({type(e).__name__})"}
+        return _tracer(etape, mois, r, au) if envoyer_mails else r
+
+
+def _alertes_45j(mois: str, au: date, envoyer_mails: bool) -> dict | None:
+    from fuel_tracking.models import BilanTerrain
+
+    try:
+        qs = list(periodes_ouvertes_45j(au))
+        if not qs:
+            return None
         lg = lignes_45j(qs, au)
         r = envoyer("45j", mois, lg) if envoyer_mails else {"statut": "simulation", "sites": len(lg)}
         if r.get("statut") == "envoye":
-            from fuel_tracking.models import BilanTerrain
-
             BilanTerrain.objects.filter(pk__in=[b.pk for b in qs]).update(alerte_45j_le=timezone.now())
+        return r
+    except Exception as e:  # noqa: BLE001 — bilans non marqués : l'alerte repart demain
+        logger.exception("Alertes de plus de 45 jours impossibles")
+        return {"statut": "echec", "sites": None, "detail": f"liste ou fichier non préparé ({type(e).__name__})"}
+
+
+def tache_du_jour(au: date | None = None, envoyer_mails: bool = True) -> dict:
+    """Appelée chaque matin : J − 3 du mois en cours et J + 5 du mois précédent (rattrapées les jours suivants si elles ne sont pas
+    parties), alertes 45 jours (une fois par période)."""
+    CC = _chaine()
+    au = au or timezone.localdate()
+    out: dict = {"au": au.isoformat()}
+    premier = CC.premier_mois()
+    if premier is None:
+        return {**out, "statut": "sans_demarrage"}
+    mois = f"{au.year}-{au.month:02d}"
+    for etape, m in (("j-3", mois), ("j+5", CC._mois(*cs.mois_precedent(au.year, au.month)))):
+        debut, fin = fenetre(etape, m)
+        if m >= premier and debut <= au <= fin and not _partie(etape, m):
+            out[etape] = _relancer(etape, m, au, envoyer_mails)
+    r = _alertes_45j(mois, au, envoyer_mails)
+    if r is not None:
         out["45j"] = r
     return out

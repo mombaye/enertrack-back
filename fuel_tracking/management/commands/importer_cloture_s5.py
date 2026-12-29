@@ -60,6 +60,15 @@ class Command(BaseCommand):
         w(f"  Sites inconnus du référentiel : {len(inc)}" + (f" ({', '.join(inc[:n])}{' …' if len(inc) > n else ''})" if inc else ""))
         if r["doublons_ignores"]:
             w(f"  Doublons identiques ignorés : {len(r['doublons_ignores'])} ({', '.join(r['doublons_ignores'][:n])})")
+        dr = r.get("depart_remplace") or {}
+        if dr:
+            w(f"  Calcul provisoire du mois retiré : {dr.get('bilans_retires', 0)} bilan(s), {dr.get('lignes_retirees', 0)} ligne(s) Finance")
+            for cle, lib in (("decisions_retirees", "décision(s) du validateur à reprendre"), ("commentaires_retires", "commentaire(s) retiré(s)")):
+                xs = dr.get(cle) or []
+                if xs:
+                    w(self.style.WARNING(f"  {len(xs)} {lib} (gardées au journal) :"))
+                    for x in xs[:n]:
+                        w(f"    - {x}")
         w(f"  Alertes (valeurs importées telles quelles) : {len(r['alertes'])}")
         for a in r["alertes"][:n]:
             w(f"    - {a}")

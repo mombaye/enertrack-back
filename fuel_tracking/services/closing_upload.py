@@ -147,12 +147,19 @@ RECALC_KEY = "recalcul_bilans"
 RECALC_MAX_S = 2 * 3600   # au-delà, un recalcul encore « EN_COURS » a été interrompu (worker tué) : affiché en échec  # avancement du recalcul, enregistré dans FuelImportBatch.summary (suivi à l'écran)
 
 
-def _set_progress(batches, data: dict) -> None:
-    """Enregistre l'avancement du recalcul sur le(s) lot(s) suivis par l'interface (aucune migration : champ JSON summary)."""
+CHAINE_KEY = "chaine_comptable"      # avancement du calcul de la chaîne comptable après un import de gardiennage, à côté de recalcul_bilans
+
+
+def _set_progress(batches, data: dict, cle: str = RECALC_KEY) -> None:
+    """Enregistre l'avancement du recalcul sur le(s) lot(s) suivis par l'interface (aucune migration : champ JSON summary).
+    Ligne verrouillée le temps de l'écriture : bilans et chaîne comptable avancent en même temps dans deux files."""
+    from django.db import transaction
+
     for b in {x.pk: x for x in batches if x is not None}.values():
-        b.refresh_from_db(fields=["summary"])
-        b.summary = {**(b.summary or {}), RECALC_KEY: data}
-        b.save(update_fields=["summary"])
+        with transaction.atomic():
+            actuel = type(b).objects.select_for_update().values_list("summary", flat=True).get(pk=b.pk)
+            b.summary = {**(actuel or {}), cle: data}
+            b.save(update_fields=["summary"])
 
 
 def recompute_months(months: list[tuple[date, date]], track) -> list[dict]:

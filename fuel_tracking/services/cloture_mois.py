@@ -11,11 +11,14 @@ Aucune règle de calcul n'est ajoutée : les chiffres sont ceux que l'écran aff
 from __future__ import annotations
 
 import io
+import logging
 from datetime import date, timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
+
+logger = logging.getLogger(__name__)
 
 # Lignes du tableau Finance (mêmes clés que closing_kpis.table_kpis), dans l'ordre de la vue Direction.
 LIGNES_FINANCE = [
@@ -182,6 +185,33 @@ def etat(mois: str, user=None) -> dict:
     }
 
 
+SYNCHROS_ENVOI = ("fuel_enoc", "fuel_daily_facts")      # tickets ENOC et heures de marche Snowflake : clés de core/sync_freshness.py
+
+
+def synchros_en_retard() -> list[str]:
+    """Synchros dont dépend le mois et qui ne sont pas à jour. Lues en base, sans appel à ENOC ni à Snowflake. Jamais lancées (base de
+    test, poste local) : rien à en dire."""
+    from django.apps import apps
+
+    from core.sync_freshness import EN_RETARD, SOURCES, sync_freshness
+
+    modeles = {cle: (app, modele) for cle, _lib, app, modele, *_ in SOURCES}
+    quand = lambda d: f"{timezone.localtime(d):%d/%m/%Y à %H:%M}"  # noqa: E731
+    out = []
+    for x in sync_freshness()["sources"]:
+        if x["cle"] not in SYNCHROS_ENVOI:
+            continue
+        # dernier passage terminé : une synchro qui vient de démarrer n'efface pas l'échec de la précédente
+        passage = apps.get_model(*modeles[x["cle"]]).objects.exclude(status="RUNNING").order_by("-started_at").first()
+        if passage is None:
+            continue
+        if x["etat"] == EN_RETARD:
+            out.append(f"{x['libelle']} : synchro en retard, dernière réussie le {quand(x['dernier_succes'])}")
+        elif passage.status == "FAILED":
+            out.append(f"{x['libelle']} : dernière synchro en échec le {quand(passage.finished_at or passage.started_at)}")
+    return out
+
+
 def envoi_autorise(mois: str, c=None) -> tuple[bool, list[str]]:
     """P1-7 : bouton « Envoyer à la Finance » actif seulement sur un mois terminé, après J+5, les 3 contrôles passés."""
     from fuel_tracking.services import chaine_comptable as CC
@@ -209,6 +239,8 @@ def envoi_autorise(mois: str, c=None) -> tuple[bool, list[str]]:
                              ("bilan", "bilan matière"), ("commentaires_manquants", "commentaires de régularisation manquants")):
                 if not k[cle]["ok"]:
                     motifs.append(f"{lib} : " + (f"{k[cle]['ecart_l']} L" if cle in ("cumul", "bilan") else f"{k[cle]['nb']} site(s)"))
+            motifs += [f"{x} au dernier calcul : cliquer sur « Recalculer maintenant »" for x in CC.sources_bloquantes(r["sources_non_lues"])]
+            motifs += synchros_en_retard()
     return not motifs, motifs
 
 
@@ -232,6 +264,16 @@ def envoyer(mois: str, user, justification: str = "") -> dict:
         raise ClotureRefusee("Ce mois est clôturé dans l'Excel et déjà reçu par la Finance : ses chiffres sont verrouillés.", 409)
     if C.objects.filter(mois=mois).exists():
         raise ClotureRefusee("Ce mois a déjà été envoyé à la Finance : il est gelé.", 409)
+    try:
+        with CC.seul_sur_la_chaine():      # du calcul final au gel : aucun autre calcul ne change les lignes entre les deux
+            return _calculer_et_envoyer(mois, user, d0, d1, justification)
+    except CC.CalculEnCours as e:
+        raise ClotureRefusee(f"{e}. Rien n'a été envoyé.", 409) from e
+
+
+def _calculer_et_envoyer(mois: str, user, d0: date, d1: date, justification: str) -> dict:
+    from fuel_tracking.models import ClotureCarburantMois as C
+
     chaine = _chaine_finale(mois)
     d = donnees_ecran(d0, d1)
     if chaine is not None:
@@ -244,19 +286,91 @@ def envoyer(mois: str, user, justification: str = "") -> dict:
         raise ClotureRefusee("Les chiffres du mois précédent ont changé depuis leur envoi : justifiez l'écart avant d'envoyer.", 409,
                              ecarts_m1=ecarts)
     prix = prix_litre()
+    _reserver_mail(mois)          # avant que le mois soit visible comme envoyé : personne ne peut « renvoyer » le mail en train de partir
+    try:
+        c, fichier = _figer_mois(mois, user, d, justification, ecarts, prix, chaine is not None)
+        _envoyer_mail(c, fichier)
+    except IntegrityError as e:
+        if not C.objects.filter(mois=mois).exists():
+            raise
+        raise ClotureRefusee("Ce mois vient d'être envoyé à la Finance par une autre personne : il est gelé.", 409) from e
+    finally:
+        _liberer_mail(mois)
+    return etat(mois, user)
+
+
+def _figer_mois(mois: str, user, d: dict, justification: str, ecarts: list, prix, chaine: bool):
+    """(clôture, fichier Excel) : tout ou rien. Tant que le mail n'est pas parti, le statut le dit, même si l'envoi est interrompu."""
+    from fuel_tracking.models import ClotureCarburantMois as C
+    from fuel_tracking.services import chaine_comptable as CC
+
     with transaction.atomic():
+        CC.verrouiller_ecritures()
         c = C.objects.create(mois=mois, envoye_par=user, chiffres=d["chiffres"], sites=d["sites"], sites_non_traites=d["sites_non_traites"],
-                             justification=justification, ecarts_m1=ecarts, prix_litre=prix)
-        if chaine is not None:
+                             justification=justification, ecarts_m1=ecarts, prix_litre=prix, mail_statut=C.Mail.ECHEC,
+                             mail_detail=f"Envoi du mail commencé à {timezone.localtime():%H:%M}, pas encore confirmé")
+        if chaine:
             CC.figer(mois, user)   # R1 : SF_c(N) figé, lignes et bornes des bilans figées
-    _envoyer_mail(c)
+        try:
+            fichier = fichier_finance(c)      # dans la transaction : un Excel impossible à fabriquer annule le gel
+        except Exception as e:  # noqa: BLE001
+            logger.exception("Fichier Finance de %s impossible", mois)
+            raise ClotureRefusee(f"Le fichier Excel de la Finance n'a pas pu être fabriqué ({type(e).__name__}) : rien n'a été figé ni envoyé.", 409) from e
+    return c, fichier
+
+
+MAIL_RESERVE_S, MAIL_DELAI_S = 5 * 60, 30       # réservation d'un envoi ; attente au plus du serveur mail
+
+
+def _reserver_mail(mois: str) -> None:
+    """Un seul envoi de mail à la fois pour un mois. La réservation expire seule si le serveur est arrêté pendant l'envoi."""
+    from django.core.cache import cache
+
+    try:
+        libre = cache.add(f"fuel:cloture:mail:{mois}", 1, MAIL_RESERVE_S)
+    except Exception:  # noqa: BLE001 — cache en panne : l'envoi n'est pas bloqué pour autant
+        return
+    if not libre:
+        raise ClotureRefusee("Un envoi à la Finance est déjà en cours pour ce mois : attendre son résultat (5 minutes au plus).", 409)
+
+
+def _liberer_mail(mois: str) -> None:
+    from django.core.cache import cache
+
+    try:
+        cache.delete(f"fuel:cloture:mail:{mois}")
+    except Exception:  # noqa: BLE001 — la réservation expire seule
+        pass
+
+
+def renvoyer_mail(mois: str, user) -> dict:
+    """Mois déjà envoyé dont le mail n'est pas parti : mail renvoyé avec les chiffres figés. Ni calcul, ni changement du mois."""
+    from fuel_tracking.models import ClotureCarburantMois as C
+    from fuel_tracking.services import chaine_comptable as CC
+
+    if not peut_envoyer(user):
+        raise ClotureRefusee("Envoi réservé au Fuel Manager (ou rôle ESCO Carburant) et aux administrateurs.", 403)
+    bornes(mois)
+    if CC.mois_demarrage() and mois <= CC.mois_demarrage():
+        raise ClotureRefusee("Ce mois est clôturé dans l'Excel et déjà reçu par la Finance : aucun mail à renvoyer.", 409)
+    _reserver_mail(mois)
+    try:
+        c = C.objects.select_related("envoye_par").filter(mois=mois).first()      # lu après la réservation : statut à jour
+        if c is None:
+            raise ClotureRefusee("Ce mois n'a pas encore été envoyé à la Finance.", 409)
+        if c.mail_statut == C.Mail.ENVOYE:
+            raise ClotureRefusee("Le mail de ce mois est déjà parti.", 409)
+        _envoyer_mail(c, renvoye_par=user)
+    finally:
+        _liberer_mail(mois)
     return etat(mois, user)
 
 
 def _chaine_finale(mois: str) -> dict | None:
     """Chaîne comptable (addendum v1.2.1) : calcul final du mois avant l'envoi et contrôles bloquants (§ 8.3) : bouclage de
     chaque ligne, continuité avec le stock figé, cumul, commentaire sur toute régularisation au-delà de 50 L. Mois hors
-    chaîne (avant le démarrage S5) : None, l'envoi garde son ancien fonctionnement."""
+    chaîne (avant le démarrage S5) : None, l'envoi garde son ancien fonctionnement.
+    Une source en retard ou non lue pendant ce calcul refuse l'envoi : un stock estimé faute de relevé ne doit pas être figé."""
     from fuel_tracking.services import chaine_comptable as CC
 
     ok, _motif = CC.mois_calculable(mois)
@@ -264,7 +378,16 @@ def _chaine_finale(mois: str) -> dict | None:
         if CC.premier_mois() and mois > CC.premier_mois():
             raise ClotureRefusee(f"Chaîne comptable : {_motif}.", 409)
         return None
-    r = CC.calculer_mois(mois, persister=True)
+    retards = synchros_en_retard()
+    if retards:
+        raise ClotureRefusee(f"{' ; '.join(retards)}. Rien n'a été envoyé.", 409)
+    try:
+        r = CC.calculer_mois(mois, persister=True)
+        non_lues = CC.sources_bloquantes(r["sources_non_lues"])
+    except CC.SourcesNonLues as e:
+        non_lues = e.motifs
+    if non_lues:
+        raise ClotureRefusee(f"{' ; '.join(non_lues)} : réessayer dans quelques minutes. Rien n'a été envoyé.", 409)
     if r["bloquant"]:
         k = r["controles"]
         raise ClotureRefusee(
@@ -315,16 +438,19 @@ def _chiffres_chaine(chiffres: dict, r: dict) -> None:
                                     "certification": r.get("certification"), "periodes_ouvertes": r.get("periodes_ouvertes")}
 
 
-def _envoyer_mail(c) -> None:
-    from django.core.mail import EmailMessage
+def _envoyer_mail(c, fichier: tuple[str, bytes] | None = None, renvoye_par=None) -> None:
+    """Mail à la Finance, hors transaction. `fichier` : l'Excel déjà fabriqué ; absent (renvoi), il est refait des chiffres figés."""
+    from django.core.mail import EmailMessage, get_connection
 
-    dest = destinataires()
+    from core.mail import motif_mail_non_pret
+
+    dest, non_pret = destinataires(), motif_mail_non_pret()
     c.nb_destinataires = len(dest)
-    if not dest:
-        c.mail_statut, c.mail_detail = c.Mail.NON_CONFIGURE, "FUEL_FINANCE_DESTINATAIRES vide : mois gelé, Excel à télécharger."
+    if not dest or non_pret:
+        c.mail_statut, c.mail_detail = ((c.Mail.ECHEC, non_pret) if dest else
+                                        (c.Mail.NON_CONFIGURE, "FUEL_FINANCE_DESTINATAIRES vide : mois gelé, Excel à télécharger."))
         c.save(update_fields=["nb_destinataires", "mail_statut", "mail_detail"])
         return
-    nom, contenu = fichier_finance(c)
     d0, _ = bornes(c.mois)
     corps = [f"Bonjour,", "", f"Chiffres carburant de {d0:%m/%Y} envoyés depuis EnerTrack par {_nom(c.envoye_par) or 'n.d.'}.", ""]
     for k, lib in lignes_du_mois(c.mois):
@@ -336,10 +462,13 @@ def _envoyer_mail(c) -> None:
         corps += ["", f"Écart avec le mois précédent justifié : {c.justification}"]
     corps += ["", "Détail par site dans le fichier joint."]
     try:
-        m = EmailMessage(f"[EnerTrack] Clôture carburant {d0:%m/%Y}", "\n".join(corps), settings.DEFAULT_FROM_EMAIL, dest)
+        nom, contenu = fichier or fichier_finance(c)
+        m = EmailMessage(f"[EnerTrack] Clôture carburant {d0:%m/%Y}", "\n".join(corps), settings.DEFAULT_FROM_EMAIL, dest,
+                         connection=get_connection(timeout=MAIL_DELAI_S))
         m.attach(nom, contenu, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         m.send(fail_silently=False)
-        c.mail_statut, c.mail_detail = c.Mail.ENVOYE, ""
+        c.mail_statut = c.Mail.ENVOYE
+        c.mail_detail = f"Renvoyé le {timezone.localtime():%d/%m/%Y à %H:%M} par {_nom(renvoye_par)}"[:500] if renvoye_par else ""
     except Exception as e:  # noqa: BLE001 — le gel reste acquis ; l'échec est affiché et l'Excel reste téléchargeable
         c.mail_statut, c.mail_detail = c.Mail.ECHEC, f"{type(e).__name__}: {e}"[:500]
     c.save(update_fields=["nb_destinataires", "mail_statut", "mail_detail"])
