@@ -50,7 +50,6 @@ FICHIERS_SUIVIS = ("LOLIFORCE", "SCSS", "CLOSING", "BASE_GE", "BASE_CUVES", "FIA
 GARDIENNAGE = {"LOLIFORCE": "Loliforce", "SCSS": "SCSS"}
 RETARD_SNOWFLAKE_J = 2      # heures de marche : au-delà, le retard est signalé (la synchro relit la veille)
 MESURES_MAX = 3             # mesures non retenues citées par site
-PART_SITES_JOUR = 0.8       # dernier jour d'heures « reçu » : au moins 80 % des sites du meilleur des 7 jours précédents
 CALCUL = "python manage.py calculer_chaine_comptable --mois"
 
 
@@ -118,6 +117,9 @@ class _Audit:
         self.calcul: dict = {"calculable": False, "origine": None, "motif": None}
         self.enoc: dict | None = None
         self.heures_au: date | None = None
+        self.completes: set[str] = set()            # jours sans conso théorique (`_sans_litres`) : complétés par le calcul,
+        self.refus: dict[str, str] = {}             # refusés avec leur cause,
+        self.incertains: dict[str, str] = {}        # ou en attente d'heures
 
     # ── outils ──
     def ajouter(self, theme, site, donnee, priorite, consequence="", ou="", qui="", valeur=None, jour=None, detail=None, litres=None, genre=None):
@@ -497,8 +499,7 @@ class _Audit:
                     marche[s].add(j)
                 if any((v or 0) > 0 for v in kw):
                     puissance.add(s)
-        self.heures_au = next((j for j in sorted(par_jour, reverse=True) if par_jour[j] >= PART_SITES_JOUR * max(
-            par_jour[j - timedelta(days=i)] for i in range(1, 8))), None)
+        self.heures_au = _cc().jours_attendus(self.au)[0]        # même jour que le calcul
         if self.heures_au is None:
             return {}
         for j in sorted(j for j in par_jour if j > self.heures_au)[-3:]:
@@ -508,25 +509,23 @@ class _Audit:
                     "dernier": max(js), "dates": js} for s, js in jours.items() if js}
 
     def _sans_litres(self) -> dict[str, list[date]]:
-        """Jours sans conso théorique entre le relevé de départ et le relevé de fin (ou la fin du mois) : un seul suffit pour que le bilan ne
-        soit pas certifiable. Même lecture que le moteur (`_th`), sur la même période ; les jours pas encore reçus ne comptent pas."""
-        CC = _cc()
-        periodes = {}
-        for s, bs in self.bilans.items():
-            js = {d + timedelta(days=i) for d, f in bs for i in range(1, (min(self.arrives[s].jour if f is None and s in self.arrives else f or self.fin,
-                                                                              self.heures_au) - d).days + 1)}
-            if js:
-                periodes[s] = js
-        if not periodes:
-            return {}
-        d0 = max(min([d.date_releve for d in self.dems.values()] + [self.d0 - timedelta(days=1)]), self.fin - timedelta(days=360))
-        th = CC._th(set(periodes), d0, min(self.hi, self.au - timedelta(days=1)))
-        if not any(v is not None for x in th.values() for v in x.values()) and any(
-                (self.suivis[s].get("conso_theorique_methode") or "").startswith("conso théorique (") for s in periodes):
-            self.dire(THEORIQUE, "jours sans conso théorique : n.d., le moteur CPH n'a rien rendu cette fois")
-            return {}
-        out = {s: sorted(j for j in js if (th.get(s) or {}).get(j) is None) for s, js in periodes.items()}
-        return {s: js for s, js in out.items() if js}
+        """Jours sans conso théorique des bilans du mois, tels que le calcul les a vus (`cs.etat_theorique`), et ce qu'il en a fait :
+        `completes`, `refus` avec sa cause, `incertains` s'il attend encore des heures. Les derniers jours, pas encore reçus pour tout le
+        parc, ne sont pas un manque du site."""
+        out = {}
+        for s, x in self.suivis.items():
+            e = x.get("theorique")
+            js = sorted({j for j in map(date.fromisoformat, (e or {}).get("jours", ())) if self.heures_au and j <= self.heures_au})
+            if not js:
+                continue
+            out[s] = js
+            if e["cause"] == cs.TH_ATTENTE:
+                self.incertains[s] = e["cause"]
+            elif e["cause"]:
+                self.refus[s] = e["cause"]
+            else:
+                self.completes.add(s)
+        return out
 
     def _maillons(self, sites: set[str], h: dict) -> dict[str, str]:
         """Pourquoi les litres ne se calculent pas malgré des heures : maillons vides (type de GE, puissance, courbe) et motif du moteur CPH."""
@@ -566,7 +565,7 @@ class _Audit:
             self.sections[THEORIQUE]["nd"] = "aucune heure de marche en base pour les sites suivis"
             self.avertissements.append(f"{THEMES[THEORIQUE]} : n.d., {self.sections[THEORIQUE]['nd']}")
         ecoules = max((min(self.fin, self.heures_au) - self.d0).days + 1, 0) if self.heures_au else 0
-        trous = self._sans_litres() if self.heures_au else {}
+        trous = self._sans_litres()
         cas: dict[str, tuple] = {}
         for s, x in self.suivis.items():
             if self.nc(x) and "non figé" in (x.get("phrase") or ""):
@@ -581,12 +580,14 @@ class _Audit:
                 cas[s] = ("sans_heures", "Heures de marche du GE (aucune source ce mois-ci)")
             elif v is None:
                 cas[s] = ("sans_cph", "CPH du GE (les heures sont là, pas les litres)")
+            elif s in self.refus:           # bloque la certification : dit avant une simple reprise de taux
+                cas[s] = ("trou", f"Heures de marche ou CPH de {len(trous[s])} jour(s)")
             elif meth == cs.LIBELLE_CPH_PRECEDENT:
                 cas[s] = ("repris", "Heures de marche du mois (taux du mois précédent repris)")
             elif meth.startswith("taux du dernier bilan"):
                 cas[s] = ("taux", "Heures de marche ou CPH (taux du dernier bilan mesuré repris)")
             elif s in trous:
-                cas[s] = ("trou", f"Heures de marche ou CPH de {len(trous[s])} jour(s)")
+                cas[s] = ("incertain" if s in self.incertains else "complete", f"Heures de marche ou CPH de {len(trous[s])} jour(s)")
             elif self.heures_au and jours < ecoules:
                 cas[s] = ("jours", "Jours d'heures de marche")
         muets = {s for s in cas if not (h.get(s) or {}).get("dernier")}
@@ -595,7 +596,7 @@ class _Audit:
             .annotate(d=Max("date")).values_list("site_id", "d")} if muets else {}
         # jours manquants : les heures y sont-elles (il manque alors le CPH ou l'inventaire), ou pas ?
         lus = {s: [j for j in js if j in (h.get(s) or {}).get("dates", ())] for s, js in trous.items()}
-        sans_litres = {s for s, (c, _d) in cas.items() if c not in ("jours", "sans_heures") and (c != "trou" or lus[s])}
+        sans_litres = {s for s, (c, _d) in cas.items() if c not in ("jours", "sans_heures") and (c not in ("trou", "complete", "incertain") or lus[s])}
         try:
             pourquoi = self._maillons(sans_litres, h)
         except Exception as e:  # noqa: BLE001
@@ -604,15 +605,21 @@ class _Audit:
             self.dire(THEORIQUE, f"motif CPH par site : n.d., {_erreur(e)}")
         genres = {"contredit": "GE vu en marche mais 0 L", "zero": "site ravitaillé mais 0 L", "sans_heures": "aucune heure de marche",
                   "sans_cph": "heures présentes, CPH impossible", "repris": "taux du mois précédent repris", "taux": "taux du dernier bilan repris",
-                  "trou": "jours sans heures ou sans CPH : bilan non certifiable même avec un relevé", "jours": "jours d'heures manquants"}
+                  "trou": "jours sans heures ou sans CPH : bilan non certifiable même avec un relevé",
+                  "complete": "jours sans heures ou sans CPH, complétés par le calcul : ne bloquent plus la certification",
+                  "incertain": "jours sans heures ou sans CPH : effet sur la certification n.d.", "jours": "jours d'heures manquants"}
         for s, (c, donnee) in cas.items():
             x, hs = self.suivis[s], h.get(s) or {}
             jours = hs.get("jours", 0)
             cov = f"{jours} jour(s) sur {ecoules} avec des heures" + (f", dont {hs['marche']} en marche" if hs.get("marche") else "") if self.heures_au else None
             if c == "jours":
                 p, cons = 4, f"{ecoules - jours} jour(s) sans heures : conso théorique ramenée au mois à partir des jours connus"
+            elif c == "complete":
+                p, cons = 4, f"{len(trous[s])} jour(s) complété(s) par le calcul : conso théorique moins précise, la certification n'est plus bloquée"
+            elif c == "incertain":
+                p, cons = 4, f"effet sur la certification n.d. : {self.incertains[s]}"
             elif c == "trou":
-                p, cons = 3, "bilan non certifiable, même avec un relevé de fin : il faut la conso théorique de chaque jour"
+                p, cons = 3, f"bilan non certifiable, même avec un relevé de fin : {self.refus.get(s, cs.TH_PEU)}"
             elif self.nc(x):
                 f = self.fin_lue(s)
                 if s in self.arrives and f >= self.fin:
@@ -624,13 +631,14 @@ class _Audit:
                 else:
                     p, cons = 2, f"conso du mois non calculable : {(x.get('phrase') or 'motif non précisé').split('. ')[0]}"
             elif x.get("conso_theorique_mois_l") is None:
-                p, cons = 3, "écart avec la théorique non mesurable : la conso ne peut pas être certifiée"
+                p, cons = 3, ("conso théorique du mois n.d. ; celle du bilan est complétée par le calcul" if s in self.completes
+                              else "écart avec la théorique non mesurable : la conso ne peut pas être certifiée")
             else:
                 p, cons = 3, f"conso théorique du mois ({cs._fmt(x['conso_theorique_mois_l'])}) reprise d'une autre période"
             compteur = "relever le compteur horaire du GE dans ENOC (relevé de terrain ou de gardien)"
             ou, qui = ((f"supervision du site à rétablir (Snowflake) ; en attendant, {compteur}", DATA) if c in ("sans_heures", "jours", "repris", "taux")
                        else (OU_GE, "Energy Desk Manager local"))
-            if c == "trou":
+            if c in ("trou", "complete", "incertain"):
                 ou, qui = (OU_GE, "Energy Desk Manager local") if len(lus[s]) == len(trous[s]) else (
                     "supervision du site : heures de ces jours à renvoyer dans Snowflake", DATA)
             if p == 2 and self.limite_second(s):
@@ -641,6 +649,17 @@ class _Audit:
                 f"sans heures : {_dates(manque)}" if manque else None, f"heures sans litres : {_dates(lus[s])}" if lus.get(s) else None) if y)
             self.ajouter(THEORIQUE, s, donnee, p, cons, ou, qui, valeur="heures de marche" if der else "aucune heure en base", jour=der,
                          detail=" · ".join(y for y in (jrs, cov, pourquoi.get(s)) if y), genre=genres[c])
+        if any("theorique" not in x for x in self.suivis.values()):
+            self.avertissements.append("Mois calculé avec une version précédente : jours sans conso théorique n.d. Relancer "
+                                       "calculer_chaine_comptable, puis l'audit.")
+        if trous:
+            n_h = sum(len(js) - len(lus[s]) for s, js in trous.items())
+            n_l = sum(map(len, lus.values()))
+            self.dire(THEORIQUE, f"{len(trous)} site(s) ont des jours sans conso théorique : {n_h} jour(s) sans heures, {n_l} jour(s) avec des heures mais "
+                                 f"sans litres ; {len(self.completes)} site(s) complétés par le calcul, {len(self.refus)} non"
+                                 + (f", {len(self.incertains)} n.d. pour l'instant" if self.incertains else ""))
+            for cause, k in Counter([*self.refus.values(), *self.incertains.values()]).most_common():
+                self.dire(THEORIQUE, f"pourquoi : {cause} : {k} site(s)")
         limites = [d for d in map(self.limite_second, cas) if d and d >= self.au]
         if limites:
             self.dire(THEORIQUE, f"{len(limites)} site(s) sans heures ni CPH relevé(s) avant le {self.fin:%d/%m} : second relevé à faire, au plus tard le "
@@ -883,7 +902,7 @@ class _Audit:
 
         dits = {x["site_id"] for x in self.lignes if x["priorite"] <= 3}
         for s, st in self.statuts.items():
-            if st["certifie"] or s in dits or s not in self.suivis or st["statut"] == cs.PERIODE_OUVERTE:
+            if st["certifie"] or s in dits or s in self.incertains or s not in self.suivis or st["statut"] == cs.PERIODE_OUVERTE:
                 continue
             if st["statut"] == CT.NON_CERTIFIE:
                 p, donnee, cons, genre = 4, "Rien : décision déjà prise", "bilan refusé ou contesté par le validateur", "non certifié par décision"
@@ -967,7 +986,7 @@ class _Audit:
                 "sites_chaine": len(self.finance) if self.calcul["calculable"] else None, "sites_suivis": len(self.suivis) if self.calcul["calculable"] else None,
                 "sites_calcules": r.get("sites_calcules"), "sites_non_calculables": nc["nb"],
                 "sites_non_calculables_sans_ge": sum(1 for s in nc["sites"] if s not in self.suivis), "releves_depuis_calcul": len(self.arrives),
-                "sites_complets": len(set(self.suivis) - manquants) if r else None,
+                "sites_complets": len(set(self.suivis) - manquants - set(self.incertains)) if r else None,
                 "conso_declaree_l": (r.get("totaux") or {}).get("conso_declaree_l"), "certification": certif,
                 "envoye": bool(envoye), "blocages_envoi": motifs,
                 "par_priorite": {p: {"libelle": lib, "lignes": sum(1 for x in self.lignes if x["priorite"] == p),

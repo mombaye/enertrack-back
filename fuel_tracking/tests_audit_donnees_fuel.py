@@ -48,12 +48,12 @@ class Base(_Base):
         self.addCleanup(p.stop)
 
     def site(self, s, jours=28, region="Dakar", **k):
-        """Site complet au départ : clôture de novembre, région, heures de marche chaque jour jusqu'au 28/12."""
+        """Site complet au départ : clôture de novembre, région, heures de marche chaque jour, du 15/11 au 28/12."""
         demarrage(s, **k)
         Dem.objects.filter(site_id=s).update(region=region, site_name=f"NOM {s}", conso_finance_l=100, fichier="S5.xlsx")
         self.k += 1
-        F.objects.bulk_create(F(country="Senegal", data_id=self.k, site_id=s, date=D(2026, 12, j), dg_on_runtime_h=Decimal(4))
-                              for j in range(1, jours + 1))
+        F.objects.bulk_create(F(country="Senegal", data_id=self.k, site_id=s, date=D(2026, 11, 30) + timedelta(days=j), dg_on_runtime_h=Decimal(4))
+                              for j in range(-15 if jours else 1, jours + 1))
 
     def audit(self, mois="2026-12", **k):
         return DM.collecter(mois, **k)
@@ -129,6 +129,8 @@ class Themes(Base):
     def test_heures_de_marche(self):
         for s, n in (("SANS_H", 0), ("TROUS", 20), ("SANS_CPH", 28)):
             self.site(s, jours=n)
+        for i in range(8):
+            self.site(f"AUTRE{i}")           # la plupart du parc est reçue jusqu'au 28/12
         self.site("COURT", jours=20)         # heures absentes de la base, mais théorique connue chaque jour : le bilan reste certifiable
         self.trous["TROUS"] = {D(2026, 12, j) for j in range(21, 29)}
         self.rythme.update(SANS_H=None, SANS_CPH=None)
@@ -140,7 +142,8 @@ class Themes(Base):
         self.assertIn("0 jour(s) sur 28", x["detail"])
         self.assertEqual(self.de(r, "SANS_H", DM.RELEVES)[0]["priorite"], 2)
         y = self.de(r, "TROUS", DM.THEORIQUE)[0]
-        self.assertEqual((y["priorite"], y["genre"]), (3, "jours sans heures ou sans CPH : bilan non certifiable même avec un relevé"))
+        self.assertEqual((y["priorite"], y["genre"]), (4, "jours sans heures ou sans CPH, complétés par le calcul : ne bloquent plus la certification"))
+        self.assertIn("8 jour(s) complété(s) par le calcul", y["consequence"])
         self.assertIn("sans heures : 21/12 au 28/12 · 20 jour(s) sur 28", y["detail"])
         c = self.de(r, "COURT", DM.THEORIQUE)[0]
         self.assertEqual((c["priorite"], c["genre"]), (4, "jours d'heures manquants"))
@@ -271,16 +274,24 @@ class Solidite(Base):
             self.assertEqual([x["sql"][:80] for x in q if x["sql"].lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))], [])
 
     def test_ni_snowflake_ni_enoc_en_direct(self):
-        """Mois déjà calculé (cas normal, calcul de nuit) : tout vient de la base ; ENOC n'est lu que par le contrôle ENOC."""
+        """Mois déjà calculé (cas normal, calcul de nuit) : tout vient de la base, même cache vide ; ENOC n'est lu que par le contrôle ENOC.
+        (`_fetch_snowflake` lit nos faits déjà copiés : c'est `request_fact_days` qui lancerait une synchronisation.)"""
+        from django.core.cache import cache
+
         from fuel_tracking.services import enoc_mongo_service as EM
 
         self.prep(3)
         self.mois(au=AU)
-        with mock.patch.object(S, "_fetch_targets_sf") as cibles, mock.patch.object(S, "_fetch_snowflake") as faits, mock.patch.object(EM, "_connect") as mongo, \
+        S.targets_sf("2026-12")                                                      # seule lecture gardée en cache par les écrans
+        garde = {k: cache.get(k) for k in (f"{S.PREFIX_TARGET_SF}:2026-12",)}
+        cache.clear()
+        cache.set_many({k: v for k, v in garde.items() if v is not None})
+        with mock.patch.object(S, "_fetch_targets_sf", return_value=({}, None)) as cibles, mock.patch.object(EM, "_connect") as mongo, \
                 mock.patch.object(S, "request_fact_days") as demande:
             self.audit()
-        for m in (cibles, faits, mongo, demande):
+        for m in (mongo, demande):
             m.assert_not_called()
+        self.assertLessEqual({c.args[0] for c in cibles.call_args_list}, {"2026-12"})        # jamais les targets des mois du calcul
 
     def test_mois_pas_calcule_ni_snowflake_ni_synchro(self):
         """Constat 11 : le calcul à blanc ne lance pas la synchronisation des faits et ne lit pas les targets dans Snowflake."""
@@ -316,7 +327,7 @@ class Solidite(Base):
             self.assertEqual(nc - {x["site_id"] for x in r["lignes"] if x["priorite"] <= 2}, set())       # chaque site non calculable est expliqué
             self.assertEqual(r["synthese"]["sites_suivis"], debut + n)
         self.assertEqual(nb[0], nb[1])
-        self.assertLess(nb[1], 140)
+        self.assertLess(nb[1], 180)
 
     def test_export_xlsx_et_csv(self):
         self.prep(3)
@@ -356,7 +367,7 @@ class Solidite(Base):
         s = StringIO()
         call_command("audit_donnees_fuel", exemples=3, stdout=s)     # mois par défaut : le premier non envoyé
         t = s.getvalue()
-        for x in ("DONNÉES MANQUANTES, décembre 2026 (au 29/12/2026)", "Mois en cours : jour 29 sur 31.", "Heures de marche en base jusqu'au 28/12/2026",
+        for x in ("DONNÉES MANQUANTES, décembre 2026 (au 29/12/2026)", "Mois en cours : jour 29 sur 31.", "Heures de marche en base jusqu'au 20/12/2026",      # la moitié du parc s'arrête là
                   "… et 6 autre(s)", "Lecture seule"):
             self.assertIn(x, t)
         self.assertLess(len(t.splitlines()), 110)
@@ -377,28 +388,33 @@ class Relecture(Base):
         return [(x["priorite"], x["genre"]) for x in self.de(r, s, theme)]
 
     def test_0_un_jour_sans_theorique_est_dit(self):
-        """Un seul jour sans conso théorique entre les deux relevés, novembre compris : bilan jamais certifiable."""
+        """Jours sans conso théorique entre les deux relevés, novembre compris : complétés quand la moitié du bilan au moins est connue
+        (addendum § 2 et § 6), et le bilan se certifie ; AVANT : 20 jours inconnus sur 38, pas certifiable. Toujours dit."""
         noms = ("PLEIN", "TROU", "AVANT", "CPH1J", "OUVERT")
         for s in noms:
             self.site(s, ck=1000, cm=1000, **({"ce": D(2026, 11, 20)} if s == "AVANT" else {}))
         self.base_ge(*noms)
         F.objects.filter(site_id="TROU", date__in=[D(2026, 12, j) for j in (5, 6, 7, 8, 10)]).delete()
-        self.trous.update(TROU={D(2026, 12, j) for j in (5, 6, 7, 8, 10)}, AVANT={D(2026, 11, 25)}, CPH1J={D(2026, 12, 12)}, OUVERT={D(2026, 12, 10)})
+        self.trous.update(TROU={D(2026, 12, j) for j in (5, 6, 7, 8, 10)}, AVANT={D(2026, 11, 20) + timedelta(days=i) for i in range(1, 21)}, CPH1J={D(2026, 12, 12)}, OUVERT={D(2026, 12, 10)})
         for s in noms[:4]:
             self.gardien(s, D(2026, 12, 28), 440)
         self.mois(au=AU)
-        self.assertEqual({b.site_id for b in BilanTerrain.objects.filter(statut=cs.NON_CALCULABLE)}, {"TROU", "AVANT", "CPH1J"})
+        self.assertEqual({b.site_id for b in BilanTerrain.objects.filter(statut=cs.NON_CALCULABLE)}, {"AVANT"})
         r = self.audit()
-        for s, dates in (("TROU", "sans heures : 05/12 au 08/12, 10/12"), ("AVANT", "25/11"), ("CPH1J", "heures sans litres : 12/12"), ("OUVERT", "10/12")):
+        for s, dates in (("TROU", "sans heures : 05/12 au 08/12, 10/12"), ("AVANT", "21/11 au 10/12"), ("CPH1J", "heures sans litres : 12/12"), ("OUVERT", "10/12")):
             x = self.de(r, s, DM.THEORIQUE)
-            self.assertEqual([(y["priorite"], y["genre"]) for y in x], [(3, "jours sans heures ou sans CPH : bilan non certifiable même avec un relevé")], s)
+            self.assertEqual([(y["priorite"], y["genre"]) for y in x], [
+                (3, "jours sans heures ou sans CPH : bilan non certifiable même avec un relevé") if s == "AVANT" else (4, "jours sans heures ou sans CPH, complétés par le calcul : ne bloquent plus la certification")], s)
             self.assertIn(dates, x[0]["detail"])
         self.assertEqual(self.de(r, "PLEIN"), [])
-        self.assertEqual((r["synthese"]["sites_complets"], r["synthese"]["certification"]["sites_certifies"]), (1, 1))
+        self.assertEqual((r["synthese"]["sites_complets"], r["synthese"]["certification"]["sites_certifies"]), (3, 3))
+        self.assertTrue(any("4 site(s) ont des jours sans conso théorique" in y and "3 site(s) complétés par le calcul, 1 non" in y
+                            for y in self.section(r, DM.THEORIQUE)["resume"]), self.section(r, DM.THEORIQUE))
         self.assertEqual(self.de(r, "CPH1J", DM.THEORIQUE)[0]["qui"], "Energy Desk Manager local")
 
     def test_0_avec_le_vrai_moteur_cph(self):
-        """GE à l'arrêt mesuré (0 h = 0 L) : théorique connue chaque jour sans courbe. Site absent de l'inventaire ou à deux identifiants : jamais."""
+        """GE à l'arrêt mesuré (0 h = 0 L) : théorique connue chaque jour sans courbe ; un jour manquant est complété (TROU, AVANT). Site absent
+        de l'inventaire ou à deux identifiants : aucun jour connu, le bilan n'est pas certifiable."""
         noms = ("PLEIN", "TROU", "AVANT", "SANSINV", "DOUBLE", "DUJOUR")
         for i, s in enumerate(noms, 1):
             demarrage(s, ce=D(2026, 11, 20) if s == "AVANT" else D(2026, 11, 30))
@@ -416,23 +432,25 @@ class Relecture(Base):
             self.mois(au=AU)
             r = self.audit()
         self.assertEqual({b.site_id: b.statut for b in BilanTerrain.objects.all()},
-                         {"PLEIN": cs.CERTIFIE, **{s: cs.NON_CALCULABLE for s in noms[1:]}})
+                         {"PLEIN": cs.CERTIFIE, "TROU": cs.CERTIFIE, "AVANT": cs.CERTIFIE, "DUJOUR": cs.NON_CALCULABLE,
+                          "SANSINV": cs.NON_CALCULABLE, "DOUBLE": cs.NON_CALCULABLE})
         for s in ("TROU", "AVANT", "SANSINV", "DOUBLE"):
-            self.assertEqual([y["priorite"] for y in self.de(r, s, DM.THEORIQUE)], [3], s)
+            self.assertEqual([y["priorite"] for y in self.de(r, s, DM.THEORIQUE)], [3 if s in ("SANSINV", "DOUBLE") else 4], s)
         self.assertIn("heures sans litres : 01/12 au 28/12", self.de(r, "SANSINV", DM.THEORIQUE)[0]["detail"])
         # relevé du jour même : il attend seulement les heures du 29/12, rien à demander
         self.assertEqual(self.genres(r, "DUJOUR"), [(4, "heures des derniers jours attendues")])
-        self.assertEqual((r["synthese"]["sites_complets"], r["synthese"]["certification"]["sites_certifies"]), (2, 1))
+        self.assertEqual((r["synthese"]["sites_complets"], r["synthese"]["certification"]["sites_certifies"]), (4, 3))
 
     def test_0_moteur_cph_en_panne_pendant_l_audit(self):
+        """L'audit reprend les jours vus par le calcul : il ne relit pas le moteur jour par jour, une panne n'y change rien."""
         self.site("A")
         self.gardien("A", D(2026, 12, 28), 40)
         self.mois(au=AU)
         L.objects.filter(site_id="A").update(detail={**L.objects.get(site_id="A").detail, "conso_theorique_methode": "conso théorique (heures GE × CPH)"})
-        with mock.patch.object(CC, "_th", return_value={}):
+        with mock.patch.object(CC, "_th", return_value={}) as lecture:
             r = self.audit()
+        lecture.assert_not_called()
         self.assertEqual(self.de(r, "A", DM.THEORIQUE), [])          # une panne ne met pas tout le parc en « jours manquants »
-        self.assertTrue(any("n.d., le moteur CPH" in x for x in self.section(r, DM.THEORIQUE)["resume"]))
 
     def test_1_date_limite_du_second_releve_selon_le_moteur(self):
         """Site sans heures ni CPH : la date annoncée est exactement la dernière que le moteur accepte."""

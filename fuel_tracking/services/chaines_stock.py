@@ -20,7 +20,7 @@ from __future__ import annotations
 import calendar
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, NamedTuple, Sequence
 
 # --- Sources admises pour une borne terrain (§ 2) et ordre le même jour (§ 3.1, point ouvert 4) ---
 RELEVE_ENOC, GARDIENNAGE, REFUELING = "RELEVE_ENOC", "GARDIENNAGE", "REFUELING"
@@ -180,12 +180,32 @@ class Borne:
         return f"{_d(self.jour)}, {_fmt(self.stock_l)} ({LIBELLE_SOURCE.get(self.source, self.source)})"
 
 
+TH_JOURS_MIN = 5      # jours connus qu'il faut pour compléter les autres (même minimum que la CPH du mois)
+TH_ATTENTE = "heures de marche pas encore reçues de Snowflake"
+TH_CONTREDIT = "heures de marche contradictoires certains jours (une source lit 0 h, une autre voit le GE tourner)"
+TH_DOUTE = "heures de marche écartées certains jours (source présente moins de la moitié du temps, ou valeur impossible)"
+TH_ENVOYE = "mois envoyé avec des jours sans heures de marche"
+TH_SANS_CPH = "jours de marche sans CPH calculable"
+TH_PEU, TH_ZERO = "trop de jours sans heures de marche", "0 L calculé alors que le site a été ravitaillé"
+
+
+class ThBilan(NamedTuple):
+    """Conso théorique d'un bilan. `manque` : jours sans théorique ; `valeurs` : litres donnés à chacun ; `cause` : pourquoi il n'y a pas de
+    théorique malgré tout."""
+    litres: float | None
+    manque: tuple[date, ...] = ()
+    valeurs: Mapping[date, float] = {}
+    cause: str = ""
+
+
 @dataclass
 class Contexte:
     """Données d'un site partagées par les deux chaînes."""
     mouvements: Sequence[Mouvement] = ()
     th: Mapping[date, float | None] | Callable[[date], float | None] | None = None
     cph_mois: Mapping[tuple[int, int], float] = field(default_factory=dict)   # cascade § 6, méthode 2
+    th_lu: Mapping[date, float | None] | None = None      # `th`, jours manquants relus sur la période de chaque bilan (`th_par_bilan`)
+    attendus: frozenset[date] = frozenset()       # jours que Snowflake n'a pas encore envoyés pour le parc (`jours_attendus`)
     capacite_l: float | None = None
     sans_cuve: bool = False
     seuil_fixe_l: float = SEUIL_FIXE_L
@@ -206,6 +226,58 @@ class Contexte:
                 return None
             s += v
         return s
+
+    def th_lu_jour(self, j: date) -> float | None:
+        return self.th_jour(j) if self.th_lu is None else self.th_lu.get(j)
+
+    def th_bilan(self, a: date, b: date, au: date | None = None) -> ThBilan:
+        """Conso théorique d'un bilan mesuré : Σ th(d) sur ]a ; b]. § 2, th(d) : « si ces données manquent, on applique la cascade du § 6 ».
+        Seul un jour qui manque encore après relecture sur la période du bilan (`th_lu`) est complété, avec les seules données du bilan :
+        1. heures de marche connues, sans litres : ces heures × CPH moyen des jours de marche connus du bilan ;
+        2. aucune heure, d'aucune source : moyenne des autres jours, si la moitié du bilan au moins est connue.
+        Un compteur terrain discontinu encadre le jour complété : au moins les heures lues, au plus ces heures et le temps non couvert (`bornes`).
+        Un jour pas encore reçu (`attendus`), une source écartée (`douteux`) ou des sources qui se contredisent dans le bilan (`contredits`) ne se
+        devinent pas : None, avec la cause.
+        0 L sur un site ravitaillé est une donnée manquante et non une conso nulle (C6)."""
+        vals = {j: self.th_lu_jour(j) for j in jours(a, b)}
+        manque = tuple(j for j, v in vals.items() if v is None)
+        connus = {j: v for j, v in vals.items() if v is not None}
+        if not manque:
+            return ThBilan(sum(connus.values()))
+        if (au is not None and manque[-1] >= au) or any(j in self.attendus for j in manque):
+            return ThBilan(None, manque, cause=TH_ATTENTE)
+        th = self.th if self.th_lu is None else self.th_lu
+        heures, vues = getattr(th, "heures", {}), getattr(th, "vues", {})
+        if any(j in getattr(th, "contredits", ()) for j in vals):
+            return ThBilan(None, manque, cause=TH_CONTREDIT)
+        if any(j in getattr(th, "douteux", ()) for j in manque):
+            return ThBilan(None, manque, cause=TH_DOUTE)
+        if any(vues.get(j, 0) > 0 and not heures.get(j) for j in manque):       # site hors inventaire des GE
+            return ThBilan(None, manque, cause=TH_SANS_CPH)
+        marche = [j for j in manque if heures.get(j, 0) > 0]
+        refs = [j for j, v in connus.items() if v > 0 and heures.get(j, 0) > 0]
+        if marche and len(refs) < min(TH_JOURS_MIN, len(marche)):
+            return ThBilan(None, manque, cause=TH_SANS_CPH)
+        cph = sum(connus[j] for j in refs) / sum(heures[j] for j in refs) if refs else 0.0
+        plus = {j: heures[j] * cph for j in marche}
+        reste = [j for j in manque if j not in plus]
+        if reste:
+            base = {**connus, **plus}
+            if len(base) < TH_JOURS_MIN or 2 * len(base) < len(vals):
+                return ThBilan(None, manque, cause=TH_PEU)
+            moyenne = sum(base.values()) / len(base)
+            par_mois: dict[tuple[int, int], float] = {}
+            for j, v in base.items():
+                par_mois[(j.year, j.month)] = par_mois.get((j.year, j.month), 0.0) + v
+            if self.recu(a, b) > 0 and (moyenne <= 0 or any(par_mois.get((j.year, j.month), 1.0) <= 0 for j in reste)):
+                return ThBilan(None, manque, cause=TH_ZERO)
+            bornes = getattr(th, "bornes", {})
+            if not cph and any(bornes.get(j, (0, 0))[0] > 0 for j in reste):
+                return ThBilan(None, manque, cause=TH_SANS_CPH)
+            for j in reste:
+                bas, haut = bornes.get(j, (0.0, 24.0))
+                plus[j] = min(max(moyenne, bas * cph), haut * cph) if j in bornes else moyenne
+        return ThBilan(sum(connus.values()) + sum(plus.values()), manque, plus)
 
     def entrees(self, a: date, b: date, finance: bool = False) -> float:
         """Entrées nettes (livraisons + rajouts − retraits) sur ]a ; b]. `finance` : sans les livraisons déjà déclarées
@@ -370,6 +442,9 @@ class Bilan:
     verdict: dict
     refus: list = field(default_factory=list)
     mois: tuple[int, int] | None = None
+    th: ThBilan | None = None          # jours complétés de la conso théorique
+    fige: bool = False                 # bilan d'un mois envoyé, et sa conso théorique enregistrée à l'envoi
+    theo_fige: float | None = None
 
     @property
     def ferme(self) -> bool:
@@ -393,8 +468,13 @@ class Bilan:
         a, b = max(a, self.debut.jour), min(b, self.fin.jour)
         if b <= a:
             return 0.0
-        tp = self.theo_l
-        tab = ctx.th_periode(a, b) if tp else None
+        plus = self.th.valeurs if self.th else {}
+
+        def somme(x: date, y: date) -> float | None:
+            vals = [plus.get(j, ctx.th_lu_jour(j)) for j in jours(x, y)]
+            return None if None in vals else sum(vals)
+        tp = self.theo_l and (somme(self.debut.jour, self.fin.jour) if plus else self.theo_l)
+        tab = somme(a, b) if tp else None
         if tp and tab is not None:
             return self.variation_retenue_l * tab / tp
         return self.variation_retenue_l * (b - a).days / (self.fin.jour - self.debut.jour).days
@@ -412,18 +492,29 @@ class Bilan:
 
 
 def bilan_mesure(debut: Borne, fin: Borne | None, ctx: Contexte, au: date | None = None,
-                 refus: list | None = None, mois: tuple[int, int] | None = None) -> Bilan:
+                 refus: list | None = None, mois: tuple[int, int] | None = None, fige: bool = False,
+                 theo_fige: float | None = None) -> Bilan:
     """§ 3.3 : variation = S(début) + entrées(]début ; fin]) − S(fin) ; retenue = variation − pertes qualifiées ;
-    écart = retenue − Σ th(]début ; fin])."""
+    écart = retenue − Σ th(]début ; fin]), jours sans heures ou sans CPH complétés (§ 2 et § 6, `th_bilan`).
+    `fige` : mois déjà envoyé. S'il manque des jours, sa théorique reste celle de l'envoi (`theo_fige`, même absente) : le verdict ne bouge que
+    si tous les jours sont réellement connus."""
     if fin is None:
         return Bilan(debut, None, 0.0, 0.0, None, None, None, verdict(None, None, 0, ctx, debut, None), refus or [], mois)
     e = ctx.entrees(debut.jour, fin.jour)
     p = ctx.pertes(debut.jour, fin.jour, au)
     brute = debut.stock_l + e - fin.stock_l
     retenue = brute - p
-    theo = ctx.th_periode(debut.jour, fin.jour)
+    th = ctx.th_bilan(debut.jour, fin.jour, au)
+    if th.manque and fige:
+        th = ThBilan(None, th.manque, cause=TH_ENVOYE) if theo_fige is None else th._replace(litres=theo_fige, cause="")
     nc = any(not m.confirmee and debut.jour < m.jour <= fin.jour for m in ctx.mouvements)
-    return Bilan(debut, fin, e, p, brute, retenue, theo, verdict(retenue, theo, p, ctx, debut, fin, nc), refus or [], mois)
+    v = verdict(retenue, th.litres, p, ctx, debut, fin, nc)
+    if th.cause:
+        v["motif"] = f"conso théorique non calculable : {th.cause}"
+    elif th.manque and not v.get("motif"):
+        origine = "les jours connus du bilan" if th.valeurs else "la valeur enregistrée à l'envoi du mois"
+        v["motif"] = f"conso théorique : {len(th.manque)} jour(s) sans heures ou sans CPH, complété(s) d'après {origine}"
+    return Bilan(debut, fin, e, p, brute, retenue, th.litres, v, refus or [], mois, th)
 
 
 def premiere_donnee(donnees: Iterable[Donnee], apres: date, jusqu_au: date, capacite_l: float | None,
@@ -440,6 +531,11 @@ def premiere_donnee(donnees: Iterable[Donnee], apres: date, jusqu_au: date, capa
     return None, refus
 
 
+def _cumul(a: Iterable[dict], b: Iterable[dict]) -> list[dict]:
+    """Données refusées déjà enregistrées et celles du calcul : une période ouverte est relue chaque nuit, chaque refus n'y est qu'une fois."""
+    return list({(x["jour"], x.get("source"), x.get("ref"), x["motif"]): x for x in (*a, *b)}.values())
+
+
 def chaine_terrain(depart: Borne, donnees: Sequence[Donnee], ctx: Contexte, mois: Sequence[tuple[int, int]],
                    au: date | None = None, historique: Sequence[Bilan] = ()) -> list[Bilan]:
     """Bilans mesurés successifs. `historique` = bilans déjà fixés aux clôtures précédentes : leurs bornes ne changent
@@ -452,7 +548,7 @@ def chaine_terrain(depart: Borne, donnees: Sequence[Donnee], ctx: Contexte, mois
       sinon avec la première donnée valide, et toute la période est contrôlée d'un seul bloc (§ 3.4, T19, T28)."""
     if ctx.sans_cuve:
         return []
-    bilans = [bilan_mesure(b.debut, b.fin, ctx, au, b.refus, b.mois) for b in historique]
+    bilans = [bilan_mesure(b.debut, b.fin, ctx, au, b.refus, b.mois, b.fige, b.theo_fige) for b in historique]
     for (a, m) in mois:
         j = dernier_jour(a, m)
         hi = j + timedelta(days=FENETRE_APRES_J)
@@ -464,9 +560,9 @@ def chaine_terrain(depart: Borne, donnees: Sequence[Donnee], ctx: Contexte, mois
                 if fin is None:
                     fin, refus = premiere_donnee(donnees, dernier_jour(*o.mois), hi, ctx.capacite_l)
                 if fin is None:
-                    o.refus = o.refus + refus
+                    o.refus = _cumul(o.refus, refus)
                     break
-                bilans[-1] = bilan_mesure(o.debut, fin, ctx, au, o.refus + refus, (a, m))
+                bilans[-1] = bilan_mesure(o.debut, fin, ctx, au, _cumul(o.refus, refus), (a, m))
                 continue
             debut = bilans[-1].fin if bilans else depart
             if debut.jour >= j:
@@ -475,6 +571,16 @@ def chaine_terrain(depart: Borne, donnees: Sequence[Donnee], ctx: Contexte, mois
             bilans.append(bilan_mesure(debut, fin, ctx, au, refus, (a, m)))
             break
     return bilans
+
+
+def etat_theorique(bilans: Sequence[Bilan], ctx: Contexte, j0: date, fin: date) -> dict | None:
+    """Jours sans conso théorique des bilans qui touchent le mois, pour l'audit : `jours`, et `cause` si le bilan reste sans théorique.
+    Bilan ouvert : contrôlé jusqu'à `fin`, comme si le relevé tombait ce jour-là."""
+    ths = [b.th if b.ferme else ctx.th_bilan(b.debut.jour, fin) for b in bilans if (b.fin.jour > j0 if b.ferme else fin > b.debut.jour)]
+    ths = [x for x in ths if x and x.manque]
+    if not ths:
+        return None
+    return {"jours": [j.isoformat() for x in ths for j in x.manque], "cause": next((x.cause for x in ths if x.litres is None), None)}
 
 
 # =====================================================================================================================

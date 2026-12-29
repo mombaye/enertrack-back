@@ -203,12 +203,15 @@ def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
     statut le plus à traiter. Sert à la page « Bilan de stock par site » (T21 : même compteur que Suivi Conso)."""
     par: dict[str, list[str]] = {}
     ecarts: dict[tuple[str, str], dict] = {}
+    motifs: dict[tuple[str, str], str] = {}
     qs = bilans_du_mois(mois)
     if sites is not None:
         qs = qs.filter(site_id__in=[str(s).upper() for s in sites])
     for b in qs:
         st = statut_effectif(b)
         par.setdefault(b.site_id, []).append(st)
+        if b.fin_jour and b.motif:
+            motifs.setdefault((b.site_id, st), b.motif)
         if b.fin_jour and b.ecart_l is not None and b.seuil_l is not None:
             x = {"debut": b.debut_jour.isoformat(), "fin": b.fin_jour.isoformat(), "ecart_l": float(b.ecart_l), "seuil_l": float(b.seuil_l)}
             v = ecarts.get((b.site_id, st))
@@ -221,7 +224,8 @@ def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
                 cs.CERTIFIE_ECART_QUALIFIE if cs.CERTIFIE_ECART_QUALIFIE in sts else cs.CERTIFIE)
         else:
             st = next(g for g in GRAVITE + tuple(sts) if g in sts)
-        out[sid] = {"statut": st, "libelle": LIBELLES.get(st, st), "certifie": st in CERTIFIES, "bilans": len(sts), "bilan": ecarts.get((sid, st))}
+        out[sid] = {"statut": st, "libelle": LIBELLES.get(st, st), "certifie": st in CERTIFIES, "bilans": len(sts), "bilan": ecarts.get((sid, st)),
+                    "motif": motifs.get((sid, st))}
     return out
 
 

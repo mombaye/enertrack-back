@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Min
 from django.utils import timezone
 
 from fuel_tracking.services import chaines_stock as cs
@@ -264,11 +265,16 @@ class JoursTh(dict):
         super().__init__(*a)
         self.marche: set[date] = set()
         self.vues: dict[date, float] = {}     # jour → heures de marche vues par une source, même si le jour n'est pas calculé
+        self.heures: dict[date, float] = {}   # jour → heures de marche sûres, pour compléter un jour de marche sans litres
+        self.douteux: set[date] = set()       # jours dont la seule source d'heures est écartée : complétés seulement si la relecture du bilan la retient
+        self.contredits: set[date] = set()    # jours où une source lit 0 h et une seule autre voit le GE tourner : jamais complétés
+        self.bornes: dict[date, tuple[float, float]] = {}     # jour → heures possibles d'après un compteur terrain discontinu
 
 
 def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | None]]:
     """site → {jour: conso théorique du jour (heures GE × CPH)} ; jour non calculé : absent (None). Un 0 h contredit le même jour
     par une autre source qui voit le GE tourner (compteur figé) n'est pas 0 L : le jour est non calculé."""
+    from fuel_tracking.services.cph_engine import RT_COMPTEUR, RT_DSE, RT_REDRESSEUR
     from fuel_tracking.services.cph_service import compute_period
 
     if not sites or d1 < d0:
@@ -285,16 +291,57 @@ def _th(sites: set[str], d0: date, d1: date) -> dict[str, dict[date, float | Non
             j = x.get("date")
             j = date.fromisoformat(j[:10]) if isinstance(j, str) else j
             v, h = _f(x.get("conso_l")), _f(x.get("runtime_h"))
-            vues = max((_f(z) or 0 for z in (x.get("raw") or {}).values()), default=0)
+            brut = {k: _f(z) for k, z in (x.get("raw") or {}).items() if z is not None}
+            lues = list(brut.values())
+            pos = [z for z in lues if z > 0]
+            vues = max(pos, default=0)
             if vues > 0:
                 dd.vues[j] = vues
+            # une seule source en marche contre un 0 h lu : doute (le 0 h de l'alarme ne compte pas, il remplace souvent une valeur absente)
+            if len(pos) == 1 and any(brut.get(k) == 0 for k in (RT_DSE, RT_REDRESSEUR, RT_COMPTEUR)):
+                dd.contredits.add(j)
             if h == 0 and vues > 0:
                 v, h = None, 1.0
+                if j not in dd.contredits:      # deux sources voient le GE tourner : la plus basse
+                    dd.heures[j] = min(pos)
+            elif h and j not in dd.contredits:
+                dd.heures[j] = h
+            elif h is None and lues:            # seule une source écartée par le moteur CPH a parlé ce jour-là
+                dd.douteux.add(j)
             dd[j] = v
             if v is None and (h or 0) > 0:
                 dd.marche.add(j)
+    _lectures_rejetees(out, d0, d1)
     _vues_hors_inventaire(out, sites, d0, d1)
     return out
+
+
+def _lectures_rejetees(out: dict, d0: date, d1: date) -> None:
+    """Jours sans heures retenues, alors qu'une source a envoyé une valeur refusée par ses propres contrôles : un compteur terrain discontinu dit
+    tout de même les heures possibles ce jour-là (`bornes`) ; une valeur hors de 0 à 24 h laisse un doute."""
+    from django.db.models import Q
+
+    from fuel_tracking.models import FuelSiteDailyFacts as F
+    from fuel_tracking.services.cph_engine import TRACKER_MIN_COVERAGE_MIN
+
+    vides = {s: {j for j, v in dd.items() if v is None and j not in dd.heures and j not in dd.contredits and j not in dd.douteux}
+             for s, dd in out.items()}
+    hors = Q()
+    for k in ("dse_runtime_h", "dg_on_runtime_h", "tracker_runtime_h"):
+        hors |= Q(**{f"{k}__lt": 0}) | Q(**{f"{k}__gt": 24})
+    for s, j, *hs, t, cov in (F.objects.filter(
+            hors | Q(tracker_runtime_h__isnull=False) & (Q(tracker_covered_min__lt=TRACKER_MIN_COVERAGE_MIN) | Q(tracker_covered_min__isnull=True)),
+            site_id__in=sorted(s for s, js in vides.items() if js), date__range=(d0, d1))
+            .values_list("site_id", "date", "dse_runtime_h", "dg_on_runtime_h", "tracker_runtime_h", "tracker_covered_min")):
+        if j not in vides[s]:
+            continue
+        dd = out[s]
+        if any(z is not None and not 0 <= z <= 24 for z in (*hs, t)):
+            dd.douteux.add(j)
+        elif t is not None:
+            bas, haut = float(t), min(24.0, float(t) + max(1440 - (cov or 0), 0) / 60)
+            x = dd.bornes.get(j, (bas, haut))
+            dd.bornes[j] = (min(x[0], bas), max(x[1], haut))
 
 
 def _vues_hors_inventaire(out: dict, sites: set[str], d0: date, d1: date) -> None:
@@ -311,6 +358,64 @@ def _vues_hors_inventaire(out: dict, sites: set[str], d0: date, d1: date) -> Non
         if h > 0:
             v = out.setdefault(s, JoursTh()).vues
             v[j] = max(v.get(j, 0.0), h)
+
+
+PART_SITES_JOUR = 0.8       # jour d'heures « reçu » : au moins 80 % des sites du meilleur jour des 60 derniers, pour toutes les sources et
+                            # pour le rapport des GE (contrôleur, alarme), qui n'arrive pas en même temps que les compteurs terrain
+RATTRAPAGE_J = 35           # la synchronisation de nuit relit les 35 derniers jours : au-delà, un jour absent ne viendra plus
+
+
+def jours_attendus(au: date) -> tuple[date | None, frozenset[date]]:
+    """(dernier jour d'heures de marche reçu de Snowflake pour la plupart des sites, jours récents pas encore reçus). Compté sur tout le
+    parc, même pour le calcul d'un seul site, et seulement avec des heures utilisables par le moteur CPH."""
+    from django.db.models import Count, Q
+
+    from fuel_tracking.models import FuelSiteDailyFacts as F
+    from fuel_tracking.services.cph_engine import TRACKER_MIN_COVERAGE_MIN
+
+    rapport = Q(dse_runtime_h__range=(0, 24)) | Q(dg_on_runtime_h__range=(0, 24))
+    n = {j: x for j, *x in F.objects.filter(rapport | Q(tracker_runtime_h__range=(0, 24), tracker_covered_min__gte=TRACKER_MIN_COVERAGE_MIN),
+                                            date__range=(au - timedelta(days=60), au - timedelta(days=1)))
+         .order_by().values_list("date").annotate(n=Count("site_id", distinct=True), r=Count("site_id", distinct=True, filter=rapport))}
+    seuils = [PART_SITES_JOUR * max(x) for x in zip(*n.values())]
+    recus = {j for j, x in n.items() if all(a >= b for a, b in zip(x, seuils))}
+    if not recus:
+        return None, frozenset()
+    return max(recus), frozenset(j for j in _jours(au - timedelta(days=RATTRAPAGE_J), au - timedelta(days=1)) if j not in recus)
+
+
+def th_par_bilan(th: dict[str, dict], periodes: dict[str, list[tuple[date, date, date]]]) -> dict[str, JoursTh]:
+    """Jours que la lecture du parc n'a pas su calculer, relus sur la période du bilan seul. Le moteur CPH écarte une source d'heures présente
+    moins de la moitié de la période lue ; or celle du parc part du plus ancien relevé de départ de tous les sites et s'allonge chaque mois.
+    Un jour où deux sources se contredisent reste sans théorique, quelle que soit la source retenue sur la période du bilan.
+    `periodes` : {site: [(début, fin de lecture, dernier jour du bilan)]}. Un jour déjà calculé ne change jamais."""
+    groupes: dict[tuple[date, date], dict[str, date]] = {}
+    for s, ps in periodes.items():
+        for a, b, fin in ps:
+            if any((th.get(s) or {}).get(j) is None for j in cs.jours(a, min(b, fin))):
+                groupes.setdefault((a, b), {})[s] = min(b, fin)
+    out: dict[str, JoursTh] = {}
+    for (a, b), sites in sorted(groupes.items()):
+        lus = _th(set(sites), a + timedelta(days=1), b)
+        for s, fin in sites.items():
+            x, y = out.get(s), lus.get(s) or {}
+            if x is None:
+                x = out[s] = JoursTh(th.get(s) or {})
+                for k in ("marche", "vues", "heures", "douteux", "contredits", "bornes"):
+                    setattr(x, k, type(getattr(x, k))(getattr(th.get(s), k, ())))
+            for j in cs.jours(a, fin):
+                if j in getattr(y, "contredits", ()):
+                    continue
+                if x.get(j) is None and y.get(j) is not None:
+                    x[j] = y[j]
+                    x.douteux.discard(j)
+                    x.marche.discard(j)
+                    if y[j] > 0 and getattr(y, "heures", {}).get(j):
+                        x.heures[j] = y.heures[j]
+                elif x.get(j) is None and j in getattr(y, "heures", {}):
+                    x.heures[j] = y.heures[j]
+                    x.douteux.discard(j)
+    return out
 
 
 class ArretConfirme(float):
@@ -574,7 +679,9 @@ def _bilan_engine(b) -> cs.Bilan:
     deb = cs.Borne(b.debut_jour, float(b.debut_stock_l), b.debut_source, b.debut_ref, b.reserve_conversion, **_drapeaux(b.debut_non_certifiable))
     fin = (cs.Borne(b.fin_jour, float(b.fin_stock_l), b.fin_source, b.fin_ref, b.reserve_conversion, **_drapeaux(b.fin_non_certifiable))
            if b.fin_jour is not None and b.fin_stock_l is not None else None)
-    return cs.Bilan(deb, fin, 0.0, 0.0, None, None, None, {"statut": b.statut}, list(b.donnees_refusees or []), _am(b.mois))
+    return cs.Bilan(deb, fin, 0.0, 0.0, None, None, None, {"statut": b.statut},
+                   [{**x, "jour": date.fromisoformat(x["jour"])} for x in b.donnees_refusees or []], _am(b.mois),
+                   fige=b.bornes_figees, theo_fige=_f(b.conso_theorique_l))
 
 
 def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: bool = True) -> dict:
@@ -604,7 +711,10 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
     ref_gel = max(au, gel_de(mois))   # P1-5 : âge des tickets validés non clôturés, à la date de gel
     hist: dict[str, list] = {}
     for b in BilanTerrain.objects.filter(site_id__in=sites, bornes_figees=True).order_by("site_id", "debut_jour"):
-        hist.setdefault(b.site_id, []).append(_bilan_engine(b))
+        x = _bilan_engine(b)
+        if b.mois > prec and x.ferme:       # période ouverte à l'envoi, fermée par un calcul de ce mois-ci, pas encore envoyé : elle se referme
+            x = cs.Bilan(x.debut, None, 0.0, 0.0, None, None, None, {"statut": cs.PERIODE_OUVERTE}, x.refus, _am(prec))     # à chaque calcul
+        hist.setdefault(b.site_id, []).append(x)
     d0 = min([d.date_releve for d in dems.values()] + [x[0].debut.jour for x in hist.values() if x] or [j0])
     d0 = max(min(d0, j0), j - timedelta(days=360))   # calcul d'un seul site relevé après le 1er : ses flux depuis le 1er comptent aussi
     d1 = min(j + timedelta(days=cs.FENETRE_APRES_J), au)
@@ -620,9 +730,21 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         # § 15.3-3 / T23 : écart qualifié par le validateur dans EnerTrack → perte qualifiée, datée de la fin du bilan
         mvts.setdefault(sid, []).append((cs.Mouvement(fj, float(litres), cs.VOL if nat == "VOL" else cs.VIDANGE,
                                                       ref=f"qualification bilan {pk}"), f"BT{pk}", True))
-    th = _th(actifs, min(d0, date(a, m, 1)), min(d1, au - timedelta(days=1)))
-    cph = cph_mois_sites(th, actifs, min(d0, j0), d1, au)
+    # le moteur CPH choisit la source d'heures d'après la période lue : la même pour un site recalculé seul et pour le parc entier
+    d0_th = max(min(Dem.objects.aggregate(d=Min("date_releve"))["d"] or d0, d0), j - timedelta(days=360))
+    th = _th(actifs, min(d0_th, date(a, m, 1)), min(d1, au - timedelta(days=1)))
+    cph = cph_mois_sites(th, actifs, min(d0_th, j0), d1, au)
+    hier = au - timedelta(days=1)
+    periodes = {}
+    for s in actifs:
+        h = hist.get(s, [])
+        debut = (h[-1].fin or h[-1].debut).jour if h else borne_depart(dems[s]).jour
+        periodes[s] = [(x.debut.jour, min(cs.dernier_jour(*x.mois) + timedelta(days=cs.FENETRE_APRES_J), hier), x.fin.jour) for x in h if x.ferme] + [
+            (debut, min(d1, hier), d1)]
+    th_lu = th_par_bilan(th, periodes)
     caps = _capacites(actifs)
+    recu_au, attendus = jours_attendus(au)
+    fin_th = min(j, recu_au or au - timedelta(days=1))       # un bilan ouvert est contrôlé jusque-là (`etat_theorique`)
     deja = set()
     comptees: dict[str, dict[str, float]] = {}
     gelees: dict[str, list] = {}
@@ -659,7 +781,8 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
             else:
                 mo = marquer_declarees(mo, dem, jdem)
             mv.append(mo)
-        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}))
+        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), th_lu=th_lu.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}),
+                          attendus=attendus)
         livre = ctx.recu(j0, j)
         # A7 : site « sans GE et sans cuve » livré ; calculé seulement si la Base GE en vigueur confirme un GE
         ctx.sans_cuve = sans_cuve(dem) and not (livre > 0 and sid in base_ge)
@@ -684,6 +807,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
             # théorique du mois civil, même cascade que la projection (C6 : jamais 0 L/j quand ce taux vient d'être refusé)
             ce_ = cs.conso_estimee(j0, j, ctx, bilans, livre if ligne.get("zero_refuse") else 0.0)
             ligne["conso_theorique_mois_l"], ligne["conso_theorique_methode"] = cs._r(ce_["litres"]), ce_["libelle"]
+            ligne["theorique"] = cs.etat_theorique(bilans, ctx, j0, fin_th)
             ligne["mouvements"] = detail_mouvements(mv, min(j0, dem.date_releve) if prem else j0, max(d1, j))
             ligne["mouvements"] += [{"ref": m.ref, "jour": m.jour.isoformat(), "nature": m.nature, "litres": cs._r(-m.litres),
                                      "statut": f"régularisée : clôture de {m.jour:%m/%Y}"}
@@ -756,7 +880,7 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
                                                  "methode_estimation", "alertes", "verdicts", "commentaire_obligatoire",
                                                  "certification", "pertes_ids", "passage", "entrees_comptees", "livraisons_non_confirmees",
                                                  "livraison_non_confirmee", "corrections_livraisons", "mouvements", "demarrage",
-                                                 "conso_theorique_mois_l", "conso_theorique_methode", *DRAPEAUX)}
+                                                 "conso_theorique_mois_l", "conso_theorique_methode", "theorique", *DRAPEAUX)}
             obj.save()
 
 

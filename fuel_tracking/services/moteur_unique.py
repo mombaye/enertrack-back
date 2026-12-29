@@ -160,7 +160,9 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date) -> dict:
         elif theo is None and not v["conso_estimee"]:
             v["motif"] = "conso théorique absente sur tout ou partie de la période : écart non calculable"
         elif not ferme:
-            v["motif"] = "période ouverte : conso estimée, non certifiable, écart non mesurable"
+            # relevé de fin reçu, mais pas de conso théorique : la cause est celle du bilan, la période n'est plus ouverte
+            v["motif"] = (st == cs.NON_CALCULABLE and next((c["motif"] for c in cert if c and c["statut"] == st and c["motif"]), None)) or (
+                "période ouverte : conso estimée, non certifiable, écart non mesurable")
         # L'écart mesure le mois : une régularisation d'un mois déjà envoyé est dans la conso déclarée, jamais dans l'écart
         v["conso_comparee_l"] = conso
         if conso is not None:
