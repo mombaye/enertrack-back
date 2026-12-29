@@ -219,4 +219,8 @@ class ValidationAuditView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response({"audit": list(FuelValidationAudit.objects.values("ts", "utilisateur", "action", "objet", "avant", "apres")[:200])})
+        from fuel_tracking.services.controle_quotidien import ACTION_CALCUL, ACTION_CONTROLE
+
+        # les passages automatiques de chaque jour ont leur écran (« État du Fuel ») : ils ne chassent pas les décisions de cette liste
+        qs = FuelValidationAudit.objects.exclude(action__in=(ACTION_CALCUL, ACTION_CONTROLE))
+        return Response({"audit": list(qs.values("ts", "utilisateur", "action", "objet", "avant", "apres")[:200])})

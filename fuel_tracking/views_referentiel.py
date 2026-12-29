@@ -126,6 +126,17 @@ class ReferentielGeSiteStatutView(APIView):
         return Response(_site(s))
 
 
+class EtatFuelView(APIView):
+    """GET /api/fuel-tracking/etat/ — lot 2 (29/12/2026) : dernier calcul, synchronisations, ce qui bloque l'envoi à la Finance et points
+    ouverts du contrôle quotidien. Lecture seule ; nombre de destinataires seulement, jamais leurs adresses."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from fuel_tracking.services.controle_quotidien import etat
+
+        return Response(etat())
+
+
 class SourcesFuelView(APIView):
     """GET /api/fuel-tracking/sources/ — lot R6 (addendum PO-1 § 6) : sources et synchronisation du module Fuel, journal des
     imports (lignes rejetées, sites inconnus), mois de closing manquants et couverture ENOC (le closing reste la référence

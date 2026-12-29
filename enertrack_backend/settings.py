@@ -368,6 +368,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'fuel_tracking.relances_periodes_ouvertes',
         'schedule': crontab(hour=7, minute=17),
     },
+    'fuel-controle-quotidien': {
+        # lot 2 de l'audit du 29/12/2026 : contrôle du matin et alertes par mail, après le calcul (4 h 23, reprises comprises) et les relances
+        'task': 'fuel_tracking.controle_quotidien',
+        'schedule': crontab(hour=7, minute=43),
+    },
     'fuel-chaine-comptable-quotidienne': {
         # addendum v1.2.1 : bilans terrain et lignes Finance provisoires du premier mois non envoyé à la Finance
         'task': 'fuel_tracking.chaine_comptable_quotidienne',
@@ -605,6 +610,10 @@ FUEL_GEL_FINANCE_JOURS = int(os.getenv("FUEL_GEL_FINANCE_JOURS", "5"))
 FUEL_FINANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_FINANCE_DESTINATAIRES", "").split(",") if a.strip()]
 # Relances des périodes ouvertes (addendum v1.2.1 § 3.4). Vide = Fuel Managers et Energy Desk locaux actifs (e-mail du compte).
 FUEL_RELANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_RELANCE_DESTINATAIRES", "").split(",") if a.strip()]
+# Alertes du contrôle quotidien Fuel (lot 2, 29/12/2026) : pannes techniques aux adresses de l'IT ci-dessous ; données manquantes et blocages
+# de la clôture aux comptes Energy Desk local et Fuel Manager. « 0 » arrête les mails ; le contrôle et l'écran « État du Fuel » restent.
+FUEL_ALERTES_IT_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_ALERTES_IT_DESTINATAIRES", "").split(",") if a.strip()]
+FUEL_ALERTES_MAIL_ACTIF = os.getenv("FUEL_ALERTES_MAIL_ACTIF", "1").strip().lower() in ("1", "true", "yes", "on", "oui")
 # Pilotage ESCO : mail quotidien des tickets à chaque compte qui a un rôle ESCO ; « 0 » dans .env l'arrête sans toucher aux rôles
 ESCO_ALERTES_MAIL_ACTIF = os.getenv("ESCO_ALERTES_MAIL_ACTIF", "1").strip().lower() in ("1", "true", "yes", "on", "oui")
 # A8 : destinataires du rapport et des alertes du batch d'estimation grid (en plus des rôles ESCO NRJ Desk / Grid Manager)

@@ -19,7 +19,7 @@ et les tâches ne tournaient qu'en "mois courant" — d'où les 0 visibles dès
 le 1er du mois suivant sur le mois qui venait de se terminer.
 """
 import logging
-from datetime import date
+from datetime import date, datetime
 
 from celery import shared_task
 from django.utils import timezone
@@ -316,6 +316,7 @@ VERROU_CHAINE = "fuel_tracking:lock:chaine_comptable_quotidienne"      # un seul
 VERROU_CHAINE_S = 3600
 CHAINE_ATTENTE_S = 5 * 60
 REPRISE_S, REPRISES = 3600, 6      # source muette pendant le calcul de la nuit : nouvel essai chaque heure, 6 fois au plus
+REPRISES_ERREUR = 3                # calcul en échec : relancé 3 fois au plus, puis le contrôle de 7 h 43 alerte l'IT
 CHAINE_ESSAIS = 13           # 65 min d'attente : plus que le verrou, qui expire seul si le worker a été arrêté
 
 
@@ -334,7 +335,8 @@ def _calculer_chaine() -> dict:
         return {"statut": "indisponible", "mois": mois, "motif": str(e)}
     except Exception as e:
         logger.exception("[fuel_tracking] Échec du calcul de la chaîne comptable %s", mois)
-        return {"statut": "erreur", "mois": mois, "motif": f"calcul interrompu ({type(e).__name__}) : prévenir l'IT si cela se répète"}
+        return {"statut": "erreur", "mois": mois, "motif": f"calcul interrompu ({type(e).__name__}) : prévenir l'IT si cela se répète",
+                "reessayer": True, "reprises_max": REPRISES_ERREUR}
     manque = [str(x) for x in r.get("sources_non_lues") or []]
     if manque:
         logger.warning("[fuel_tracking] Chaîne comptable %s, sources non lues : %s", mois, " ; ".join(manque))
@@ -347,12 +349,32 @@ def _calculer_chaine() -> dict:
 def chaine_comptable_quotidienne(self, reprise: int = 0):
     """Addendum v1.2.1 : calcul provisoire des deux chaînes (bilans terrain, lignes Finance) du premier mois non envoyé à la
     Finance. Rien à faire tant que l'import de démarrage (S5) n'est pas fait. Un mois envoyé n'est jamais recalculé.
-    Source muette : les chiffres de la veille sont gardés et le calcul est repris une heure plus tard, sans attendre la nuit suivante."""
-    r = _calculer_chaine()
-    if r.get("reessayer") and reprise < REPRISES:
+    Source muette ou calcul en échec : les chiffres de la veille sont gardés et le calcul est repris une heure plus tard, sans attendre la
+    nuit suivante. Chaque passage laisse une trace, lue par le contrôle du matin et par « État du Fuel »."""
+    from fuel_tracking.services.controle_quotidien import noter_calcul
+
+    debut, r = timezone.now(), _calculer_chaine()
+    if r.get("reessayer") and reprise < r.get("reprises_max", REPRISES):
         chaine_comptable_quotidienne.apply_async(kwargs={"reprise": reprise + 1}, countdown=REPRISE_S)
         r["reprise_dans_s"] = REPRISE_S
+    if r.get("mois"):
+        noter_calcul(r, debut, reprise, r.get("reprise_dans_s"))
     return r
+
+
+@shared_task(bind=True, name="fuel_tracking.controle_quotidien", soft_time_limit=30 * 60, time_limit=40 * 60)
+@_exclusive("controle_quotidien", 45 * 60)
+def controle_quotidien(self):
+    """Lot 2 (29/12/2026) : contrôle du matin, alertes par mail (une par problème, puis une quand il est réglé), relance d'un calcul oublié."""
+    from fuel_tracking.services import controle_quotidien as CQ
+
+    try:
+        r = CQ.executer()
+    except Exception as e:  # noqa: BLE001 — « État du Fuel » dit alors que le contrôle est en retard
+        logger.error("[fuel_tracking] Échec du contrôle quotidien (%s)", type(e).__name__)
+        return {"statut": "erreur", "motif": type(e).__name__}
+    return {"statut": "ok", "mois": r["mois"], "problemes": len(r["problemes"]), "regles": len(r["regles"]), "duree_s": r["duree_s"],
+            "mails": {g: m["statut"] for g, m in r["mails"].items()}}
 
 
 @shared_task(bind=True, name="fuel_tracking.chaine_comptable_apres_import", soft_time_limit=50 * 60, time_limit=55 * 60, max_retries=CHAINE_ESSAIS)
@@ -385,6 +407,10 @@ def chaine_comptable_apres_import(self, batch_ids: list[int]):
         suivre("EN_COURS", debut=debut)
         r = _calculer_chaine()
         mois = r.get("mois") or mois
+        if r.get("mois"):
+            from fuel_tracking.services.controle_quotidien import noter_calcul
+
+            noter_calcul(r, datetime.fromisoformat(debut))
         statut = {"ok": "TERMINE", "sources_non_lues": "INCOMPLET"}.get(r["statut"], "ECHEC")       # incomplet : chiffres écrits sans une source
         suivre(statut, debut=debut, fin=timezone.now().isoformat(), motif=r.get("motif"))
         return r

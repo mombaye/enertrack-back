@@ -212,6 +212,9 @@ def synchros_en_retard() -> list[str]:
     return out
 
 
+ENVOI_TROP_TOT = "envoi possible à partir du"      # une date à attendre, pas un point à régler
+
+
 def envoi_autorise(mois: str, c=None) -> tuple[bool, list[str]]:
     """P1-7 : bouton « Envoyer à la Finance » actif seulement sur un mois terminé, après J+5, les 3 contrôles passés."""
     from fuel_tracking.services import chaine_comptable as CC
@@ -224,7 +227,7 @@ def envoi_autorise(mois: str, c=None) -> tuple[bool, list[str]]:
         return False, ["mois clôturé dans l'Excel et déjà reçu par la Finance"]
     gel = date_gel_finance(mois)
     if gel >= timezone.localdate():
-        motifs.append(f"envoi possible à partir du {gel + timedelta(days=1):%d/%m/%Y} (après J+{jours_gel()})")
+        motifs.append(f"{ENVOI_TROP_TOT} {gel + timedelta(days=1):%d/%m/%Y} (après J+{jours_gel()})")
     if CC.premier_mois() and mois >= CC.premier_mois():
         ok, motif = CC.mois_calculable(mois)
         if not ok:
