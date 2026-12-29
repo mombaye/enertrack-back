@@ -4,7 +4,8 @@
 * Plusieurs mois pleins consécutifs (§ 5.1) : addition des lignes Finance mensuelles, **sans aucun recalcul** ; un mois
   non envoyé est « PROVISOIRE » ; chaîne terrain = liste des bilans mesurés qui touchent la période, avec trois totaux.
 * Toute autre période [D1 ; D2] (§ 5.2) : bilan d'analyse, jamais certifié, jamais exporté, jamais enregistré.
-  Début = dernière borne terrain certifiée ≤ D1 (ou la borne de démarrage), reportée à D1 (« CERTIFIÉ REPORTÉ (n j) ») ;
+  Début = dernière borne terrain certifiée ≤ D1 (ou la borne de démarrage), reportée à D1 (« RELEVÉ REPORTÉ (n j) » : une période
+  d'analyse n'écrit jamais « certifié », A1) ;
   fin = recherche du § 3.1 avec J = D2 parmi les données postérieures à D1, reportée à D2 ; sans donnée : « ESTIMÉ », conso
   « estimée = théorique », écart non mesurable (P1-14). Relevé de départ après D1 : le bilan part de ce relevé (P1-12)."""
 from __future__ import annotations
@@ -25,7 +26,8 @@ def _cc():
 
 
 def type_periode(d1: date, d2: date) -> tuple[str, list[str]]:
-    """(type, mois couverts). Mois pleins = du 1er d'un mois au dernier jour d'un mois (T18 : 15/11 → 31/12 = analyse)."""
+    """(type, mois couverts). Mois pleins = du 1er d'un mois au dernier jour d'un mois (T18 : 15/11 → 31/12 = analyse). Des mois pleins
+    commencés avant le premier mois de la chaîne et finis dedans (novembre → décembre 2026) : analyse aussi, sur tous les écrans."""
     if d2 < d1:
         raise ValueError("début après la fin")
     plein = d1.day == 1 and (d2 + timedelta(days=1)).day == 1
@@ -35,6 +37,9 @@ def type_periode(d1: date, d2: date) -> tuple[str, list[str]]:
     while (a, m) <= (d2.year, d2.month):
         mois.append(f"{a}-{m:02d}")
         a, m = cs.mois_suivant(a, m)
+    pm = _cc().premier_mois() if len(mois) > 1 else None
+    if pm and mois[0] < pm <= mois[-1]:
+        return ANALYSE, []
     return (MOIS if len(mois) == 1 else MOIS_MULTIPLES), mois
 
 
@@ -147,7 +152,7 @@ def _reporter(borne: cs.Borne, cible: date, ctx: cs.Contexte, au: date, bilans=(
     if ce["litres"] is None:
         return {"valeur_l": None, "jours": (cible - borne.jour).days, "methode": 4, "zero_refuse": bool(ce.get("zero_refuse")),
                 "phrase": f"{borne.libelle} : conso {ce['libelle']}" if ce.get("zero_refuse") or ce.get("contredit") else f"{borne.libelle} : conso non estimable entre le {a:%d/%m} et le {b:%d/%m} (ni théorique, ni CPH du mois, ni "
-                          "taux d'un bilan certifié)"}
+                          "taux d'un bilan mesuré)"}
     e, p = ctx.entrees(a, b), ctx.pertes(a, b, au)
     v = borne.stock_l + sens * (e - p - ce["litres"])
     n = (cible - borne.jour).days
@@ -219,10 +224,12 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
     elif conso is None:
         motif = deb["phrase"] if deb["valeur_l"] is None else fin["phrase"]
     elif fin_b is None:
-        motif = "aucun relevé de fin : conso estimée = théorique, écart non mesurable"
+        motif = ("aucun relevé de fin : conso estimée, limitée au stock disponible (cuve vide probable), écart non mesurable"
+                 if fin.get("cuve_vide") else "aucun relevé de fin : conso estimée = théorique, écart non mesurable")
     elif theo["litres"] is None:
         motif = "conso théorique non estimable sur la période"
-    pref = "ESTIMÉ REPORTÉ" if dep.motif_non_certifiable else "CERTIFIÉ REPORTÉ"
+    base_lib = "ESTIMÉ" if dep.motif_non_certifiable else "RELEVÉ"
+    lib_deb = "ESTIMÉ — cuve vide probable" if deb.get("cuve_vide") else (f"{base_lib} REPORTÉ ({n} j)" if n else base_lib)
     depuis_ce = dep.jour > d1
     return {
         "statut": "ANALYSE" if conso is not None else cs.NON_CALCULABLE, "motif": motif, "conso_negative_l": cs._r(negative),
@@ -230,12 +237,11 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
         "releve_a_faire": bool(deb.get("cuve_vide") or fin.get("cuve_vide") or deb.get("zero_refuse") or fin.get("zero_refuse")), "reserves": reserves, "alertes": alertes,
         "livraison_non_confirmee": bool(nc) or bool(fin_b and not fin_b.confirmee),
         "debut": {"jour": d0.isoformat(), "stock_l": cs._r(deb["valeur_l"]), "borne": dep.libelle,
-                  "statut": CERTIFIE_REPORTE if n else cs.CERTIFIE, "confiance": cs.confiance(n), "depuis_releve": depuis_ce,
-                  "libelle": (f"{pref} ({n} j)" if n else ("ESTIMÉ" if dep.motif_non_certifiable else "CERTIFIÉ"))
-                             + (f" · départ au {d0:%d/%m}" if depuis_ce else ""), "phrase": deb["phrase"]},
+                  "statut": CERTIFIE_REPORTE if n else cs.CERTIFIE, "confiance": None if deb["valeur_l"] is None else cs.confiance(n), "depuis_releve": depuis_ce,
+                  "libelle": lib_deb + (f" · départ au {d0:%d/%m}" if depuis_ce else ""), "phrase": deb["phrase"]},
         "fin": {"jour": d2.isoformat(), "stock_l": cs._r(fin["valeur_l"]), "statut": st_fin,
                 "libelle": "ESTIMÉ — cuve vide probable" if fin.get("cuve_vide") else lib_fin,
-                "confiance": cs.confiance(n_fin, fin["methode"]), "source": cs.LIBELLE_SOURCE.get(fin_b.source, fin_b.source) if fin_b else None,
+                "confiance": None if fin["valeur_l"] is None else cs.confiance(n_fin, fin["methode"]), "source": cs.LIBELLE_SOURCE.get(fin_b.source, fin_b.source) if fin_b else None,
                 "ref": fin_b.ref if fin_b else None, "phrase": fin["phrase"],
                 "donnees_refusees": [{**x, "jour": x["jour"].isoformat()} for x in refus]},
         "entrees_l": cs._r(e), "pertes_l": cs._r(p), "conso_l": cs._r(conso),
@@ -335,7 +341,7 @@ def analyse(d1: date, d2: date, site_ids: set[str] | None = None, page: int = 1,
             "compteurs": {"sites": len(vals) + len(sc), "analyses": len(ordre) - len(nc), "non_calculables": len(nc), "sans_cuve": len(sc),
                           "estimes": sum(1 for v in vals.values() if v.get("conso_estimee")), "motifs": motifs},
             "totaux": MU.totaux(vals.values()), "page": page, "limite": limite, "total": len(ordre), "lignes": lignes,
-            "note": "Bilan d'analyse (§ 5.2) : jamais certifié, jamais envoyé à la Finance, jamais enregistré."}
+            "note": "Bilan d'analyse (§ 5.2) : sans certification, jamais envoyé à la Finance, jamais enregistré."}
 
 
 def periode(d1: date, d2: date, site_ids: set[str] | None = None, page: int = 1, limite: int = 50) -> dict:

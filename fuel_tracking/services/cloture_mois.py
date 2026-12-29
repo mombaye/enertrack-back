@@ -555,10 +555,17 @@ def fichier_mois(mois: str) -> tuple[str, bytes]:
 
 
 COLONNES_ANALYSE = (("site_id", "Site"), ("site_name", "Nom"), ("region", "Région"), ("debut_l", "Stock au début (L)"), ("debut_statut", "Statut du début"),
+                    ("debut_confiance", "Confiance du début"),
                     ("livraisons_l", "Livraisons (L)"), ("rajouts_l", "Rajouts (L)"), ("retraits_l", "Retraits (L)"), ("vols_l", "Vols qualifiés (L)"),
                     ("vidanges_l", "Vidanges qualifiées (L)"), ("conso_l", "Conso de la période (L)"), ("fin_l", "Stock à la fin (L)"),
-                    ("fin_statut", "Statut de la fin"), ("conso_theorique_l", "Conso théorique (L)"), ("ecart_l", "Écart (L)"),
+                    ("fin_statut", "Statut de la fin"), ("fin_confiance", "Confiance de la fin"), ("conso_theorique_l", "Conso théorique (L)"), ("ecart_l", "Écart (L)"),
                     ("ecart_libelle", "Lecture de l'écart"), ("motif", "Motif"))
+
+
+def _confiance(borne: dict) -> str | None:
+    """« haute », « très faible »… comme à l'écran ; un stock n.d. n'a pas de niveau de confiance."""
+    c = borne.get("confiance")
+    return None if borne.get("stock_l") is None or not c else CONFIANCES.get(c, c)
 
 
 def fichier_periode(d0: date, d1: date) -> tuple[str, bytes]:
@@ -571,14 +578,15 @@ def fichier_periode(d0: date, d1: date) -> tuple[str, bytes]:
     lignes = []
     for s, v in sorted(r["sites"].items()):
         deb, fin = v.get("debut") or {}, v.get("fin") or {}
-        x = {**v, "site_id": s, "debut_l": deb.get("stock_l"), "debut_statut": deb.get("libelle"), "fin_l": fin.get("stock_l"), "fin_statut": fin.get("libelle")}
+        x = {**v, "site_id": s, "debut_l": deb.get("stock_l"), "debut_statut": deb.get("libelle"), "fin_l": fin.get("stock_l"), "fin_statut": fin.get("libelle"),
+             "debut_confiance": _confiance(deb), "fin_confiance": _confiance(fin)}
         lignes.append([_sur(x.get(k)) for k, _ in COLONNES_ANALYSE])
     wb, entete = _classeur()
     ws = wb.active
     ws.title = "Analyse par site"
     _feuille(ws, entete, [lib for _, lib in COLONNES_ANALYSE], lignes)
     n = wb.create_sheet("À lire")
-    n.append([f"Période du {d0:%d/%m/%Y} au {d1:%d/%m/%Y} : bilans d'analyse, jamais certifiés, jamais envoyés à la Finance."])
+    n.append([f"Période du {d0:%d/%m/%Y} au {d1:%d/%m/%Y} : bilans d'analyse, sans certification, jamais envoyés à la Finance."])
     n.append(["L'export Finance se fait sur un mois entier."])
     return f"analyse_carburant_{d0}_{d1}.xlsx", _octets(wb)
 

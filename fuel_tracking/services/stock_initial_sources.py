@@ -1051,6 +1051,30 @@ def _guard_readings(pairs, fetch: bool = True):
     return vals, err
 
 
+GUARD_RELECTURE_J = 7   # jours récents : un gardien peut saisir son relevé après la première lecture
+
+
+def relire_gardiens_vides(sites, au: date | None = None, jours: int = GUARD_RELECTURE_J) -> str | None:
+    """Relit dans ENOC (find seulement) les relevés de gardien des derniers jours gardés en cache « aucun relevé » : lus trop tôt, ils
+    resteraient vides 24 h et le calcul de la nuit ne verrait pas une saisie de l'après-midi. Appelée avant le calcul du mois et l'audit,
+    pas par les écrans. ENOC muet : le cache est gardé et le message rendu."""
+    from django.utils import timezone
+
+    au = au or timezone.localdate()
+    vus, _ = _cached(PREFIX_GUARD, {(s, au - timedelta(days=i)) for s in sites for i in range(jours)})
+    vides = sorted(k for k, v in vus.items() if not v or v.get("_err"))          # vides, ou marqués par une panne d'ENOC
+    for i in range(0, len(vides), FETCH_CHUNK):
+        lot = set(vides[i:i + FETCH_CHUNK])
+        out, err = _fetch_guard(lot)
+        if err:
+            return err
+        try:
+            cache.set_many({_pkey(PREFIX_GUARD, *pr): out.get(pr) or {} for pr in lot if out.get(pr) or vus[pr]}, PAIR_TTL_OK)
+        except Exception:  # noqa: BLE001 — cache indisponible : la lecture suivante relira ENOC
+            return None
+    return None
+
+
 def row_pairs(rows, lines: dict | None = None) -> set:
     """(site, jour) aux Date de Relevé Initiale ET Finale de la ligne du fichier de chaque site (valeurs gardien / FMS lues à ces
     deux dates) ; à défaut, dates du bilan. Mois sans fichier de clôture : + les jours de la fenêtre du stock final automatique."""
@@ -2000,7 +2024,8 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
     t_m = round(t_j * jm, 3) if t_j is not None else None
     delta = round(t_m - est, 3) if t_m is not None and est is not None else None
     delta_motif = None if delta is not None else " ; ".join(x for x in (
-        t_m is None and f"target n.d. ({motif})", est is None and f"estimation du mois n.d. ({am.get('conso_moyenne_motif') or am.get('delta_motif') or 'n.d.'})") if x)
+        t_m is None and f"target n.d. ({motif})", est is None and "estimation du mois n.d. ("
+        + str(am.get("estimation_mois_motif") or am.get("conso_moyenne_motif") or am.get("delta_motif") or "n.d.") + ")") if x)
     var = (r.get("analyse_variation") or {}).get("variation_l")
     s_code, mini, pct = seuil_target(seuil)
     tol = round(max(mini, pct * abs(t_m)), 3) if t_m is not None else None
@@ -2908,7 +2933,7 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
         seulement si les deux stocks retenus existent, que les mouvements ENOC ont été lus et que le volé / vidangé du fichier de
         clôture est renseigné (même règle que la synthèse) ; volé / vidangé : RAV_PERTES_CALCUL (fichier de clôture) ;
         négative conservée ;
-      - delta_l = conso théorique retenue − variation de stock ;
+      - delta_l = conso théorique retenue − variation de stock (moteur unique : conso du mois hors régularisations d'un mois déjà envoyé) ;
       - grande_difference : « Oui » si |DELTA| > 100 L, « Non » sinon ;
       - alerte : « Conforme » si |DELTA| ≤ tolérance, « En écart » sinon (à instruire) ; tolérance = seuil choisi à l'écran
         (`seuil`, voir SEUILS_ALERTE), par défaut max(50 L ; 5 % × conso théorique).
@@ -2923,6 +2948,7 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     jmin, jmax = interval_bounds()
     mu = r.get("moteur")
     if mu is not None:   # moteur unique (P1-11) : conso du bilan, jamais recalculée ici
+        cmp_ = f(mu.get("conso_comparee_l"))
         var, var_motif = f(mu.get("conso_l")), None if mu.get("conso_l") is not None else (mu.get("motif") or "conso non calculable")
     elif ini is None or fin is None:
         var, var_motif = None, " et ".join(m for m, v in (("stock initial retenu n.d.", ini), ("stock final retenu n.d.", fin)) if v is None)
@@ -2948,7 +2974,8 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     elif mu is not None and not mu.get("mesurable"):   # P1-14 : fin estimée → rien n'est mesuré
         delta, grand, motif = None, None, "écart non mesurable : " + (mu.get("motif") or "fin de période estimée")
     else:
-        delta = round(theo - var, 3)
+        base = cmp_ if mu is not None and cmp_ is not None else var
+        delta = round(theo - base, 3)
         grand, motif = ("Oui" if abs(delta) > SEUIL_GRANDE_DIFFERENCE_L else "Non"), None
         ok = abs(delta) <= tol
         alerte = ALERTE_CONFORME if ok else ALERTE_ECART
@@ -2957,16 +2984,32 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
         # Détail en langage clair (décision du 26/11/2026) : ce qui s'est passé, la tolérance, quoi vérifier
         tol_txt = f"tolérance {_l0(tol)}" + ("" if not pct or tol == mini else f" = {pct * 100:g} % de la conso théorique")
         if ok:
-            alerte_detail = (f"Écart de {_l0(abs(delta))} entre le stock consommé ({_l0(var)}) et la conso théorique du GE "
+            alerte_detail = (f"Écart de {_l0(abs(delta))} entre le stock consommé ({_l0(base)}) et la conso théorique du GE "
                              f"({_l0(theo)}) : dans la {tol_txt}. Rien à faire.")
         elif delta < 0:
-            alerte_detail = (f"Le stock a baissé de {_l0(var)} alors que le GE aurait dû consommer {_l0(theo)} : "
+            alerte_detail = (f"Le stock a baissé de {_l0(base)} alors que le GE aurait dû consommer {_l0(theo)} : "
                              f"{_l0(abs(delta))} de trop ({tol_txt}). À vérifier sur site : vol, stock relevé faux "
                              "ou mouvement mal saisi dans ENOC.")
         else:
-            alerte_detail = (f"Le stock a baissé de {_l0(var)} alors que le GE aurait dû consommer {_l0(theo)} : "
+            alerte_detail = (f"Le stock a baissé de {_l0(base)} alors que le GE aurait dû consommer {_l0(theo)} : "
                              f"{_l0(abs(delta))} de moins que prévu ({tol_txt}). À vérifier sur site : stock relevé faux, "
                              "mouvement mal saisi dans ENOC, ou site qui fonctionne anormalement.")
+        if mu is not None and mu.get("type") in ("MOIS", "MOIS_MULTIPLES"):
+            from fuel_tracking.services.moteur_unique import motif_bilan
+
+            bt = motif_bilan(mu)
+            if ok and bt:                              # § 15.3 : le bilan terrain décide, pas la seule part du mois
+                alerte, alerte_motif = ALERTE_ECART, bt
+                alerte_detail = f"Écart du mois de {_l0(abs(delta))}, dans la {tol_txt}, mais {bt}."
+            elif not ok and mu.get("certifie"):
+                alerte_detail = (f"Écart du mois de {_l0(abs(delta))} ({tol_txt}), déjà traité : bilan terrain « "
+                                 f"{mu.get('certification_libelle') or 'certifié'} ». Rien à qualifier.")
+            elif ok and (mu.get("certification") and not mu.get("certifie") and not mu.get("non_certifiable")):
+                from fuel_tracking.services.moteur_unique import motif_non_certifie      # dans le seuil, mais pas encore certifié
+
+                alerte_detail = alerte_detail.replace("Rien à faire.", f"Pas certifié : {motif_non_certifie(mu)}.")
+        if mu is not None and abs(base - var) > 0.5:
+            alerte_detail += f" La régularisation d'un mois déjà envoyé ({_l0(var - base)}) n'est pas dans cet écart."
     non_cert = (mu or {}).get("non_certifiable")
     if non_cert and delta is not None:     # A2 : écart donné pour information, ni « dans le seuil » ni « hors seuil »
         alerte, alerte_motif = None, f"non certifiable : {non_cert}"

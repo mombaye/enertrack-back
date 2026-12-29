@@ -114,6 +114,7 @@ BLOCAGE_LABELS = {
     "CPH_PARTIEL": ("cph", "CPH incomplet sur la période du relevé"),
     "OBSERVATION_ABSENTE": ("rapprochement", "Aucun relevé de stock sur la période"),
     "OBSERVATION_INCOMPLETE": ("rapprochement", "Relevé de stock incomplet ou non validé"),
+    "NON_CERTIFIABLE": ("rapprochement", "Écart calculé mais non certifiable : borne ou livraison estimée"),
     "LIVRAISONS_ENOC": ("rapprochement", "Livraisons ENOC à contrôler"),
     "HORS_PERIMETRE_GE": ("cph", "Site sans GE confirmé par Snowflake : hors calcul carburant"),
 }
@@ -160,6 +161,8 @@ def _blocage_code(r: dict) -> str | None:
     if rec is None:
         return "OBSERVATION_ABSENTE"
     if rec["statut"] == E.R_DONNEES_INCOMPLETES:
+        if rec.get("certification_unique_calculee"):
+            return "NON_CERTIFIABLE"
         if rec.get("livraisons_statut") == E.LIVRAISONS_ENOC_A_CONTROLER:
             return "LIVRAISONS_ENOC"
         return "OBSERVATION_INCOMPLETE"
@@ -498,7 +501,8 @@ def _synthesis(all_rows: list[dict]) -> dict:
         "cph_calcules": count(lambda r: r["cph_days"] > 0),
         "conso_theorique_complete": count(lambda r: r["cph_status"] == E.CPH_COMPLET),
         "cph_non_calcule": count(lambda r: r["cph_status"] == E.CPH_NON_CALCULE_PERIODE),
-        "rapprochements_calcules": count(lambda r: r["rapprochement_statut"] in (E.R_CERTIFIE, E.R_NON_CERTIFIE)),
+        "rapprochements_calcules": count(lambda r: r["statut_rapprochement_calcul"] == E.SR_CALCULE),
+        "non_certifiables": count(lambda r: bool((r["rapprochement"] or {}).get("certification_unique_calculee")) and r["rapprochement_statut"] == E.R_DONNEES_INCOMPLETES),
         # règle unique du module Fuel (lot R1) : Certifié / Non certifié ; ancien verdict CPH publié à côté pendant un mois
         "certifies": count(lambda r: r["rapprochement_statut"] == E.R_CERTIFIE),
         "non_certifies": count(lambda r: r["rapprochement_statut"] == E.R_NON_CERTIFIE),
@@ -647,6 +651,12 @@ class CphPeriodView(APIView):
         except ValueError as e:
             return Response({"detail": str(e)}, status=400)
         synthesis = _synthesis(rows)
+        from fuel_tracking.services.certification_terrain import compteur_du_mois
+
+        filtre = [r["site_id"] for r in rows] if request.query_params.get("country") or request.query_params.get("zone") else None
+        synthesis["certification_unique"] = compteur_du_mois(start, end, filtre)     # T21 : même nombre de sites certifiés partout, même filtre
+        # Période libre à partir de décembre 2026 : l'écran dit « dans / hors seuil », jamais « certifié »
+        synthesis["analyse"] = _periode_analyse(start, end)
         # Lot R2 (17/12/2026) : « N calculés sur M sites avec GE du référentiel » — le calcul CPH exige les heures de
         # marche Snowflake, il reste donc sur les sites que Snowflake suit ; l'écart avec le référentiel est affiché.
         from fuel_tracking.services.perimetre_ge import bloc as _bloc_ge
@@ -751,7 +761,20 @@ FORMULA = ("charge = P_GE / (kVA × 0,8) ; CPH = a·charge² + b·charge + c ; c
            "conso_stock = initial + livraisons + rajouts − retraits − vols − vidanges − final ; écart = conso_stock − conso_théorique")
 
 
-def _csv_rows(rows: list[dict], only_anomalies: bool):
+HORS_CERTIFICATION = {"CERTIFIE": "ECART_DANS_SEUIL", "NON_CERTIFIE": "ECART_HORS_SEUIL"}
+
+
+def _periode_analyse(start, end) -> bool:
+    """À partir de décembre 2026, seul un mois entier lit les bilans terrain (`cph_conso_retenue`) : toute autre période est dite dans ou
+    hors seuil, jamais « certifiée » (écran et export)."""
+    from fuel_tracking.services import cph_conso_retenue as CR
+    from fuel_tracking.services import moteur_unique as MU
+
+    return MU.concerne(end) and not CR.mois_entier(start, end)
+
+
+def _csv_rows(rows: list[dict], only_anomalies: bool, analyse: bool = False):
+    statut = lambda s: HORS_CERTIFICATION.get(s, s) if analyse else s  # noqa: E731
     for r in rows:
         if not _ge(r):
             if not only_anomalies:
@@ -788,12 +811,12 @@ def _csv_rows(rows: list[dict], only_anomalies: bool):
                 "oui" if d["extrapolated"] else "non", d["status"], d["motif_code"] or "", " ; ".join(d["motifs"]),
                 _f(r["conso_theorique_l"]), r["cph_status"], motif_site.get("code") or "",
                 _f(cmp_["conso_mesuree_l"]), cmp_["jours_communs"], _f(cmp_["ecart_l"]), _f(cmp_["ecart_pct"], 2),
-                cmp_["statut"], cmp_["motif"],
+                statut(cmp_["statut"]), cmp_["motif"],
                 _f(sfc["energie_ge_kwh"], 1), _f(sfc["estimee_l_kwh"]), _f(sfc["mesuree_l_kwh"]), " ; ".join(sfc["alertes"]),
                 _f(rec.get("stock_initial_l")), _f(rec.get("livraisons_l")), _f(rec.get("rajouts_l")),
                 _f(rec.get("retraits_l")), _f(rec.get("vols_l")), _f(rec.get("vidanges_l")), _f(rec.get("stock_final_l")),
                 rec.get("livraisons_statut", ""), _f(rec.get("conso_stock_l")), _f(rec.get("ecart_l")),
-                _f(rec.get("ecart_pct"), 2), r["rapprochement_statut"],
+                _f(rec.get("ecart_pct"), 2), statut(r["rapprochement_statut"]),
                 " ; ".join(rec.get("motifs", [])) or ("aucune observation de stock sur la période" if not rec else ""),
                 *_power_columns(r, d, ac),
                 FORMULA, E.RULE_VERSION,
@@ -855,7 +878,7 @@ class _CphExportView(APIView):
         response.write("﻿")
         writer = csv.writer(response, delimiter=";")
         writer.writerow(EXPORT_HEADER)
-        for line in _csv_rows(rows, self.only_anomalies):
+        for line in _csv_rows(rows, self.only_anomalies, _periode_analyse(start, end)):
             writer.writerow(["" if v is None else v for v in line])
         return response
 

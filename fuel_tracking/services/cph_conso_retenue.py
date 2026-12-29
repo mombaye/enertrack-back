@@ -21,6 +21,7 @@ SOURCE_RETENUE = "CONSO_RETENUE"
 SOURCE_STOCK_CPH = "STOCK_CPH"
 LIBELLES = {SOURCE_RETENUE: "conso retenue de Suivis Consommations (mois entier)",
             SOURCE_STOCK_CPH: "bilan de stock du Contrôle CPH (période libre)"}
+REGLE_UNIQUE = "bilans terrain, de relevé réel à relevé réel (règle unique § 15.3, même statut que Suivi Conso Fuel)"
 
 
 def mois_entier(start: date, end: date) -> bool:
@@ -44,13 +45,18 @@ def retenues(start: date, end: date) -> dict[str, dict]:
             continue
         av = r.get("analyse_variation") or {}
         rv = r.get("ravitaillement") or {}
-        out[sid] = {"retenue_l": av.get("variation_l"), "motif": av.get("variation_motif"),
+        # moteur unique : conso du mois hors régularisations d'un mois déjà envoyé (la même base que l'écart de Suivi Conso)
+        cmp_ = (r.get("moteur") or {}).get("conso_comparee_l")
+        out[sid] = {"retenue_l": av.get("variation_l") if cmp_ is None else cmp_, "motif": av.get("variation_motif"),
                     "stock_initial_l": (r.get("stock_initial_sources") or {}).get("retenue_l"),
                     "stock_final_l": (r.get("stock_final_sources") or {}).get("retenue_l"),
                     "livraisons_l": None if rv.get("source") != "ENOC" else (rv.get("eydon_l") or 0) + (rv.get("carte_total_l") or 0),
                     "rajouts_l": rv.get("ajout_l"), "retraits_l": rv.get("retrait_l"),
                     "vols_l": rv.get("vole_retenu_l"), "vidanges_l": rv.get("vidange_retenu_l"),
-                    "enoc": rv.get("source") == "ENOC"}
+                    "enoc": rv.get("source") == "ENOC",
+                    # à partir de décembre 2026 : statut des bilans terrain ; avant : règle du lot R1, inchangée
+                    "certification_unique": av.get("certification") if r.get("moteur") else None,
+                    "estimee": bool((r.get("moteur") or {}).get("conso_estimee"))}
     return out
 
 
@@ -77,6 +83,18 @@ def rapprochement(row: dict, v: dict | None, start: date, end: date) -> dict:
         return {**rec, "statut": E.R_DONNEES_INCOMPLETES, "motifs": [f"conso retenue n.d. : {motif}"]}
     ecart = retenue - th
     pct = (Decimal("100") * ecart / th) if th != 0 else None
+    cu = v.get("certification_unique")
+    if cu is not None:
+        rec["certification"] = cu
+        if v.get("estimee"):                      # P1-14 : conso = théorique, rien n'est mesuré
+            return {**rec, "stock_final_l": None, "statut": E.R_DONNEES_INCOMPLETES,
+                    "motifs": [f"aucun relevé de fin : conso estimée ({float(retenue):.0f} L), écart non mesurable"]}
+        statut = {CERTIFIE: E.R_CERTIFIE, "NON_CERTIFIE": E.R_NON_CERTIFIE}.get(cu.get("statut"), E.R_DONNEES_INCOMPLETES)
+        motifs = [] if statut == E.R_CERTIFIE else [f"{cu.get('libelle') or 'non certifiable'} : {cu.get('motif') or 'voir les bilans terrain'}"]
+        if pct is None:
+            motifs = [*motifs, "conso théorique = 0 L : écart % non calculable"]
+        return {**rec, "conso_stock_l": retenue, "ecart_l": ecart, "ecart_pct": pct, "statut_ancien": None, "statut": statut, "motifs": motifs,
+                "certification_unique_calculee": True}
     cert = certifier(th, retenue, jour=end)
     return {**rec, "conso_stock_l": retenue, "ecart_l": ecart, "ecart_pct": pct, "certification": cert, "statut_ancien": None,
             "statut": E.R_CERTIFIE if cert["statut"] == CERTIFIE else E.R_NON_CERTIFIE,
@@ -105,4 +123,5 @@ def appliquer(rows: list[dict], start: date, end: date, valeurs: dict[str, dict]
         r["rapprochement"], r["reconciliations"] = rec, [rec]
         r["rapprochement_statut"] = rec["statut"]
         r["statut_rapprochement_calcul"] = E.rapprochement_calc_status(rec)
-    return {"source": SOURCE_RETENUE, "libelle": LIBELLES[SOURCE_RETENUE], "motif": None}
+    unique = any((v or {}).get("certification_unique") for v in valeurs.values())
+    return {"source": SOURCE_RETENUE, "libelle": LIBELLES[SOURCE_RETENUE] + (f" ; certification : {REGLE_UNIQUE}" if unique else ""), "motif": None}

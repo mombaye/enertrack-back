@@ -523,7 +523,7 @@ def table_kpis(rows: list[dict], d_from: date, d_to: date, ref_sites: tuple[int,
         s_mu = "Chaînes de stock (moteur unique : §§ 3 et 4 pour un mois entier, § 5.2 pour une autre période)"
         n_nc = len(rows) - n_c
         D.update(
-            stock_initial_l=(s_mu, "Somme des stocks de départ. Mois entier : stock figé du mois précédent. Autre période : dernier relevé certifié, reporté à la date de début.", [("Sites renseignés", n_ini), ("Total (L)", s_ini)]),
+            stock_initial_l=(s_mu, "Somme des stocks de départ. Mois entier : stock figé du mois précédent. Autre période : dernier relevé réel, reporté à la date de début.", [("Sites renseignés", n_ini), ("Total (L)", s_ini)]),
             stock_final_l=(s_mu, "Somme des stocks à la date de fin : relevé, relevé reporté ou stock projeté.", [("Sites renseignés", n_fin), ("Total (L)", s_fin)]),
             conso_releves_l=(s_mu, "Stock de départ + entrées − pertes qualifiées − stock de fin, site par site.",
                              [("Sites calculés", n_c), ("dont conso estimée (sans relevé de fin)", sum(1 for r in rows if (r.get("moteur") or {}).get("conso_estimee"))),
@@ -676,8 +676,11 @@ def analyse_synthese(rows: list[dict]) -> dict:
 
     def bloc(items):
         (t, nt), (v, nv), (d, nd) = somme(items, "conso_theorique_retenue_l"), somme(items, "variation_l"), somme(items, "delta_l")
+        # régularisations d'un mois déjà envoyé : dans la variation, jamais dans l'écart ; données à part pour que la ligne se relise
+        reg = sum(float(a["variation_l"]) - (float(a["conso_theorique_retenue_l"]) - float(a["delta_l"])) for a in items
+                  if all(a.get(k) is not None for k in ("variation_l", "conso_theorique_retenue_l", "delta_l"))) if mu_type else 0.0
         return {"sites": len(items), "conso_theorique_l": t, "sites_theorique": nt, "variation_l": v, "sites_variation": nv,
-                "delta_l": d, "sites_delta": nd}
+                "delta_l": d, "sites_delta": nd, "regularisation_l": round(reg, 1)}
 
     parts = {k: [] for k, _ in ANALYSE_GROUPES}
     boostes = [r for r in rows if r.get("boost")]
@@ -735,13 +738,23 @@ def analyse_synthese(rows: list[dict]) -> dict:
     if mu_type:          # P1-14 : une fin estimée ne mesure rien (conso = théorique), le site n'entre dans aucun ratio ni écart
         deux, lib_meme = [a for a in deux if a.get("delta_l") is not None], "Même périmètre : sites dont l'écart est mesurable (relevé réel de fin)"
     meme = {"libelle": lib_meme, **bloc(deux)}
+    if mu_type and deux:     # conso du mois hors régularisations d'un mois déjà envoyé, la même base que l'écart
+        meme["variation_l"] = round(meme["conso_theorique_l"] - meme["delta_l"], 1)
+    # moteur unique : conso des sites sans écart mesurable, séparée entre estimée (pas de relevé de fin) et mesurée (écart non calculable)
+    hors_ecart = None
+    if mu_type:
+        sans = [r for r in rows_ge if (a := r.get("analyse_variation") or {}).get("delta_l") is None and a.get("variation_l") is not None
+                and groupe(a) != "sans_theorique"]
+        est = [r for r in sans if (r.get("moteur") or {}).get("conso_estimee")]
+        s_ = lambda xs: round(sum(float(r["analyse_variation"]["variation_l"]) for r in xs), 1)  # noqa: E731
+        hors_ecart = {"estimee_l": s_(est), "sites_estimes": len(est), "mesuree_l": round(s_(sans) - s_(est), 1), "sites_mesures": len(sans) - len(est)}
     meme["variation_pct_theorique"] = (round(100 * meme["variation_l"] / meme["conso_theorique_l"], 1)
                                        if deux and meme["conso_theorique_l"] else None)
     from fuel_tracking.services.conso_estimee import synthese as _estimee
 
     return {"groupes": out, "par_type": par_type, "conso_estimee": _estimee(rows), "total": {"libelle": "Tous les sites du tableau (hors sites boostés)" if boostes else "Tous les sites du tableau", **bloc(tous)},
-            "sites_boostes": sites_boostes, "meme_perimetre": meme,
-            "comparaison": comparaison_significative(tous)}
+            "sites_boostes": sites_boostes, "meme_perimetre": meme, "hors_ecart": hors_ecart,
+            "comparaison": comparaison_significative([{**a, "variation_l": a["conso_theorique_retenue_l"] - a["delta_l"]} for a in deux] if mu_type else tous)}
 
 
 def comparaison_significative(items: list[dict]) -> dict:

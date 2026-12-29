@@ -20,16 +20,20 @@ REFUSE, RECENT, ANCIEN, SANS_REF, PONCTION, COMPTEUR, FUTUR, MUET, NON_INTEGRE =
     "TICKET_REFUSE", "VALIDE_RECENT", "VALIDE_ANCIEN", "SANS_NUMERO", "PONCTION_SANS_RETRAIT", "COMPTEUR_SUSPECT", "DATE_FUTURE",
     "SANS_DONNEE", "NON_INTEGRE")
 CONTREDIT = "ZERO_LITRE_AVEC_CM"
+SANS_MOIS = "PERTE_SANS_MOIS"
+APRES_CLOTURE = "LIVRAISON_APRES_CLOTURE"
 NEGATIF, RELEVE, HORS_GE = "CONSO_NEGATIVE", "RELEVE_A_FAIRE", "LIVRAISON_SANS_GE"
 TYPES = {
     NEGATIF: "Stock ou conso négatif : à corriger, envoi bloqué",
     RELEVE: "Relevé à faire : cuve vide probable ou conso non estimable",
     HORS_GE: "Livraison sur un site sans GE ni cuve (S5)",
     REFUSE: "Ticket refusé comme borne (la quantité reste une entrée)",
-    RECENT: "Validé non clôturé, compté, livraison non confirmée",
+    RECENT: "Validé non clôturé ou terminé sans quantité : compté, livraison non confirmée",
     ANCIEN: "Validé non clôturé depuis trop longtemps, non compté",
     NON_INTEGRE: "Ticket terminé mais non compté",
     SANS_REF: "Mouvement sans numéro ENOC, non compté",
+    SANS_MOIS: "Vol, vidange ou écart de stock sans mois concerné, non compté",
+    APRES_CLOTURE: "Livraison de novembre clôturée dans ENOC après le gel : peut manquer aux chiffres reçus par la Finance",
     PONCTION: "Ponction ajoutée sans retrait sur un site source",
     COMPTEUR: "Compteur horaire suspect",
     CONTREDIT: "0 L saisi avec une hauteur de cuve en cm",
@@ -41,7 +45,7 @@ COLONNES = (("type_libelle", "Anomalie"), ("site_id", "Site"), ("site_name", "No
             ("apres_l", "Niveau après (L)"), ("valeur", "Autre valeur"), ("motif", "Motif"))
 PONCTION_JOURS = 7          # retrait cherché à ± 7 jours sur le site source
 COMPTEUR_SITES_MIN = 3      # même valeur relevée sur au moins 3 sites
-CACHE = "fuel-controle-enoc-v3:"
+CACHE = "fuel-controle-enoc-v6:"
 
 
 def _cc():
@@ -74,7 +78,40 @@ def _gardiens_futurs(sites: set[str], apres: date) -> list[dict]:
     return out
 
 
-def _compteurs(sites: set[str], d0: date, d1: date, tickets, contredits: list | None = None) -> list[tuple]:
+def _apres_cloture(mois: str, dems: dict, tickets: list) -> list[dict]:
+    """T34 : premier mois de la chaîne seulement. Livraison du mois clôturé dans l'Excel, faite avant le relevé de départ et clôturée dans
+    ENOC après le gel de ce mois (ou après l'import de la clôture, s'il est plus ancien) : le stock de départ en tient déjà compte, mais
+    ses litres peuvent manquer aux livraisons et à la conso reçues par la Finance (à vérifier : l'Excel peut déjà l'avoir comptée).
+    Signalée, jamais ajoutée au calcul. Une livraison faite après le relevé de départ est déjà dans les mouvements du mois."""
+    from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
+
+    CC = _cc()
+    dem = CC.mois_demarrage()
+    if not dem or not dems or CC._mois(*cs.mois_precedent(*CC._am(mois))) != dem:
+        return []
+    # l'Excel a pu être arrêté avant son import ici : la plus ancienne des deux dates
+    fin_gel = timezone.make_aware(datetime.combine(CC.gel_de(dem) + timedelta(days=1), datetime.min.time()))
+    import_le = min([fin_gel, *(d.importe_le for d in dems.values())])
+    clos = {ref: q for ref, q in EQ.objects.filter(closed_at__gt=import_le).exclude(enoc_reference__isnull=True)
+            .values_list("enoc_reference", "closed_at")}
+    out = []
+    for site, brut, t in tickets:
+        if t.ref not in clos or t.statut != "TERMINEE" or t.type not in ("LIVRAISON", "RAJOUT"):
+            continue
+        jr = t.realise_le
+        q = t.realise_l if t.realise_l is not None else t.approuve_l
+        if jr is None or not q or f"{jr:%Y-%m}" != dem or jr > dems[site].date_releve:
+            continue
+        out.append({"site": site, "jour": jr, "ref": t.ref, "tech": brut["technician_name"], "q": q,
+                    "nature": "Carte Total" if brut["type_family"] == "TOTAL_CARD" else "Livraison" if t.type == "LIVRAISON" else "Ponction, ajout",
+                    "motif": f"clôturée dans ENOC le {CC._jour(clos[t.ref]):%d/%m/%Y}, après le gel de novembre : le stock n'est pas touché "
+                             f"(relevé de départ du {dems[site].date_releve:%d/%m/%Y}). À vérifier : ces litres peuvent manquer aux livraisons de "
+                             "novembre (clôture : " + ("livraisons du site n.d.)" if dems[site].livraisons_mois_l is None else
+                                                       f"{cs._fmt(float(dems[site].livraisons_mois_l))} livrés sur ce site)")})
+    return out
+
+
+def _compteurs(sites: set[str], d0: date, d1: date, tickets, contredits: list | None = None, avert: list | None = None) -> list[tuple]:
     """(site, jour, valeur, référence, technicien) de chaque compteur horaire saisi dans la période. `contredits` reçoit les relevés
     de gardien à 0 L avec une hauteur en cm (site, jour, cm), lus en même temps."""
     from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
@@ -95,9 +132,12 @@ def _compteurs(sites: set[str], d0: date, d1: date, tickets, contredits: list | 
         if r.get("compteur") is not None:
             out.append((s, j, float(r["compteur"]), r.get("ref"), None))
     try:
-        guards, _e = SI._guard_readings({(s, j) for s in sites for j in CC._jours(d0, d1)})
+        guards, err = SI._guard_readings({(s, j) for s in sites for j in CC._jours(d0, d1)})
     except Exception:  # noqa: BLE001
-        guards = {}
+        guards, err = {}, "illisible"
+    if err and avert is not None:        # une panne d'ENOC ne passe jamais pour une absence de relevé
+        avert.append("ENOC : relevés de gardien non lus pour le moment. Un site relevé seulement par son gardien peut apparaître à tort sans "
+                     "relevé réel, ici et dans le calcul du mois : relancer le calcul quand ENOC répond.")
     for (s, j), g in (guards or {}).items():
         if contredits is not None and (g or {}).get("cm_sans_litres"):
             contredits.append((str(s).upper(), j, float(g["cm_sans_litres"])))
@@ -129,10 +169,11 @@ def anomalies(mois: str, au: date | None = None) -> dict:
     lo_valide = d0 - timedelta(days=CC.age_max_ticket())     # validée plus tôt : elle relevait déjà de la clôture précédente
     anciens = [0, 0.0]
 
-    def ajouter(typ, site, motif, jour=None, ref=None, tech=None, nature=None, avant=None, q=None, apres=None, valeur=None, compte=None):
+    def ajouter(typ, site, motif, jour=None, ref=None, tech=None, nature=None, avant=None, q=None, apres=None, valeur=None, compte=None,
+                nom=None, region=None):
         d = dems.get(site)
-        lignes.append({"type": typ, "type_libelle": TYPES[typ], "site_id": site, "site_name": getattr(d, "site_name", None),
-                       "region": getattr(d, "region", None) or None, "ref": ref or None, "jour": jour.isoformat() if jour else None,
+        lignes.append({"type": typ, "type_libelle": TYPES[typ], "site_id": site, "site_name": getattr(d, "site_name", None) or nom,
+                       "region": getattr(d, "region", None) or region or None, "ref": ref or None, "jour": jour.isoformat() if jour else None,
                        "nature": nature, "technicien": (str(tech).strip() or None) if tech else None, "avant_l": avant, "quantite_l": q,
                        "apres_l": apres, "valeur": valeur, "motif": motif, "compte": compte})
 
@@ -164,6 +205,10 @@ def anomalies(mois: str, au: date | None = None) -> dict:
             elif mv is not None and ((site, t.ref) in comptees if finance else d0 <= mv.jour <= j):
                 ajouter(RECENT, site, f"validé le {v:%d/%m/%Y}, pas encore clôturé : quantité approuvée comptée, bilan non certifiable",
                         jour=v, compte=True, **com)
+        elif t.statut == "TERMINEE" and mv is not None and not mv.confirmee and (
+                (site, t.ref) in comptees if finance else d0 <= mv.jour <= j):
+            ajouter(RECENT, site, "terminé dans ENOC sans quantité réalisée : quantité approuvée comptée, bilan non certifiable",
+                    jour=mv.jour, compte=True, **com)
         elif t.statut == "AUTRE" and brut["non_integration_cause"] and t.realise_le and d0 <= t.realise_le <= d1 and t.realise_l:
             ajouter(NON_INTEGRE, site, f"cause : {str(brut['non_integration_cause']).replace('_', ' ').lower()}", jour=t.realise_le,
                     compte=False, **com)
@@ -186,6 +231,18 @@ def anomalies(mois: str, au: date | None = None) -> dict:
                                                                              "movement_datetime", "quantity_l")):
         if not (ref or evt):
             ajouter(SANS_REF, s, "perte sans numéro ENOC", jour=CC._jour(when), q=None if q is None else float(q), compte=False)
+
+    for x in _apres_cloture(mois, dems, tickets):
+        ajouter(APRES_CLOTURE, compte=False, **x)
+
+    # Déclarations saisies à la main dans ENOC, sans le mois concerné : ni comptées, ni oubliées
+    if DP.active():
+        for s, ref, brut_, q, qui in (MV.objects.filter(source_type="ENOC", source_event_id__startswith=DP.PREFIXE, movement_datetime__isnull=True)
+                                      .exclude(status="REJECTED").order_by("site_id", "ticket_reference")
+                                      .values_list("site_id", "ticket_reference", "raw_operation_type", "quantity_l", "source_user")):
+            ajouter(SANS_MOIS, s, "mois concerné absent (ni champ « Mois concerné », ni mois dans le nom du fichier importé) : non compté "
+                                  "tant qu'il n'est pas précisé dans ENOC", ref=ref, tech=qui, nature=DP.NATURES.get(brut_, brut_),
+                    q=None if q is None else float(q), compte=False)
 
     # Ponctions : chaque ajout doit avoir un retrait de même quantité sur le site source
     for site, brut, mv, com in rajouts:
@@ -227,7 +284,7 @@ def anomalies(mois: str, au: date | None = None) -> dict:
 
     # Compteurs horaires
     contredits: list[tuple] = []
-    cpt = _compteurs(ge, d0, d1, tickets, contredits) if ge else []
+    cpt = _compteurs(ge, d0, d1, tickets, contredits, avert) if ge else []
     par_val: dict[float, set] = {}
     par_site: dict[str, list] = {}
     for x in cpt:
@@ -291,7 +348,7 @@ def anomalies(mois: str, au: date | None = None) -> dict:
                 continue
             dern = x["dernier_releve"]
             ajouter(MUET, x["site_id"], f"dernier relevé le {date.fromisoformat(dern):%d/%m/%Y}" if dern else "aucun relevé connu depuis 120 jours",
-                    jour=date.fromisoformat(dern) if dern else None, valeur=x["source"])
+                    jour=date.fromisoformat(dern) if dern else None, valeur=x["source"], nom=x["site_name"], region=x["region"])
         if hors:
             notes.append(f"{hors} site(s) avec cuve dans la clôture de novembre, mais sans GE dans la Base GE en vigueur, sont aussi sans donnée : "
                          "ils restent dans les relances J−3.")

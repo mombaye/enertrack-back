@@ -271,7 +271,7 @@ def _cached_totals(d_from, d_to, p, rows):
         vchaine = None
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), vchaine],
                      default=str)
-    key = "fuel-conso-totaux-v40:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v41:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -332,7 +332,7 @@ def _cached_index(d_from, d_to, p, rows):
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-colonnes-v31:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-colonnes-v32:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -520,7 +520,7 @@ class BilanMoisView(APIView):
         if d_from is None:
             return Response({"detail": "Aucun bilan de stock calculé : lancez le calcul des bilans.", "calcule": False}, status=200)
         q = {"date_debut": d_from.isoformat(), "date_fin": d_to.isoformat()}
-        key = "fuel-bilan-mois-v2:" + hashlib.sha1(json.dumps([str(d_from), str(d_to), _data_version()]).encode()).hexdigest()
+        key = "fuel-bilan-mois-v4:" + hashlib.sha1(json.dumps([str(d_from), str(d_to), _data_version()]).encode()).hexdigest()
         try:
             hit = cache.get(key)
         except Exception:  # noqa: BLE001
@@ -530,7 +530,13 @@ class BilanMoisView(APIView):
                 rows = _cached_build(d_from, d_to, q)["rows"]
             except CalculEnCours as e:
                 return Response({**e.reponse(), "calcule": False}, status=202)
-            hit = BM.bilan(S.enriched_copy(rows))
+            # T20 : mêmes sites que Suivis Consommations, y compris ceux de la chaîne de stock absents du tableau (GE mobiles, sortis du parc)
+            from fuel_tracking.services.moteur_unique import lignes_hors_tableau
+
+            full = S.enriched_copy(rows)
+            hors = lignes_hors_tableau(full, d_from, d_to)
+            repris = {x["site_id"] for x in hors}            # site boosté qui a un stock dans la chaîne : une seule ligne, jamais deux
+            hit = BM.bilan([r for r in full if not (r.get("boost") and str(r.get("site_id") or "").upper() in repris)] + hors)
             try:
                 cache.set(key, hit, 600)
             except Exception:  # noqa: BLE001

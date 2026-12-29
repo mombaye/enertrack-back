@@ -13,6 +13,9 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 HIST_KEY = "fuel-vue-ensemble-hist-v1:"
+CALCUL_TEST = "Calcul EnerTrack (test)"
+CLOTURES = {"conso_variation_l": "conso_declaree_l", "livraisons_l": "livraisons_l", "vol_probable_l": "vol_a_instruire_l",
+            "stock_fin_l": "stock_fin_l"}      # chiffres du mois clôturé dans Excel (novembre 2026), verrouillés
 INDICATEURS = ("conso_theorique_l", "conso_variation_l", "mesure_theorique_pct", "vol_probable_l", "livraisons_l", "stock_fin_l")
 
 
@@ -32,9 +35,23 @@ def _mois(d: date, k: int) -> str:
     return f"{y:04d}-{m:02d}"
 
 
-def _historique(mois: str, courant: dict, enregistrer: bool) -> dict:
+def _cloture_excel() -> tuple[str | None, dict, bool]:
+    """P1-1 : (mois clôturé dans Excel, ses chiffres reçus par la Finance, en-tête du fichier importé ?). Seul ce novembre-là sert de référence dans les autres
+    mois ; un chiffre absent de la clôture reste None, jamais remplacé par le recalcul d'EnerTrack."""
+    try:
+        from fuel_tracking.services import chaine_comptable as CC
+
+        m = CC.mois_demarrage()
+        c = CC.chiffres_ecran(m) if m else None
+    except Exception:  # noqa: BLE001 — clôture illisible : l'écran garde le calcul, sans référence
+        return None, {}, False
+    return (m, {k: c.get(x) for k, x in CLOTURES.items()}, bool(c.get("verrouille"))) if c else (None, {}, False)
+
+
+def _historique(mois: str, courant: dict, enregistrer: bool, mois_clos: str | None = None, clos: dict | None = None,
+                cles_clos: set[str] | None = None) -> dict:
     """Valeurs des 6 indicateurs sur les 6 derniers mois (le mois affiché compris). Les mois déjà affichés sans filtre sont
-    mémorisés ; un mois jamais calculé reste None (barre en pointillés à l'écran)."""
+    mémorisés ; un mois jamais calculé reste None (barre en pointillés à l'écran). Mois clôturé dans Excel : ses chiffres verrouillés."""
     from django.core.cache import cache
 
     if enregistrer:
@@ -50,8 +67,15 @@ def _historique(mois: str, courant: dict, enregistrer: bool) -> dict:
             v = courant if m == mois else cache.get(HIST_KEY + m)
         except Exception:  # noqa: BLE001
             v = None
+        if m == mois_clos and m != mois:
+            v = {**(v or {}), **(clos or {})}
+        # chiffres de la clôture Excel : ses propres valeurs ; mois affiché : seulement les indicateurs qui la lisent vraiment
+        cloture = set(CLOTURES) if m != mois else cles_clos or set()
         for k in INDICATEURS:
-            out[k].append({"mois": m, "valeur": (v or {}).get(k)})
+            x = {"mois": m, "valeur": (v or {}).get(k)}
+            if m == mois_clos and k not in cloture and x["valeur"] is not None:     # P1-1 : jamais présenté comme un chiffre de la clôture
+                x.update(origine="calcul_test", libelle=CALCUL_TEST)
+            out[k].append(x)
     return out
 
 
@@ -134,6 +158,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
                 k_ = MU.motif_court((r.get("moteur") or {}).get("motif"))
                 mots[k_] = mots.get(k_, 0) + 1
         mu_ = lambda r: r.get("moteur") or {}  # noqa: E731
+        neg = [r for r in ge if mu_(r).get("conso_negative_l") is not None]      # conso n.d. avec son motif : dit aussi dans la qualité des données
         ncf = [r for r in ge if mu_(r).get("mesurable") and mu_(r).get("non_certifiable")]     # A2
         mes = [r for r in ge if mu_(r).get("mesurable") and not mu_(r).get("non_certifiable")]
         dans = sum(1 for r in mes if abs(av(r).get("delta_l") or 0) <= max(50.0, 0.05 * abs(av(r).get("conso_theorique_retenue_l") or 0)))
@@ -144,12 +169,14 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
                      "non_mesurables": sum(1 for r in ge if (r.get("moteur") or {}).get("conso_estimee")), "non_calculables": sum(mots.values())})
         if mu == "ANALYSE":
             certification.update(certifies=None, pct_certifies=None, non_certifies={"total": 0, "ecart": 0, "variation_negative": 0, "garde_fou": 0},
-                                 non_calculables={"total": sum(mots.values()), "sans_theorique": 0, "sans_variation": sum(mots.values())}, motif="période intermédiaire : bilans d'analyse, jamais certifiés (§ 5.2). "
+                                 non_calculables={"total": sum(mots.values()), "sans_theorique": 0, "sans_variation": sum(mots.values())}, motif="période intermédiaire : bilans d'analyse, sans certification (§ 5.2). "
                                  "Choisir un mois entier pour la certification.")
 
     # ── 6 indicateurs ──
     tot, meme = analyse.get("total") or {}, analyse.get("meme_perimetre") or {}
-    vols = [r for r in ge if (_f((r.get("ravitaillement") or {}).get("vole_l")) or 0) > 0]
+    n_vols = sum(1 for r in ge if (_f((r.get("ravitaillement") or {}).get("vole_l")) or 0) > 0)
+    if mu:                                        # à instruire : sites avec une déclaration pas encore validée
+        n_vols = sum(1 for r in ge if (mu_(r).get("vols_a_instruire_l") or 0) > 0)
     liv, n_liv = _somme(_f((r.get("ravitaillement") or {}).get(k)) for r in ge for k in ("eydon_l", "carte_total_l", "ajout_l"))
     sites_liv = sum(1 for r in ge if any((_f((r.get("ravitaillement") or {}).get(k)) or 0) > 0 for k in ("eydon_l", "carte_total_l", "ajout_l")))
     if mu:                                        # mêmes chiffres que les lignes Finance : livraisons seules, rajouts dans le bilan matière
@@ -162,8 +189,28 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     }
     chaine_fin = (synth.get("estimation_stock_fin_l") or {}).get("chaine")
     mois = d_to.strftime("%Y-%m")
-    hist = _historique(mois, courant, enregistrer)
-    prec = lambda k: hist[k][-2]["valeur"]  # noqa: E731
+    mois_plein = d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.strftime("%Y-%m") == mois
+    mois_clos, clos, verrou = _cloture_excel()
+    test = {}                                     # recalcul de novembre, montré à part de la clôture
+    if mois_clos == mois and mois_plein and enregistrer:
+        test = {k: courant[k] for k, v in clos.items() if k in ("conso_variation_l", "livraisons_l") and (verrou or v is not None)}
+        courant.update({k: clos[k] for k in test})
+    cles_clos = set(test) | {k for k, x in (("stock_fin_l", "estimation_stock_fin_l"), ("vol_probable_l", "vol_probable_l"))
+                             if (synth.get(x) or {}).get("chaine") == "comptable"}
+    hist = _historique(mois, courant, enregistrer, mois_clos, clos, cles_clos)
+    comparable = enregistrer and mois_plein       # l'historique porte sur tout le parc et sur des mois entiers
+
+    def prec(k):
+        if not comparable:
+            return None
+        if k in test:                             # la clôture d'un mois ne se compare qu'à la clôture du mois d'avant
+            return val("estimation_conso_prec_l") if k == "conso_variation_l" else None
+        if mu and k == "conso_variation_l":       # même règle que l'économie : une somme partielle ne se compare pas à un mois complet
+            return None if val("estimation_conso_mois_l") is None else val("estimation_conso_prec_l")
+        if hist[k][-2].get("origine"):            # mois précédent = recalcul de novembre : pas d'écart avec un calcul de test
+            return None
+        return hist[k][-2]["valeur"]
+
     diff = lambda k: None if courant[k] is None or prec(k) is None else round(courant[k] - prec(k), 1)  # noqa: E731
     indicateurs = [
         {"cle": "conso_theorique_l", "libelle": "Conso théorique estimée", "valeur": courant["conso_theorique_l"], "unite": "L",
@@ -176,7 +223,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
          "sites": meme.get("sites"), "ecart_l": meme.get("delta_l"),
          "definition": "Variation de stock ÷ conso théorique sur les seuls sites qui ont les deux valeurs."},
         {"cle": "vol_probable_l", "libelle": "Quantité probablement volée", "valeur": courant["vol_probable_l"], "unite": "L",
-         "sites": len(vols), "drill": "voles",
+         "sites": n_vols, "drill": "voles",
          "definition": "Σ quantités volées déclarées dans ENOC (avant qualification par le validateur : addendum v1.1, lot P à venir)."},
         {"cle": "livraisons_l", "libelle": "Livraisons de la période", "valeur": courant["livraisons_l"], "unite": "L",
          "sites": sites_liv, "definition": "EYDON + cartes TOTAL + ajouts (ponctions reçues), ENOC."},
@@ -192,10 +239,10 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
         textes = {
             "conso_theorique_l": "Σ heures GE × CPH, jour par jour sur la période (chaînes de stock).",
             "conso_variation_l": "Σ (stock de départ + entrées − pertes qualifiées − stock de fin), site par site : même calcul que le bloc "
-                                 f"« Chaînes de stock ». Dont {a_['non_mesurables']} site(s) estimés faute de relevé de fin (conso = théorique).",
+                                 f"« Chaînes de stock ». Dont {a_['non_mesurables']} site(s) estimés faute de relevé de fin (conso estimée).",
             "mesure_theorique_pct": "Conso mesurée ÷ conso théorique, sur les seuls sites dont un relevé réel ferme la période. "
                                     "Une fin estimée ne mesure rien.",
-            "vol_probable_l": "Σ vols et vidanges déclarés, à instruire tant qu'ils ne sont pas validés." if mois_ else "Σ vols validés sur la période.",
+            "vol_probable_l": "Σ vols et vidanges déclarés, à instruire tant qu'ils ne sont pas validés.",
             "livraisons_l": "Livraisons ENOC, à leur date de réalisation (les rajouts sont dans le bilan matière).",
             "stock_fin_l": "Σ stock comptable au dernier jour du mois." if mois_ else "Σ stock à la date de fin : relevé, reporté ou projeté.",
         }
@@ -206,11 +253,29 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
                 i["motif_nd"], i["sites_nd"] = nd, a_["non_calculables"]
             elif i["cle"] == "stock_fin_l" and not mois_:
                 i["libelle"], i["chaine"] = f"Stock au {d_to:%d/%m}", "analyse"
+            elif i["cle"] == "vol_probable_l" and (synth.get("vol_probable_l") or {}).get("motif_nd"):
+                i["motif_nd"] = synth["vol_probable_l"]["motif_nd"]
             if i["valeur"] is None and not i.get("motif_nd"):
                 i["motif_nd"] = nd or "aucune donnée sur la période"
                 i["sites_nd"] = a_["non_calculables"] or n
     for i in indicateurs:
         i["historique"] = hist[i["cle"]]
+    if mois_clos == mois:                         # P1-1 : ne jamais confondre les deux novembre
+        for i in indicateurs:
+            if i["cle"] in test:
+                i.update(origine="cloture", calcul_test_l=test[i["cle"]], calcul_test_libelle=CALCUL_TEST, sites=None, chaine="comptable",
+                         definition=f"Chiffre de la clôture de {mois}, reçu par la Finance, verrouillé. En dessous : {CALCUL_TEST}, le recalcul "
+                                    "du même mois par EnerTrack, qui ne remplace jamais la clôture.")
+                if i["cle"] == "conso_variation_l":
+                    i["libelle"] = "Conso du mois, clôture reçue par la Finance"
+                if i["valeur"] is None:
+                    i["motif_nd"] = f"chiffre absent de la clôture de {mois} importée"
+            elif i["cle"] == "vol_probable_l" and enregistrer and mois_plein and (verrou or clos.get("vol_probable_l") is not None):
+                i.update(origine="cloture", sites=None, definition=f"Chiffre de la clôture de {mois}, reçu par la Finance, verrouillé.")
+            elif i["cle"] == "stock_fin_l" and mois_plein and chaine_fin == "comptable":     # stock figé de la clôture, même avec un filtre
+                i["origine"] = "cloture"
+            else:
+                i.update(origine="calcul_test", calcul_test_libelle=CALCUL_TEST)
 
     # ── Bilan matière ──
     ini, livree, autre, fin = val("stock_initial_l"), val("livree_l"), val("autre_l"), val("stock_final_l")
@@ -256,6 +321,11 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
         bilan["sites_calcules"] = val("sites_bilan")
         if ap.get("sites"):
             bilan["a_part"] = {**ap, "libelle": f"À part, hors bilan : {ap['sites']} site(s) non calculable(s)"}
+
+    if mois_clos == mois:
+        bilan["calcul_test_libelle"] = CALCUL_TEST
+        bilan["note"] = (f"{CALCUL_TEST} : recalcul du mois par EnerTrack, pour information. La clôture de {mois} reçue par la Finance est dans la "
+                         "vue Direction. " + bilan["note"])
 
     # ── Qualité des données ──
     et = lambda r: r.get("estimation_theorique") or {}  # noqa: E731

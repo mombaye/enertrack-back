@@ -43,8 +43,20 @@ def bornes(mois: str) -> tuple[date, date, date]:
 def _sites_ge() -> dict:
     from fuel_tracking.models import DemarrageChaineStock as Dem
 
+    from types import SimpleNamespace
+
+    from fuel_tracking.services.base_ge import latest_sites
+
     CC = _chaine()
-    return {d.site_id: d for d in Dem.objects.all() if not CC.sans_cuve(d)}
+    tous = {d.site_id: d for d in Dem.objects.all()}
+    out = {s: d for s, d in tous.items() if not CC.sans_cuve(d)}
+    # A5 : le parc GE est celui de la Base GE en vigueur ; un site qui y a un GE est relancé même s'il est « sans cuve » dans la
+    # clôture de novembre, ou s'il n'y était pas encore
+    if tous:
+        for s, nom in latest_sites().items():
+            if s not in out:
+                out[s] = tous.get(s) or SimpleNamespace(site_id=s, site_name=nom, region=None)
+    return out
 
 
 def _refuelings_planifies(sites: set[str], d0: date, d1: date) -> set[str]:

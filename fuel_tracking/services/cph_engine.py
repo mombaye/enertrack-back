@@ -949,6 +949,8 @@ def rapprochement_calc_status(rec: dict | None) -> str:
         return SR_CALCULE
     if rec["statut"] == R_CPH_NON_CALCULE:
         return SR_CPH_INCOMPLET
+    if rec.get("certification_unique_calculee"):     # écart calculé, mais bilan non certifiable
+        return SR_CALCULE
     return SR_MOUVEMENTS_ABSENTS
 
 

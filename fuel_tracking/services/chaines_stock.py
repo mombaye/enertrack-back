@@ -526,7 +526,7 @@ def conso_estimee(t: date, j: date, ctx: Contexte, bilans: Sequence[Bilan] = (),
             if nj >= TAUX_MIN_JOURS and (b.variation_retenue_l or 0) >= 0 and not (nul and (zero or marche)):
                 taux = b.variation_retenue_l / nj
                 return {"methode": 3, "litres": taux * n, "jours": n, "taux_l_j": taux,
-                        "libelle": f"taux du dernier bilan certifié ({_d(b.debut.jour)} → {_d(b.fin.jour)})"}
+                        "libelle": f"taux du dernier bilan mesuré ({_d(b.debut.jour)} → {_d(b.fin.jour)})"}
             break
     if zero and ((th is not None and th <= 0) or (ok and s <= 0) or contredit):
         return {"methode": 4, "litres": None, "jours": n, "zero_refuse": True,
@@ -777,7 +777,7 @@ def ligne_finance(annee: int, mois: int, sf_prec: float, bilans: Sequence[Bilan]
     if negative is not None:      # C2 : une conso n'est pas négative ; n.d. avec son motif, et contrôle bloquant
         motif = (f"conso négative ({_fmt(negative).replace('-', '−')}) : stock au 1er {_fmt(sf_prec)}, entrées nettes {_fmt(livr + rr + rl)}, stock au "
                  f"{_d(j)} {_fmt(sfv)} ({libelle_statut(sf)}) ; livraison manquante, retrait en trop ou relevé faux à corriger")
-        sf = {**sf, "valeur_l": None, "statut": NON_CALCULABLE, "zero_refuse": False, "cuve_vide": False, "phrase": f"{motif}. {sf['phrase']}",
+        sf = {**sf, "valeur_l": None, "statut": NON_CALCULABLE, "confiance": None, "zero_refuse": False, "cuve_vide": False, "phrase": f"{motif}. {sf['phrase']}",
               "alertes": [*sf["alertes"], motif]}
         sfv = declaree = None
     courante = None if declaree is None else declaree - regul + preg - rl

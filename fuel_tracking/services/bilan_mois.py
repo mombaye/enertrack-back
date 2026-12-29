@@ -10,11 +10,12 @@ Les valeurs sont celles de Suivis Consommations (mêmes lignes enrichies, aucun 
   - livré               = EYDON + carte TOTAL ; transferts = ajouts (+) et retraits (−) ;
   - pertes qualifiées   = quantités volées + vidangées retenues (fichier de clôture, ou ENOC) ;
   - conso retenue       = variation de stock nette des pertes (règle unique du lot R1) ;
-  - écart non expliqué  = conso retenue − conso théorique (CPH × temps de marche).
+  - écart non expliqué  = conso retenue − régularisations d'un mois déjà envoyé − conso théorique (CPH × temps de marche).
 Un site dont une valeur manque n'entre pas dans le bilan : il est compté à part, avec la raison (jamais 0).
 Le CHECK vérifie que les totaux bouclent (somme des sites = total, et les deux égalités ci-dessus) : il doit valoir 0.
 
-Écarts non expliqués : un par site au-delà du seuil de la règle unique (statut NON_CERTIFIE de `regle_certification`).
+Écarts non expliqués : un par site au-delà du seuil de la règle unique (statut NON_CERTIFIE de `regle_certification`) ; sur une
+période d'analyse, sans certification : un par site dont l'écart mesuré dépasse max(50 L ; 5 %).
 
 Autonomie (jours) = stock actuel / conso journalière ; « inconnue » (null) si le relevé a plus de 30 jours, s'il manque, ou si
 la conso journalière n'est pas connue. Jamais de valeur supposée.
@@ -67,12 +68,24 @@ def ligne_site(r: dict) -> dict:
         sorties = round(out["stock_debut_l"] + out["livre_l"] + out["transferts_l"] - out["stock_fin_l"], 3)
         if not mu.get("mesurable"):
             theo = None
-    ecart = None if theo is None else round(out["conso_retenue_l"] - theo, 3)
+    regul = 0.0
+    if mu is not None and mu.get("conso_comparee_l") is not None:
+        regul = round(out["conso_retenue_l"] - _f(mu["conso_comparee_l"]), 3)
+    ecart = None if theo is None else round(out["conso_retenue_l"] - regul - theo, 3)
     cert = av.get("certification") or {}
-    out.update({"dans_bilan": True, "sorties_cuve_l": sorties, "ecart_non_explique_l": ecart,
-                "statut": cert.get("statut"), "seuil_l": cert.get("seuil_l"),
+    seuil = cert.get("seuil_l")
+    if seuil is None and mu is not None and theo is not None:
+        seuil = round(max(50.0, 0.05 * abs(theo)), 3)
+    hors_seuil = mu is not None and mu.get("type") == "ANALYSE" and ecart is not None and not mu.get("non_certifiable") and abs(ecart) > seuil
+    from fuel_tracking.services.moteur_unique import motif_bilan
+
+    out["bilan_terrain"] = mu["bilan_terrain"] if mu is not None and motif_bilan(mu) else None     # écart et seuil du bilan qui bloque
+    out.update({"dans_bilan": True, "sorties_cuve_l": sorties, "ecart_non_explique_l": ecart, "regularisations_l": regul,
+                "statut": cert.get("statut"), "seuil_l": seuil,
                 "motif": None if theo is not None else (av.get("motif") if mu is not None else None) or (av.get("conso_theorique_motif") or "conso théorique n.d."),
-                "ticket": cert.get("statut") == "NON_CERTIFIE"})
+                # liste « au-delà du seuil » : un relevé à valider avec réserve ou un écart n.d. se traite dans « Sites à traiter »
+                "ticket": hors_seuil or (cert.get("statut") == "NON_CERTIFIE" and (
+                    mu is None or out["bilan_terrain"] is not None or (ecart is not None and abs(ecart) > seuil)))})
     return out
 
 
@@ -88,10 +101,11 @@ def bilan(rows: list[dict]) -> dict:
     check_sorties = round(t["stock_debut_l"] + t["livre_l"] + t["transferts_l"] - t["stock_fin_l"] - t["sorties_cuve_l"], 3)
     # 2) sorties de cuve = conso retenue + pertes qualifiées (la conso retenue est la variation nette des pertes)
     check_ventilation = round(t["sorties_cuve_l"] - t["conso_retenue_l"] - t["pertes_qualifiees_l"], 3)
-    # 3) écart non expliqué = conso retenue − conso théorique, sur les sites dont la conso théorique est connue
+    # 3) écart non expliqué = conso retenue − régularisations − conso théorique, sur les sites dont la conso théorique est connue
     theo_tot = s("conso_theorique_l", avec_theo)
     ecart_tot = s("ecart_non_explique_l", avec_theo)
-    check_ecart = round(s("conso_retenue_l", avec_theo) - theo_tot - ecart_tot, 3)
+    regul_tot = s("regularisations_l", avec_theo)
+    check_ecart = round(s("conso_retenue_l", avec_theo) - regul_tot - theo_tot - ecart_tot, 3)
     check = round(abs(check_sorties) + abs(check_ventilation) + abs(check_ecart), 3)
     hors = [x for x in lignes if not x["dans_bilan"]]
     motifs: dict[str, int] = {}
@@ -99,10 +113,11 @@ def bilan(rows: list[dict]) -> dict:
         motifs[x["motif"]] = motifs.get(x["motif"], 0) + 1
     tickets = sorted((x for x in dans if x.get("ticket")), key=lambda x: -abs(x["ecart_non_explique_l"] or 0))
     return {
+        "analyse": any((r.get("moteur") or {}).get("type") == "ANALYSE" for r in rows),
         "perimetre": {"sites": len(lignes), "dans_bilan": len(dans), "hors_bilan": len(hors), "avec_conso_theorique": len(avec_theo),
                       "regle": "même périmètre au début et à la fin : sites avec stock initial ET stock final retenus",
                       "motifs_hors_bilan": dict(sorted(motifs.items(), key=lambda kv: -kv[1])[:10])},
-        "totaux": {**t, "conso_theorique_l": theo_tot, "ecart_non_explique_l": ecart_tot},
+        "totaux": {**t, "conso_theorique_l": theo_tot, "ecart_non_explique_l": ecart_tot, "regularisations_l": regul_tot},
         "check": {"valeur_l": check, "boucle": check == 0, "sorties_l": check_sorties, "ventilation_l": check_ventilation,
                   "ecart_l": check_ecart},
         "tickets": {"total": len(tickets), "lignes": tickets[:500]},

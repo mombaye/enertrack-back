@@ -179,7 +179,8 @@ class StockBalanceListView(APIView):
             k = CT.compteurs(m_unique)
             cert_unique = {"mois": m_unique, **k, "libelles": CT.LIBELLES,
                            "regle": "Règle unique (addendum v1.2.1 § 15.3) : bilans terrain, de relevé réel à relevé réel ; "
-                                    "certifié sans clic sous max(50 L ; 5 %), validateur au-delà. Même compteur que Suivi Conso Fuel."}
+                                    "certifié sans clic sous max(50 L ; 5 %), validateur au-delà. Même nombre de sites "
+                                    "certifiés que Suivi Conso Fuel ; le total ne compte ici que les sites qui ont un bilan terrain."}
         period = balances_for_days(*used) if used else B.objects.none()
         totals = {r["statut_bilan"]: r["n"] for r in period.values("statut_bilan").annotate(n=Count("id"))}
         sources = {}

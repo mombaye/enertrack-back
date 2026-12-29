@@ -180,11 +180,14 @@ def bilans_du_mois(mois: str, site_id: str | None = None):
     return qs.order_by("site_id", "debut_jour")
 
 
-def compteurs(mois: str) -> dict:
+def compteurs(mois: str, filtre=None) -> dict:
     """Le compteur unique (T21) : statuts effectifs des bilans qui touchent le mois, et sites certifiés."""
     par: dict[str, int] = {}
     sites: dict[str, bool] = {}
-    for b in bilans_du_mois(mois):
+    qs = bilans_du_mois(mois)
+    if filtre is not None:
+        qs = qs.filter(site_id__in=[str(s).upper() for s in filtre])
+    for b in qs:
         st = statut_effectif(b)
         par[st] = par.get(st, 0) + 1
         sites[b.site_id] = sites.get(b.site_id, True) and st in CERTIFIES   # certifié si TOUS ses bilans du mois le sont
@@ -199,11 +202,18 @@ def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
     """Statut de certification de chaque site pour le mois (règle unique) : certifié si tous ses bilans le sont ; sinon le
     statut le plus à traiter. Sert à la page « Bilan de stock par site » (T21 : même compteur que Suivi Conso)."""
     par: dict[str, list[str]] = {}
+    ecarts: dict[tuple[str, str], dict] = {}
     qs = bilans_du_mois(mois)
     if sites is not None:
         qs = qs.filter(site_id__in=[str(s).upper() for s in sites])
     for b in qs:
-        par.setdefault(b.site_id, []).append(statut_effectif(b))
+        st = statut_effectif(b)
+        par.setdefault(b.site_id, []).append(st)
+        if b.fin_jour and b.ecart_l is not None and b.seuil_l is not None:
+            x = {"debut": b.debut_jour.isoformat(), "fin": b.fin_jour.isoformat(), "ecart_l": float(b.ecart_l), "seuil_l": float(b.seuil_l)}
+            v = ecarts.get((b.site_id, st))
+            if v is None or abs(x["ecart_l"]) - x["seuil_l"] > abs(v["ecart_l"]) - v["seuil_l"]:
+                ecarts[(b.site_id, st)] = x                # le bilan le plus au-delà de son seuil
     out = {}
     for sid, sts in par.items():
         if all(s in CERTIFIES for s in sts):
@@ -211,8 +221,18 @@ def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
                 cs.CERTIFIE_ECART_QUALIFIE if cs.CERTIFIE_ECART_QUALIFIE in sts else cs.CERTIFIE)
         else:
             st = next(g for g in GRAVITE + tuple(sts) if g in sts)
-        out[sid] = {"statut": st, "libelle": LIBELLES.get(st, st), "certifie": st in CERTIFIES, "bilans": len(sts)}
+        out[sid] = {"statut": st, "libelle": LIBELLES.get(st, st), "certifie": st in CERTIFIES, "bilans": len(sts), "bilan": ecarts.get((sid, st))}
     return out
+
+
+def compteur_du_mois(debut, fin, sites=None) -> dict | None:
+    """Compteur unique d'un mois entier, pour les écrans qui avaient le leur (Contrôle CPH, Validation conso) ; None avant la règle
+    unique ou hors mois entier : ces écrans gardent alors leur propre compte. `sites` : écran filtré (pays, zone)."""
+    if fin is None or debut is None or debut.day != 1 or (debut.year, debut.month) != (fin.year, fin.month) or fin != cs.dernier_jour(fin.year, fin.month):
+        return None
+    m = mois_regle_unique(fin)
+    c = compteurs(m, sites) if m else None
+    return {"mois": m, **c} if c and c["sites"] else None      # aucun bilan terrain calculé : pas de compteur, jamais « 0 certifié »
 
 
 def mois_regle_unique(fin) -> str | None:

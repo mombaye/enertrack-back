@@ -23,8 +23,33 @@ def _validator(request) -> bool:
     return getattr(request.user, "role", None) in R.FORCE_ROLES
 
 
-def _run(r: FuelValidationRun) -> dict:
-    return {"id": r.pk, "mois": r.mois.strftime("%Y-%m"), "pays": r.pays, "lance_par": r.lance_par, "ts": r.ts, "statut": r.statut,
+def _compteur_unique(mois: date) -> dict | None:
+    """T21 : sites certifiés du mois selon la règle unique (bilans terrain), le même nombre que Suivi Conso Fuel."""
+    from fuel_tracking.services.certification_terrain import compteur_du_mois
+    from fuel_tracking.services.chaines_stock import dernier_jour
+
+    return compteur_du_mois(mois, dernier_jour(mois.year, mois.month))
+
+
+def _certification_site(mois: date, site_id: str, ancienne):
+    """T21 : statut du site selon la règle unique (bilans terrain), le même que Suivi Conso Fuel ; avant décembre 2026, celui du calcul."""
+    from fuel_tracking.services import certification_terrain as CT
+    from fuel_tracking.services import chaines_stock as cs
+
+    m = CT.mois_regle_unique(cs.dernier_jour(mois.year, mois.month))
+    if m is None:
+        return ancienne
+    x = CT.statuts_par_site(m, [site_id]).get(site_id.upper())
+    return {"regle_version": "v1.2.1", "regle": "|écart| ≤ max(50 L ; 5 %), entre deux relevés réels (§ 15.3)", "ecart_l": None, "seuil_l": None,
+            "ratio": None, "garde_fou": False, "drapeaux": (ancienne or {}).get("drapeaux") or [], "statut_terrain": x["statut"] if x else None,
+            "statut": "CERTIFIE" if x and x["certifie"] else "NON_CALCULABLE" if x is None or x["statut"] in (
+                cs.PERIODE_OUVERTE, cs.NON_CALCULABLE, cs.NON_CERTIFIABLE) else "NON_CERTIFIE",
+            "libelle": x["libelle"] if x else "Non calculable",
+            "motif": None if x and x["certifie"] else "statut du bilan terrain, voir Suivi Conso Fuel" if x else "aucun bilan terrain calculé sur le mois"}
+
+
+def _run(r: FuelValidationRun, unique: dict | None = None) -> dict:
+    return {"certification_unique": unique, "id": r.pk, "mois": r.mois.strftime("%Y-%m"), "pays": r.pays, "lance_par": r.lance_par, "ts": r.ts, "statut": r.statut,
             "verrouille_le": r.verrouille_le, "param_version": r.param_version, "data_snapshot_id": r.data_snapshot_id,
             "duree_s": r.duree_s, "resume": r.resume}
 
@@ -41,7 +66,9 @@ class ValidationRunsView(APIView):
             except ValueError:
                 return Response({"detail": "mois AAAA-MM requis"}, status=status.HTTP_400_BAD_REQUEST)
             qs = qs.filter(mois=mois)
-        return Response({"runs": [_run(r) for r in qs[:50]], "peut_valider": _validator(request)})
+        runs = list(qs[:50])
+        uniques = {m: _compteur_unique(m) for m in {r.mois for r in runs}}
+        return Response({"runs": [_run(r, uniques[r.mois]) for r in runs], "peut_valider": _validator(request)})
 
     def post(self, request):
         if not _validator(request):
@@ -105,7 +132,7 @@ class ValidationRunDetailView(APIView):
                 counts[s]["codes"].append(c)
         for r in rows:
             r["drapeaux"] = counts.get(r["site_id"], {"BLOQUANT": 0, "MAJEUR": 0, "INFO": 0, "codes": []})
-        return Response({"run": _run(run), "sites": rows, "total": total, "page": page, "limit": limit, "peut_valider": _validator(request)})
+        return Response({"run": _run(run, _compteur_unique(run.mois)), "sites": rows, "total": total, "page": page, "limit": limit, "peut_valider": _validator(request)})
 
 
 class ValidationSiteView(APIView):
@@ -118,12 +145,13 @@ class ValidationSiteView(APIView):
             "code", "gravite", "message", "objet_ref", "action_attendue", "role_cible"))
         hist = list(run.resultats.model.objects.filter(site_id=site_id).exclude(run=run).order_by("-mois", "-run__ts")
                     .values("run_id", "mois", "statut", "vs_l", "conso_mois_l")[:6])
-        return Response({"run": _run(run), "resultat": {f: getattr(r, f) for f in LIST_FIELDS} | {
+        return Response({"run": _run(run, _compteur_unique(run.mois)), "resultat": {f: getattr(r, f) for f in LIST_FIELDS} | {
             "reading_start_id": r.reading_start_id, "reading_end_id": r.reading_end_id, "ts_start": r.ts_start, "ts_end": r.ts_end,
             "livraisons_l": r.livraisons_l, "ajouts_l": r.ajouts_l, "retraits_l": r.retraits_l, "vols_l": r.vols_l, "pertes_l": r.pertes_l,
             "conso_jour_l": r.conso_jour_l, "conso_mois_prorata_l": r.conso_mois_prorata_l, "heures_sources": r.heures_sources_json,
             "force_par": r.force_par, "force_motif": r.force_motif, "force_piece": r.force_piece,
-            "statut_avant_forcage": r.statut_avant_forcage, "detail": r.detail},
+            "statut_avant_forcage": r.statut_avant_forcage,
+            "detail": {**(r.detail or {}), "certification": _certification_site(run.mois, site_id, (r.detail or {}).get("certification"))}},
             "drapeaux": flags, "entrees": r.entrees, "historique": hist, "sens_txt": V.SENS_TXT})
 
 
@@ -148,7 +176,7 @@ class ValidationLockView(APIView):
             return Response({"detail": "Verrouillage réservé à l'Energy Desk (rôles admin / manager)."}, status=status.HTTP_403_FORBIDDEN)
         run = get_object_or_404(FuelValidationRun, pk=pk)
         R.lock_run(run, request.user)
-        return Response(_run(run))
+        return Response(_run(run, _compteur_unique(run.mois)))
 
 
 class ValidationReplayView(APIView):

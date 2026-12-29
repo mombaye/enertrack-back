@@ -119,14 +119,14 @@ class PeriodeTests(TestCase):
         self.assertEqual(PC.type_periode(D(2026, 12, 1), D(2026, 12, 31)), (PC.MOIS, ["2026-12"]))
 
     def test_t15_t16_analyse(self):
-        # SIM_01 : borne 25/11 640 L ; gardiennage 18/12 570 L ; th 20 L/j → début 520 (CERTIFIÉ REPORTÉ 6 j), fin 530
+        # SIM_01 : borne 25/11 640 L ; gardiennage 18/12 570 L ; th 20 L/j → début 520 (RELEVÉ REPORTÉ 6 j), fin 530
         demarrage("SIM_01", ce=D(2026, 11, 25), ck=640, cm=540)
         demarrage("SIM_02", ce=D(2026, 12, 4), ck=300, cm=300, posterieur=True)
         with Sources({"SIM_01": [rel(D(2026, 12, 18), 570, cs.GARDIENNAGE)]}, {}):
             a = PC.analyse(D(2026, 12, 1), D(2026, 12, 20), au=D(2026, 12, 24))
         x = {l["site_id"]: l for l in a["lignes"]}
         self.assertEqual((x["SIM_01"]["debut"]["stock_l"], x["SIM_01"]["debut"]["libelle"], x["SIM_01"]["fin"]["stock_l"]),
-                         (520, "CERTIFIÉ REPORTÉ (6 j)", 530))
+                         (520, "RELEVÉ REPORTÉ (6 j)", 530))
         self.assertFalse(x["SIM_01"]["certifiable"] or x["SIM_01"]["exporte"])
         # C2 (28/12/2026) : 520 → 530 sans entrée = −10 L ; conso n.d. avec son motif, le stock relevé reste affiché
         self.assertEqual((x["SIM_01"]["conso_l"], x["SIM_01"]["conso_negative_l"]), (None, -10))

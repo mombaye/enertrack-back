@@ -196,7 +196,20 @@ def anomalies_fuel_non_certifie(aujourd_hui: date) -> dict[str, dict]:
     from fuel_tracking.services.stock_projection import prix_litre
 
     debut, fin = _mois_complet(aujourd_hui)
-    rows = [r for r in compute_period_summary(debut, fin) if r.get("rapprochement_statut") == E.R_NON_CERTIFIE]
+    rows = compute_period_summary(debut, fin)
+    from fuel_tracking.services import certification_terrain as CT
+
+    if CT.mois_regle_unique(fin):        # à partir de décembre 2026 : même statut que Contrôle CPH et Suivi Conso Fuel (§ 15.3)
+        from fuel_tracking.services import cph_conso_retenue as CR
+        from fuel_tracking.services import moteur_unique as MU
+
+        # le tableau montre « n.d. » quand le calcul des stocks est en panne : lu ici, l'erreur remonte et aucun ticket n'est fermé
+        if not any(v.get("certification") for v in MU.calcul(debut, fin)["sites"].values()):
+            raise SourceIndisponible(f"certification de {fin:%m/%Y} pas encore calculée")
+        r_ = CR.appliquer(rows, debut, fin)
+        if r_["source"] != CR.SOURCE_RETENUE:
+            raise SourceIndisponible("Suivi Conso Fuel illisible : certification du mois non disponible")
+    rows = [r for r in rows if r.get("rapprochement_statut") == E.R_NON_CERTIFIE]
     prix = prix_litre()
     per = debut.strftime("%Y-%m")
     refs = _sites({r["site_id"].upper() for r in rows})
