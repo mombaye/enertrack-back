@@ -419,6 +419,7 @@ class _Audit:
                     f"bilan du {b.debut_jour:%d/%m} au {b.fin_jour:%d/%m}" if b.fin_jour else None,
                     f"écart {cs._fmt(float(b.ecart_l)).replace('-', '−')}, seuil {cs._fmt(float(b.seuil_l))}" if b.ecart_l is not None and b.seuil_l is not None else None,
                     b.motif) if x)
+        self._impossibles(bilans)
         ou = "Suivi Conso, bilan du site : "
         for s, st in self.statuts.items():
             d = {cs.A_QUALIFIER: ("Décision sur l'écart du bilan", f"{ou}qualifier l'écart (vol, vidange, fuite ou erreur de relevé)", "écart à qualifier"),
@@ -427,6 +428,24 @@ class _Audit:
                  CT.A_RECERTIFIER: ("Nouvelle décision : les chiffres ont changé depuis", f"{ou}reprendre la décision", "bilan à recertifier")}.get(st["statut"])
             if d and s in self.suivis:
                 self.ajouter(RELEVES, s, d[0], 3, "conso mesurée, mais pas encore certifiée", d[1], FM, detail=self.motifs.get(s), genre=d[2])
+
+    def _impossibles(self, bilans):
+        """Conso mesurée entre deux relevés plus forte que celle du GE en marche 24 h/24 : un relevé ou un mouvement est faux, ou du carburant a disparu."""
+        total, sites = 0.0, set()
+        for b in bilans:
+            cph = ((self.suivis.get(b.site_id) or {}).get("theorique_hcph") or {}).get("cph_l_h")
+            if not cph or not b.fin_jour or b.variation_retenue_l is None:
+                continue
+            v, plafond = float(b.variation_retenue_l), float(cph) * 24 * (b.fin_jour - b.debut_jour).days
+            if v <= max(plafond, cs.SEUIL_FIXE_L):
+                continue
+            total, sites = total + v, sites | {b.site_id}
+            self.ajouter(RELEVES, b.site_id, "Relevé ou mouvement à vérifier (conso mesurée impossible)", 3, "la conso du mois compte ces litres",
+                         "ENOC : vérifier les niveaux et les quantités des tickets ; sinon, déclarer la perte", ED_LOCAL, valeur=cs._fmt(v), jour=b.fin_jour, litres=v,
+                         detail=f"du {b.debut_jour:%d/%m} ({cs._fmt(float(b.debut_stock_l))}) au {b.fin_jour:%d/%m} ({cs._fmt(float(b.fin_stock_l))}), entrées "
+                                f"{cs._fmt(float(b.entrees_l or 0)).replace('-', '−')} ; le GE en marche 24 h/24 prendrait {cs._fmt(plafond)} au plus", genre="conso mesurée impossible")
+        if sites:
+            self.dire(RELEVES, f"{len(sites)} site(s) avec une conso mesurée plus forte que le GE en marche 24 h/24 : {cs._fmt(total)}, à vérifier dans ENOC en priorité")
 
     # ── 2. stock de départ ──
     def depart(self):

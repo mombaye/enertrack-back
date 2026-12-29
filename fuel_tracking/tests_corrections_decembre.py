@@ -49,7 +49,7 @@ def ticket(ref, site, fam="TRUCK", valide=None, reel_le=None, approuve=None, ree
 
 
 def heures_simulees():
-    """Heures × CPH de l'écran, à partir des litres par jour fixés pour le test (CPH de 1 L/h) : remplacements à démarrer."""
+    """Heures × CPH de l'écran, à partir des litres par jour fixés pour le test (CPH de 5 L/h) : remplacements à démarrer."""
     def hcph(fenetres):
         out = {}
         for s, (a, b) in fenetres.items():
@@ -57,7 +57,7 @@ def heures_simulees():
             vals = [v for j, v in (CC._th({s}, a, b).get(s) or {}).items() if a <= j <= b and v is not None]
             if n > 0:
                 x = round(sum(vals), 6) if vals else None
-                out[s] = {"litres": x, "heures": x, "source": "FMS" if vals else None, "cph_l_h": 1.0, "jours": n, "jours_vus": len(vals),
+                out[s] = {"litres": x, "heures": None if x is None else x / 5, "source": "FMS" if vals else None, "cph_l_h": 5.0, "jours": n, "jours_vus": len(vals),
                           "du": a.isoformat(), "au": b.isoformat(), "motif": None if vals else "temps de marche n.d.",
                           "reserve": "heures vues moins de la moitié du temps" if vals and 2 * len(vals) <= n else None, "alerte": None, "arret_confirme": False}
         return out

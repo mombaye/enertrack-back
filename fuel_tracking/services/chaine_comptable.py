@@ -578,7 +578,7 @@ class ArretConfirme(float):
     """0 L/j confirmé par le compteur horaire lu sur site aux deux dates (décision du 14/12/2026) : une alarme contraire ne le refuse pas."""
 
 
-MARCHE_MIN_H = 1.0   # heures dans le mois à partir desquelles un GE est dit « en marche » (même seuil que l'écran : TM_MARCHE_MIN_H)
+MARCHE_MIN_H = cs.MARCHE_MIN_H   # heures dans le mois à partir desquelles un GE est dit « en marche »
 MOIS_JOURS_MIN = 5   # en dessous, un mois commencé ne donne pas de taux : celui du mois précédent est repris
 
 
@@ -716,7 +716,7 @@ def _hcph_bilan(d: dict | None, a: date, b: date, th: dict | None) -> cs.HeuresC
     v = d["litres"] if vus >= n else taux * n
     if zero_contredit(taux, sum(h for j, h in getattr(th, "vues", {}).items() if a < j <= b)):
         return cs.HeuresCph(None, cs.TH_CONTREDIT)
-    return cs.HeuresCph(float(v))
+    return cs.HeuresCph(float(v), heures=d.get("heures"))
 
 
 def _theo_ecran_periode(sites: set[str], deb: date, fin: date) -> dict[str, float | None]:

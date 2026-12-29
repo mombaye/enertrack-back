@@ -178,6 +178,24 @@ class C8UneSeuleTheorique(Ecran, VraiMoteur):
         self.assertIsNone(L.objects.get(site_id="O", mois="2026-12").detail["theorique"])
         self.assertFalse([y for y in self.de(self.audit(), "O", DM.THEORIQUE) if "non certifiable" in y["consequence"]])
 
+    def test_conso_mesuree_impossible_signalee(self):
+        """STL_0633, MBR_0458 : la cuve perd plus que le GE en marche 24 h/24. L'audit le dit ; le verdict et les litres ne changent pas."""
+        for s in ("A", "I", "N"):
+            self.reel(s, D(2026, 11, 1), D(2026, 12, 28), (lambda j: {"dse_runtime_h": 0, "dg_on_runtime_h": 0}) if s == "N" else (lambda j: {}))
+        FuelSiteInventory.objects.update(dg_count=None)
+        self.base_ge("A", "I", "N")
+        self.mois(au=AU)
+        for s, v in (("A", 1100), ("I", 500), ("N", 2400)):      # 28 j x 24 h x 3 L/h = 2 016 L au plus ; 2 500 L disparus pour I
+            self.gardien(s, D(2026, 12, 28), v)
+        self.mois(au=AU)
+        self.assertEqual((self.etat("I")[0], self.etat("N")[0]), (cs.A_QUALIFIER, cs.NON_CALCULABLE))
+        self.assertEqual(self.motif("N"), f"conso théorique non calculable : {cs.TH_NON_FIABLE}")
+        r = self.audit()
+        ls = {x["site_id"]: x for x in r["lignes"] if x["genre"] == "conso mesurée impossible"}
+        self.assertEqual({s: x["litres"] for s, x in ls.items()}, {"I": 2500.0})
+        self.assertIn("au plus", ls["I"]["detail"])
+        self.assertTrue([y for y in self.de(r, "N", DM.THEORIQUE)])      # temps de marche non fiable : jamais oublié par l'audit
+
     def test_lecture_en_panne_les_verdicts_enregistres_restent(self):
         self.reel("A", D(2026, 11, 1), D(2026, 12, 28))
         FuelSiteInventory.objects.update(dg_count=None)

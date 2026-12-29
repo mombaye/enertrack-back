@@ -187,7 +187,8 @@ TH_DOUTE = "heures de marche écartées certains jours (source présente moins d
 TH_ENVOYE = "mois envoyé avec des jours sans heures de marche"
 TH_SANS_CPH = "jours de marche sans CPH calculable"
 TH_PEU, TH_ZERO = "trop de jours sans heures de marche", "0 L calculé alors que le site a été ravitaillé"
-TH_NON_FIABLE = "temps de marche non fiable : 0 h lue alors que la cuve a baissé"
+MARCHE_MIN_H = 1.0      # en dessous, le GE est dit à l'arrêt (même seuil que l'écran : TM_MARCHE_MIN_H)
+TH_NON_FIABLE = "temps de marche non fiable : moins de 1 h lue alors que la cuve a baissé"
 MOTIF_HCPH = "conso théorique : heures de marche retenues × CPH, comme dans Suivi Conso Fuel"
 
 
@@ -199,12 +200,14 @@ class ThBilan(NamedTuple):
     valeurs: Mapping[date, float] = {}
     cause: str = ""
     hcph: bool = False
+    heures: float | None = None
 
 
 class HeuresCph(NamedTuple):
     """Heures de marche retenues × CPH sur toute la période d'un bilan (C8), ou la cause de son absence (vide : celle du calcul par jour)."""
     litres: float | None
     cause: str = ""
+    heures: float | None = None
 
 
 @dataclass
@@ -304,7 +307,7 @@ class Contexte:
             return ThBilan(None, manque, cause=x.cause or cause)
         if x.litres <= 0 and self.recu(a, b) > 0:
             return ThBilan(None, manque, cause=TH_ZERO)
-        return ThBilan(x.litres, manque, {j: x.litres / (b - a).days for j in jours(a, b)}, hcph=True)
+        return ThBilan(x.litres, manque, {j: x.litres / (b - a).days for j in jours(a, b)}, hcph=True, heures=x.heures)
 
     def entrees(self, a: date, b: date, finance: bool = False) -> float:
         """Entrées nettes (livraisons + rajouts − retraits) sur ]a ; b]. `finance` : sans les livraisons déjà déclarées
@@ -532,7 +535,8 @@ def bilan_mesure(debut: Borne, fin: Borne | None, ctx: Contexte, au: date | None
     brute = debut.stock_l + e - fin.stock_l
     retenue = brute - p
     th = ctx.th_bilan(debut.jour, fin.jour, au)
-    if th.hcph and th.litres <= 0 and retenue > SEUIL_FIXE_L:       # C9.2 : 0 h lue, mais la cuve s'est vidée
+    # C9.2 : GE dit à l'arrêt (DBL_0069 : 0,1 h), mais la cuve s'est vidée
+    if th.hcph and retenue > SEUIL_FIXE_L and (th.litres <= 0 or (th.heures is not None and th.heures < MARCHE_MIN_H)):
         th = ThBilan(None, th.manque, cause=TH_NON_FIABLE)
     if th.manque and fige:
         th = ThBilan(None, th.manque, cause=TH_ENVOYE) if theo_fige is None else th._replace(litres=theo_fige, cause="")

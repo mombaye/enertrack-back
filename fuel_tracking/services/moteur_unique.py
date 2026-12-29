@@ -129,11 +129,12 @@ def fusion_theorique(ds: list[dict]) -> dict:
 
 
 def temps_non_fiable(detail: dict | None, baisse: float | None, du: str, au: str) -> str | None:
-    """C9.2 : 0 h de marche lue alors que la cuve a baissé entre deux relevés réels, au-delà de l'incertitude d'un relevé (50 L)."""
-    if not detail or detail.get("litres") is None or (detail.get("heures") or 0) > 0 or baisse is None or baisse <= cs.SEUIL_FIXE_L:
+    """C9.2 : GE dit à l'arrêt (moins de 1 h lue) alors que la cuve a baissé entre deux relevés réels, au-delà de l'incertitude d'un relevé (50 L)."""
+    h = (detail or {}).get("heures") or 0
+    if not detail or detail.get("litres") is None or h >= cs.MARCHE_MIN_H or baisse is None or baisse <= cs.SEUIL_FIXE_L:
         return None
     j = lambda x: f"{x[8:10]}/{x[5:7]}"  # noqa: E731
-    return f"temps de marche non fiable : 0 h lue ({detail.get('source') or 'source n.d.'}), alors que la cuve a baissé de {cs._fmt(baisse)} entre les relevés du {j(du)} et du {j(au)}"
+    return f"temps de marche non fiable : {f'{h:.1f}'.replace('.', ',') if h else 0} h lue ({detail.get('source') or 'source n.d.'}), alors que la cuve a baissé de {cs._fmt(baisse)} entre les relevés du {j(du)} et du {j(au)}"
 
 
 def _debut_fige(d1: date, ligne: dict) -> dict:

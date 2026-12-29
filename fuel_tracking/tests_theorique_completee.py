@@ -185,6 +185,9 @@ class SansJourParJour(SimpleTestCase):
         self.nd(bilan(self.c(cs.HeuresCph(0.0), LIVRE), s1=1400), cs.TH_ZERO)
         self.nd(bilan(self.c(cs.HeuresCph(0.0)), s1=380), cs.TH_NON_FIABLE)
         self.assertEqual(bilan(self.c(cs.HeuresCph(0.0)), s1=980).statut, cs.CERTIFIE)       # GE à l'arrêt, cuve stable
+        self.nd(bilan(self.c(cs.HeuresCph(0.1, heures=0.1)), s1=380), cs.TH_NON_FIABLE)      # DBL_0069 : 0,1 h lue, 595 L disparus
+        self.assertEqual(bilan(self.c(cs.HeuresCph(0.1, heures=0.1)), s1=980).statut, cs.CERTIFIE)
+        self.assertEqual(bilan(self.c(cs.HeuresCph(3.0, heures=1.0)), s1=380).statut, cs.A_QUALIFIER)     # GE en marche : écart à qualifier
 
     def test_contradiction_doute_et_attente_restent_nd(self):
         x = cs.HeuresCph(620.0)
@@ -214,14 +217,15 @@ class SansJourParJour(SimpleTestCase):
 
     def test_valeur_de_l_ecran(self):
         d = dict(litres=310.0, heures=100.0, jours=31, jours_vus=31, reserve=None, arret_confirme=False)
-        v = lambda th=None, **k: CC._hcph_bilan({**d, **k}, J0, J, th)  # noqa: E731
+        v = lambda th=None, **k: tuple(CC._hcph_bilan({**d, **k}, J0, J, th))[:2]  # noqa: E731
         self.assertEqual(v(), (310.0, ""))
         self.assertEqual(v(jours_vus=20), (310 / 20 * 31, ""))                   # jours sans heures : au taux des jours vus
         self.assertEqual(v(jours_vus=15), (None, cs.TH_PEU))
         self.assertEqual(v(reserve="heures à confirmer"), (None, cs.TH_DOUTE))
         self.assertEqual(v(litres=None), (None, cs.TH_SANS_CPH))
         self.assertEqual(v(litres=None, heures=None), (None, ""))
-        self.assertEqual(CC._hcph_bilan(None, J0, J, None), (None, ""))
+        self.assertEqual(CC._hcph_bilan(None, J0, J, None), cs.HeuresCph(None))
+        self.assertEqual(CC._hcph_bilan(d, J0, J, None).heures, 100.0)
         th = CC.JoursTh()
         self.assertEqual(v(th, litres=0.0, heures=0.0), (0.0, ""))
         th.vues = {D(2026, 12, 3): 5.0}
