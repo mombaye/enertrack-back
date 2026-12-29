@@ -1035,6 +1035,25 @@ def bloc_vide(motif: str | None) -> dict:
             "jours_ouverts": None, "motif": motif}
 
 
+def dernier_releve(debut: Borne, fin: Borne | None, donnees: Iterable[Donnee], capacite_l: float | None, jusqu_au: date, ouvre: date, ferme: date) -> dict:
+    """§ 3.4 : dernier relevé réel connu d'un site, à sa date, avec sa source ; pour information. Il ne ferme pas le mois et n'entre dans aucun
+    calcul quand il est pris avant la fenêtre [`ouvre` ; `ferme`]. Une estimation ou un ticket refusé n'est pas un relevé réel."""
+    if fin is not None:
+        b, remarque = fin, None
+    else:
+        rang = {s: i for i, s in enumerate(ordre_sources())}
+        b, remarque = debut, "relevé de départ : aucun relevé valable depuis"
+        for d in sorted((d for d in donnees if debut.jour < d.jour <= jusqu_au and not d.estimee), key=lambda d: (-d.jour.toordinal(), rang.get(d.source, 99), d.ref)):
+            v, _motif = valeur_borne(d, capacite_l)
+            if v is not None:
+                b = borne_de(d, v)
+                remarque = f"trop tôt pour fermer le mois : relevé attendu entre le {_d(ouvre)} et le {_d(ferme)}" if d.jour < ouvre else "non retenu comme relevé de fin"
+                break
+    src = next((d for d in donnees if d.jour == b.jour and d.source == b.source and d.ref == b.ref), None)
+    return {"date": b.jour.isoformat(), "quantite_l": _r(b.stock_l), "source": _libelle_borne(b, src), "ref": b.ref or None,
+            "mention": b.motif_non_certifiable, "remarque": remarque, "ferme_le_mois": fin is not None}
+
+
 def refus_en_texte(liste: Sequence[dict]) -> dict:
     """Tickets refusés comme borne : nombre, liste et motifs, dans le même ordre."""
     j = lambda x: f"{x[8:10]}/{x[5:7]}"  # noqa: E731
@@ -1045,22 +1064,25 @@ def refus_en_texte(liste: Sequence[dict]) -> dict:
 def vue_bornes(debut: Borne, fin: Borne | None, j: date, donnees: Sequence[Donnee], capacite_l: float | None, au: date, depuis: date) -> dict:
     """C7 : les deux bornes de la chaîne terrain, à leur date et avec leur source réelles, sans aucune quantité projetée. `depuis` : les tickets
     refusés sont ceux de ]depuis ; J + 5]. Même contrôle, donc même motif, que l'onglet « Mouvements ENOC »."""
+    lo, hi = j - timedelta(days=FENETRE_AVANT_J), j + timedelta(days=FENETRE_APRES_J)
+    dernier = dernier_releve(debut, fin, donnees, capacite_l, min(hi, au), lo, hi)
     if fin is not None:
         final = _bloc_borne(fin, donnees, capacite_l)
     else:
-        n, lo = (j - debut.jour).days, j - timedelta(days=FENETRE_AVANT_J)
+        n = (j - debut.jour).days
         hors = releve_depuis(donnees, debut.jour, lo - timedelta(days=1), capacite_l)
-        final = {**bloc_vide(f"aucun relevé valable entre le {_d(lo)} et le {_d(j + timedelta(days=FENETRE_APRES_J))}"
+        final = {**bloc_vide(f"aucun relevé valable entre le {_d(lo)} et le {_d(hi)}"
                              + (f" ; dernier relevé lu : {hors.libelle}" if hors else "")),
-                 "source": f"PÉRIODE OUVERTE ({n} j depuis le dernier relevé)", "jours_ouverts": n}
+                 # un relevé plus récent, mais pris trop tôt, est connu : les jours comptés partent du relevé de départ, pas de lui
+                 "source": f"PÉRIODE OUVERTE ({n} j depuis le {'dernier relevé' if dernier['date'] == debut.jour.isoformat() else 'relevé de départ'})", "jours_ouverts": n}
     refus, vus = [], set()
-    for d in sorted((d for d in donnees if d.source == REFUELING and depuis < d.jour <= min(j + timedelta(days=FENETRE_APRES_J), au)),
+    for d in sorted((d for d in donnees if d.source == REFUELING and depuis < d.jour <= min(hi, au)),
                     key=lambda d: (d.jour, d.ref)):
         v, motif = valeur_borne(d, capacite_l)
         if v is None and (d.ref, d.jour) not in vus:
             vus.add((d.ref, d.jour))
             refus.append({"ref": d.ref or None, "jour": d.jour.isoformat(), "motif": motif})
-    return {"initial": _bloc_borne(debut, donnees, capacite_l), "final": final, "tickets_refuses": refus_en_texte(refus)}
+    return {"initial": _bloc_borne(debut, donnees, capacite_l), "final": final, "dernier": dernier, "tickets_refuses": refus_en_texte(refus)}
 
 
 def vue_terrain(annee: int, mois: int, bilans: Sequence[Bilan], depart: Borne, donnees: Sequence[Donnee], capacite_l: float | None, au: date) -> dict:

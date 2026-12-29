@@ -36,6 +36,7 @@ FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor"
         "taux_charge", "cph_l_h", "cph_min_l_h", "cph_median_l_h", "cph_max_l_h", "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_source")) \
     + ("boost.sous_palier", "analyse_variation.conso_boost_l", "conso_estimee.conso_l", "conso_estimee.source", "conso_estimee.stock_final_l") \
     + tuple(f"{b}.{k}" for b in ("stock_initial_terrain", "stock_final_terrain") for k in ("date", "terrain_l", "gardiennage_l", "fms_l", "retenue_l", "source")) \
+    + tuple(f"dernier_releve.{k}" for k in ("date", "quantite_l", "source", "remarque", "fms_date", "fms_l")) \
     + ("tickets_refuses.libelle", "tickets_refuses.motifs", "analyse_variation.certification.statut") \
     + tuple(f"estimation_theorique.{k}" for k in ("tm_ge_status1_h", "p5_ge_kw", "p5_ge_min_kw", "p5_ge_max_kw")) \
     + tuple(f"analyse_variation.{k}" for k in ("conso_theorique_retenue_l", "variation_l", "grande_difference", "delta_l", "alerte", "tolerance_l",

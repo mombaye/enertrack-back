@@ -408,6 +408,10 @@ class Command(BaseCommand):
         self.dire(not sans and not faux, "C7 v5", "Blocs de stock : vrais relevés, à leur date ; aucune quantité projetée", f"{sum(1 for z in rows.values() if (z.get('stock_final_terrain') or {}).get('retenue_l') is not None)} "
                   f"relevé(s) de fin, {sum(1 for z in rows.values() if (z.get('stock_final_terrain') or {}).get('jours_ouverts') is not None)} période(s) ouverte(s)"
                   + (f" ; {len(sans)} site(s) sans bloc → calculer_chaine_comptable --mois {o['mois']}" if sans else ""))
+        dr = {s: z.get("dernier_releve") or {} for s, z in rows.items()}
+        ouverts = [s for s, z in rows.items() if (z.get("stock_final_terrain") or {}).get("jours_ouverts") is not None]
+        self.dire(None, "§ 3.4", "Dernier relevé réel connu, pour information", f"{sum(1 for x in dr.values() if x.get('date'))} site(s) avec une date ; sur {len(ouverts)} période(s) ouverte(s) : "
+                  f"{sum(1 for s in ouverts if (dr[s].get('date') or '') > o['mois'])} avec un relevé réel du mois, trop tôt pour le fermer, {sum(1 for s in ouverts if dr[s].get('fms_date'))} avec un niveau Fuel Sensor")
         for s in ("BKL_0098", "DBL_0069", "ZIG_1292"):
             z = rows.get(s)
             t = (z or {}).get("tickets_refuses") or {}

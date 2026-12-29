@@ -3623,6 +3623,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     # colonnes d'information (compteurs, puissances). Stocks, flux, conso et certification viennent des chaînes de stock.
     if MU.appliquer(rows, *MU.periode_des_lignes(rows)):
         fuel_sensor_des_bornes(rows)
+        fuel_sensor_recent(rows, *MU.periode_des_lignes(rows))
         for r in rows:
             if not r.get("moteur"):
                 continue
@@ -4073,7 +4074,8 @@ TOTAL_FIELDS = {
     "conso_estimee": ("conso_l", "stock_final_l", "stock_initial_l"),
 }
 # Colonnes texte : « total » = nombre de sites renseignés (case vide / « n.d. » non comptée)
-TOTAL_COUNTS = {"estimation_theorique": ("fabricant_ge", "type_ge", "source_ge", "tm_source", "p_retenue_source")}
+TOTAL_COUNTS = {"estimation_theorique": ("fabricant_ge", "type_ge", "source_ge", "tm_source", "p_retenue_source"),
+                "stock_final_terrain": ("date",), "dernier_releve": ("date", "fms_date")}
 # Colonnes à deux valeurs : « total » = nombre de sites avec la valeur signalée (1ʳᵉ), `sites` = nombre de sites renseignés
 TOTAL_OUI = {"estimation_theorique": {"tm_terrain_controle": ("En écart", "Cohérent", "Non comparable")},
              "analyse_variation": {"grande_difference": ("Oui", "Non"),
@@ -4088,6 +4090,19 @@ def fuel_sensor_des_bornes(rows: list[dict]) -> None:
     pts = _snowflake_points({(s, d) for s, d, _ in blocs}) [0] if blocs else {}
     for s, d, b in blocs:
         b["fms_l"] = (pts.get((s, d)) or {}).get("niveau_l")
+
+
+def fuel_sensor_recent(rows: list[dict], d1: date, d2: date) -> None:
+    """Dernier niveau du Fuel Sensor reçu dans la période (faits Snowflake déjà en base), à côté du dernier relevé réel. Information seulement :
+    l'addendum v1.2.1 (§ 2) ne l'admet pas comme relevé."""
+    from fuel_tracking.models import FuelSiteDailyFacts as F
+
+    blocs = {str(r["site_id"]).upper(): r["dernier_releve"] for r in rows if r.get("dernier_releve") is not None}
+    vus = {str(s).upper(): (j, float(v)) for s, j, v in F.objects.filter(site_id__in=list(blocs), fms_level_l__gte=0, date__range=(d1, d2))
+           .order_by("site_id", "-date").distinct("site_id").values_list("site_id", "date", "fms_level_l")} if blocs else {}
+    for s, b in blocs.items():
+        j, v = vus.get(s, (None, None))
+        b["fms_date"], b["fms_l"] = j.isoformat() if j else None, v
 
 
 def enriched_copy(rows: list[dict], seuil: str | None = None, seuil_target: str | None = None,

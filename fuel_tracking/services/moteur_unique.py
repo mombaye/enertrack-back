@@ -275,7 +275,7 @@ def _terrain(ls: list[dict]) -> dict:
         return ts[0]
     tr = [t["tickets_refuses"] for t in ts]
     vus = {(y["ref"], y["jour"]): y for t in tr for y in t.get("liste") or []}      # un ticket de J + 1 à J + 5 est lu par deux mois
-    return {"initial": ts[0]["initial"], "final": ts[-1]["final"],
+    return {"initial": ts[0]["initial"], "final": ts[-1]["final"], "dernier": ts[-1].get("dernier"),
             "tickets_refuses": next((t for t in tr if t.get("motif_nd")), None) or cs.refus_en_texte([vus[k] for k in sorted(vus, key=lambda k: (k[1], k[0] or ""))])}
 
 
@@ -454,6 +454,9 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
         t_ = v.get("terrain") or {}
         row["stock_initial_terrain"] = dict(t_.get("initial") or cs.bloc_vide(v.get("motif")))
         row["stock_final_terrain"] = dict(t_.get("final") or cs.bloc_vide(v.get("motif")))
+        # § 3.4 : dernier relevé réel connu, même quand il ne ferme pas le mois ; pour information, aucun calcul ne le lit
+        row["dernier_releve"] = dict(t_.get("dernier") or {"date": None, "quantite_l": None, "source": None, "remarque": None, "motif": (
+            "dernier relevé pas encore calculé : relancer le calcul du mois" if (t_.get("initial") or {}).get("date") else (t_.get("initial") or {}).get("motif") or v.get("motif"))})
         row["tickets_refuses"] = t_.get("tickets_refuses") or {"motif_nd": v.get("motif")}
         row["moteur"].update(type=r["type"], vols_a_instruire_l=vols.get(s), hors_chaine=panne is None and s not in r["sites"])
         deb, fin = v.get("debut") or {}, v.get("fin") or {}

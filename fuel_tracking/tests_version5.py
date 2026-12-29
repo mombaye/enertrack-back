@@ -329,8 +329,45 @@ class C7BlocsDeStock(SimpleTestCase):
         b = cs.bilan_mesure(borne(D(2026, 11, 30), 300, "CLOTURE_NOV"), cs.borne_de(t, 160), cs.Contexte(), mois=(2026, 12))
         self.assertEqual(self.vue(D(2026, 11, 30), 300, [t], [b])["final"]["source"], "Ticket refueling (niveau avant + quantité)")
 
+    def test_dernier_releve_connu_sans_fermer_le_mois(self):
+        """§ 3.4 : le relevé du 10/12 est montré à sa date, la date finale reste vide (C7)."""
+        bon, refuse = tk(D(2026, 12, 10), 100, 105, 205), tk(D(2026, 12, 20), 300, 100, 210, ref="FUEL-2")
+        estime = cs.Donnee(D(2026, 12, 22), cs.RELEVE_ENOC, stock_l=90, estimee=True)
+        v = self.vue(D(2026, 11, 19), 106.1, [bon, refuse, estime])
+        d = v["dernier"]
+        self.assertEqual((d["date"], d["quantite_l"], d["source"], d["ref"], d["ferme_le_mois"]), ("2026-12-10", 205, "Ticket refueling (niveau après)", "FUEL-1", False))
+        self.assertEqual(d["remarque"], "trop tôt pour fermer le mois : relevé attendu entre le 16/12/2026 et le 05/01/2027")
+        f = v["final"]
+        self.assertEqual((f["date"], f["retenue_l"], f["source"]), (None, None, "PÉRIODE OUVERTE (42 j depuis le relevé de départ)"))
+
+    def test_dernier_releve_sans_rien_de_neuf_ou_periode_fermee(self):
+        d = self.vue(D(2026, 11, 19), 106.1)["dernier"]
+        self.assertEqual((d["date"], d["quantite_l"], d["source"], d["remarque"]), ("2026-11-19", 106.1, "Clôture de novembre (CK)", "relevé de départ : aucun relevé valable depuis"))
+        tot, fin = cs.Donnee(D(2026, 12, 8), cs.RELEVE_ENOC, stock_l=250), cs.Donnee(D(2026, 12, 28), cs.RELEVE_ENOC, stock_l=150)
+        b = cs.bilan_mesure(borne(D(2026, 11, 30), 300, "CLOTURE_NOV"), cs.borne_de(fin, 150), cs.Contexte(), mois=(2026, 12))
+        d = self.vue(D(2026, 11, 30), 300, [tot, fin], [b])["dernier"]
+        self.assertEqual((d["date"], d["quantite_l"], d["remarque"], d["ferme_le_mois"]), ("2026-12-28", 150, None, True))
+
 
 class C7Ecran(Base):
+    def test_dernier_releve_et_fuel_sensor_ne_changent_aucun_calcul(self):
+        from fuel_tracking.models import FuelSiteDailyFacts as F
+        from fuel_tracking.services import stock_initial_sources as SI
+
+        demarrage("SIM_01", ce=D(2026, 11, 25), ck=500, cm=450)
+        self.rythme["SIM_01"] = 5
+        self.base_ge("SIM_01")
+        self.mois(au=AU)
+        avant = self.lignes()["SIM_01"]
+        for j, v in ((D(2026, 11, 30), 900), (D(2026, 12, 12), 333), (D(2026, 12, 27), 210), (D(2026, 12, 28), None)):
+            F.objects.create(country="SENEGAL", data_id=990000 + j.toordinal() % 1000, site_id="SIM_01", date=j, fms_level_l=v)
+        r = self.lignes()["SIM_01"]
+        self.assertEqual((r["dernier_releve"]["fms_date"], r["dernier_releve"]["fms_l"]), ("2026-12-27", 210.0))
+        self.assertEqual((r["stock_final_terrain"]["date"], r["stock_final_terrain"]["retenue_l"]), (None, None))
+        self.assertEqual((r["moteur"]["conso_l"], r["moteur"]["statut"], r["estimation_stock"]), (avant["moteur"]["conso_l"], avant["moteur"]["statut"], avant["estimation_stock"]))
+        tot = SI.totals([r], enriched=True)
+        self.assertEqual((tot["dernier_releve"]["date"]["total"], tot["dernier_releve"]["fms_date"]["total"], tot["stock_final_terrain"]["date"]["total"]), (1, 1, 0))
+
     def test_ecran_filtres_et_stock_projete_a_part(self):
         demarrage("BKL_0098", ce=D(2026, 11, 19), ck=106.1, cm=100.26)
         demarrage("ZIG_1292", ce=D(2026, 11, 25), ck=800, cm=700)
@@ -347,6 +384,8 @@ class C7Ecran(Base):
         self.assertTrue(r["estimation_stock"]["stock_fin_statut"].startswith("ESTIMÉ PROJETÉ"))
         self.assertFalse([s for s, x in rows.items() if x["stock_initial_terrain"]["date"] == "2026-12-01"])
         self.assertEqual(rows["ZIG_1292"]["tickets_refuses"]["motifs"], "niveau après incohérent (écart −190 L)")
+        self.assertEqual((r["dernier_releve"]["date"], r["dernier_releve"]["quantite_l"], r["dernier_releve"]["fms_date"]), ("2026-11-19", 106.1, None))
+        self.assertEqual(set(self.lignes(filtres_colonnes=json.dumps({"dernier_releve.date": ["2026-11-19"]}))), {"BKL_0098"})
         f = self.lignes(filtres_colonnes=json.dumps({"tickets_refuses.motifs": ["niveau après incohérent (écart −190 L)"]}))
         self.assertEqual(set(f), {"ZIG_1292"})
 
