@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -48,6 +49,7 @@ OU_CUVE = "Configuration → cuves du site, ou prochain fichier « Base cuves »
 OU_GE = "Configuration → référentiel des GE, ou prochain fichier « Base GE »"
 FICHIERS_SUIVIS = ("LOLIFORCE", "SCSS", "CLOSING", "BASE_GE", "BASE_CUVES", "FIABILITE_CAPTEURS", "TARGET_FUEL", "TERRAIN_MENSUEL")
 GARDIENNAGE = {"LOLIFORCE": "Loliforce", "SCSS": "SCSS"}
+RETARD_RECEPTION_J = 5      # jours récents pas reçus au complet pour le parc : au-delà, l'audit le dit en tête
 RETARD_SNOWFLAKE_J = 2      # heures de marche : au-delà, le retard est signalé (la synchro relit la veille)
 MESURES_MAX = 3             # mesures non retenues citées par site
 CALCUL = "python manage.py calculer_chaine_comptable --mois"
@@ -485,7 +487,7 @@ class _Audit:
         hors_reseau = {s.upper() for s, g in INV.objects.filter(site_id__in=sites).values_list("site_id", "grid_supply") if is_off_grid(g)}
         lo = min([self.d0 - timedelta(days=8)] + [d for bs in self.bilans.values() for d, _f in bs])
         jours: dict[str, set] = defaultdict(set)
-        marche, puissance, par_jour = defaultdict(set), set(), Counter()
+        marche, puissance = defaultdict(set), set()
         for s, j, dse, dg, tr, red, *kw in F.objects.filter(site_id__in=sites, date__range=(lo, self.au - timedelta(days=1))).values_list(
                 "site_id", "date", "dse_runtime_h", "dg_on_runtime_h", "tracker_runtime_h", "rectifier_slots", "rect_power_median_kw", "load_dc_w",
                 "ge5_median_kw", "dg_production_kwh"):
@@ -493,7 +495,6 @@ class _Audit:
             lues = [v for v in (dse, dg, tr) if v is not None and 0 <= v <= 24]
             if (lues or ((red or 0) > 0 and s in hors_reseau)) and j not in jours[s]:
                 jours[s].add(j)
-                par_jour[j] += 1
             if self.d0 <= j <= self.fin:
                 if any(lues):
                     marche[s].add(j)
@@ -502,8 +503,15 @@ class _Audit:
         self.heures_au = _cc().jours_attendus(self.au)[0]        # même jour que le calcul
         if self.heures_au is None:
             return {}
-        for j in sorted(j for j in par_jour if j > self.heures_au)[-3:]:
-            self.dire(THEORIQUE, f"{j:%d/%m} : heures reçues pour {par_jour[j]} site(s) sur {len(sites)} seulement, jour pas encore compté")
+        rec = _cc().reception_heures(self.au)
+        attente = list(cs.jours(self.heures_au, self.au - timedelta(days=1)))
+        for j in attente[-3:]:
+            x = rec["jours"].get(j, (0, 0))
+            self.dire(THEORIQUE, f"{j:%d/%m} : heures reçues pour {x[0]} site(s), dont {x[1]} avec le rapport du GE ; il en faut {math.ceil(rec['seuils'][0])} "
+                                 f"et {math.ceil(rec['seuils'][1])} : jour pas encore compté")
+        if len(attente) > RETARD_RECEPTION_J:
+            self.avertissements.append(f"Heures de marche : aucun jour reçu au complet depuis le {self.heures_au:%d/%m/%Y}, soit {len(attente)} jours. "
+                                       "Les bilans avec un jour manquant restent en attente : vérifier la synchronisation Snowflake.")
         b = min(self.fin, self.heures_au)
         return {s: {"jours": sum(1 for j in js if self.d0 <= j <= b), "marche": sum(1 for j in marche[s] if j <= b), "puissance": s in puissance,
                     "dernier": max(js), "dates": js} for s, js in jours.items() if js}
@@ -668,7 +676,8 @@ class _Audit:
                                  f"{min(limites):%d/%m} pour les plus pressés (date de chaque site dans le classeur)")
         if self.heures_au:
             pleins = sum(1 for s in self.suivis if (h.get(s) or {}).get("jours", 0) >= ecoules)
-            self.dire(THEORIQUE, f"heures en base jusqu'au {_j(self.heures_au)} : {pleins} sites sur {len(self.suivis)} ont leurs {ecoules} jours")
+            self.dire(THEORIQUE, f"heures en base jusqu'au {_j(self.heures_au)} : "
+                                 + (f"{pleins} sites sur {len(self.suivis)} ont leurs {ecoules} jours" if ecoules else "aucun jour du mois reçu au complet"))
 
     # ── 4. cuves ──
     def cuves(self):

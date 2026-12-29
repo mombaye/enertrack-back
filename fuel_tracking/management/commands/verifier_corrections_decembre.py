@@ -417,6 +417,16 @@ class Command(BaseCommand):
         e_ = lambda z: z.get("estimation_theorique") or {}  # noqa: E731
         trop = [s for s, z in rows.items() if e_(z).get("tm_retenu_h") is not None and e_(z).get("tm_fenetre_h") and e_(z)["tm_retenu_h"] > e_(z)["tm_fenetre_h"] + .01]
         red = [s for s, z in rows.items() if e_(z).get("tm_dg_on_h") is not None and "rectifier" in str(e_(z).get("tm_source") or "").lower()]
+        from fuel_tracking.services import donnees_manquantes as DM
+
+        auj = timezone.localdate()
+        rec = CC.reception_heures(auj)
+        dernier = max(rec["recus"], default=None)
+        retard = (auj - dernier).days - 1 if dernier else None
+        hier = rec["jours"].get(auj - timedelta(days=1), (0, 0))
+        self.dire(bool(dernier) and retard <= DM.RETARD_RECEPTION_J, "C9 v5", "Heures de marche reçues de Snowflake jusqu'à ces derniers jours",
+                  (f"dernier jour reçu au complet : {dernier:%d/%m/%Y} ; hier : {hier[0]} site(s), dont {hier[1]} avec le rapport du GE "
+                   f"(il en faut {rec['seuils'][0]:.0f} et {rec['seuils'][1]:.0f})" if dernier else "aucune heure de marche en base"))
         self.dire(not trop and not red, "C9 v5", "Temps de marche : jamais plus que la période, jamais le redresseur quand day_dg_on existe",
                   f"{len(trop)} dépassement(s) {trop[:5]}, {len(red)} redresseur(s) {red[:5]} ; {sum(1 for z in rows.values() if e_(z).get('tm_non_fiable'))} temps de marche non fiable(s)")
         for s in ("BKL_1113", "BKL_1474", "DBL_0376", "DBL_0069"):

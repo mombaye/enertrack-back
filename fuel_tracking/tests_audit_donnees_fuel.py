@@ -582,7 +582,7 @@ class Relecture(Base):
         self.assertEqual(r["synthese"]["heures_au"], "2026-12-27")
         self.assertEqual([x for x in r["lignes"] if x["theme"] == DM.THEORIQUE], [])
         t = self.section(r, DM.THEORIQUE)["resume"]
-        self.assertIn("28/12 : heures reçues pour 1 site(s) sur 10 seulement, jour pas encore compté", t)
+        self.assertIn("28/12 : heures reçues pour 1 site(s), dont 1 avec le rapport du GE ; il en faut 8 et 8 : jour pas encore compté", t)
         self.assertTrue(any("10 sites sur 10 ont leurs 27 jours" in x for x in t))
 
     def test_7_site_booste(self):

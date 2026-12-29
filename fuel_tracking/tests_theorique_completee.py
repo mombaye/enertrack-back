@@ -495,6 +495,38 @@ class VraiMoteur(Base):
         self.mois(au=self.au)
         self.assertEqual(self.etat(), (cs.A_QUALIFIER, 1440.0))
 
+    def test_sites_sortis_du_suivi_ne_bloquent_pas_decembre(self):
+        """Production, 29/12/2026 : des sites synchronisés jusqu'au 25/11, puis plus suivis, faisaient passer tout décembre pour « pas reçu » ;
+        un bilan fermé avec un jour sans heures restait alors en attente au lieu d'être complété."""
+        for s in "ABCDEF":
+            self.reel(s, D(2026, 11, 1), D(2026, 12, 28), lambda j, s=s: None if (s, j) == ("A", D(2026, 12, 10)) else {})
+        for i in range(9):          # jamais dans la chaîne ni dans la Base GE
+            self.faits(f"HORS{i}", 100 + i, D(2026, 11, 1), D(2026, 11, 25))
+        self.base_ge(*"ABCDEF")
+        self.gardien("A", D(2026, 12, 28), 3000 - 1680)
+        self.assertEqual(CC.jours_attendus(self.au)[0], D(2026, 12, 28))
+        self.mois(au=self.au)
+        self.assertEqual(self.etat(), (cs.CERTIFIE, 1680.0))
+        r = self.audit()
+        self.assertEqual((r["synthese"]["heures_au"], [x for x in r["avertissements"] if "Heures de marche" in x]), ("2026-12-28", []))
+
+    def test_baisse_durable_du_nombre_de_sites_recus(self):
+        """3 sites suivis sur 10 n'émettent plus depuis le 26/11 : les 7 autres sont reçus, décembre n'est pas « en attente »."""
+        for i in range(10):
+            self.reel(f"S{i}", D(2026, 11, 1), D(2026, 11, 25) if i < 3 else D(2026, 12, 28))
+        self.base_ge(*(f"S{i}" for i in range(10)))
+        self.assertEqual(CC.jours_attendus(self.au), (D(2026, 12, 28), frozenset()))
+
+    def test_long_retard_de_snowflake_quelques_sites_ne_font_pas_le_parc(self):
+        """Parc reçu jusqu'au 05/12, 2 sites sur 10 encore reçus pendant 23 jours : toujours en attente, et l'audit le dit."""
+        for i in range(10):
+            self.reel(f"S{i}", D(2026, 11, 1), D(2026, 12, 28) if i < 2 else D(2026, 12, 5))
+        self.base_ge(*(f"S{i}" for i in range(10)))
+        self.assertEqual(CC.jours_attendus(self.au)[0], D(2026, 12, 5))
+        self.mois(au=self.au)
+        r = self.audit()
+        self.assertTrue(any("aucun jour reçu au complet depuis le 05/12/2026, soit 23 jours" in x for x in r["avertissements"]), r["avertissements"])
+
     def test_compteur_terrain_discontinu_n_est_pas_une_journee_recue(self):
         self.reel("A", D(2026, 11, 20), D(2026, 12, 28),
                   lambda j: {} if j <= D(2026, 12, 20) else {"dse_runtime_h": None, "dg_on_runtime_h": None, "tracker_runtime_h": 5, "tracker_covered_min": 300})

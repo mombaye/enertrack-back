@@ -360,25 +360,42 @@ def _vues_hors_inventaire(out: dict, sites: set[str], d0: date, d1: date) -> Non
             v[j] = max(v.get(j, 0.0), h)
 
 
-PART_SITES_JOUR = 0.8       # jour d'heures « reçu » : au moins 80 % des sites du meilleur jour des 60 derniers, pour toutes les sources et
-                            # pour le rapport des GE (contrôleur, alarme), qui n'arrive pas en même temps que les compteurs terrain
+PART_SITES_JOUR = 0.8       # jour d'heures « reçu » : au moins 80 % des sites d'un jour habituel, pour toutes les sources et pour le rapport
+                            # des GE (contrôleur, alarme), qui n'arrive pas en même temps que les compteurs terrain
+PART_NIVEAU_MIN = 0.5       # un jour habituel compte au moins la moitié des sites du meilleur jour : quelques sites encore reçus pendant un
+                            # long retard de Snowflake ne deviennent pas l'habitude
 RATTRAPAGE_J = 35           # la synchronisation de nuit relit les 35 derniers jours : au-delà, un jour absent ne viendra plus
+
+
+def reception_heures(au: date) -> dict:
+    """Heures de marche reçues de Snowflake, jour par jour, pour les sites suivis (avec cuve à la clôture de départ ou dans la Base GE).
+    Jour habituel = médiane des 35 derniers jours, pas le meilleur jour : une baisse durable du nombre de sites (site sorti du suivi, capteurs
+    arrêtés) ne fait pas passer tous les jours suivants pour « pas encore reçus » (constaté en production le 29/12/2026).
+    {recus, jours : {jour: (sites toutes sources, sites du rapport des GE)}, seuils}."""
+    from statistics import median
+
+    from django.db.models import Count, Q
+
+    from fuel_tracking.models import DemarrageChaineStock as Dem, FuelSiteDailyFacts as F
+    from fuel_tracking.services.cph_engine import TRACKER_MIN_COVERAGE_MIN
+
+    suivis = {d.site_id for d in Dem.objects.all() if not sans_cuve(d)} | set(sites_base_ge())
+    rapport = Q(dse_runtime_h__range=(0, 24)) | Q(dg_on_runtime_h__range=(0, 24))
+    q = F.objects.filter(rapport | Q(tracker_runtime_h__range=(0, 24), tracker_covered_min__gte=TRACKER_MIN_COVERAGE_MIN),
+                         date__range=(au - timedelta(days=60), au - timedelta(days=1)))
+    if suivis:
+        q = q.filter(site_id__in=suivis)
+    n = {j: tuple(x) for j, *x in q.order_by().values_list("date").annotate(n=Count("site_id", distinct=True),
+                                                                           r=Count("site_id", distinct=True, filter=rapport))}
+    recents = [x for j, x in n.items() if j >= au - timedelta(days=RATTRAPAGE_J)]
+    seuils = tuple(PART_SITES_JOUR * max(median(r), PART_NIVEAU_MIN * max(x)) for r, x in zip(zip(*(recents or n.values())), zip(*n.values())))
+    return {"recus": {j for j, x in n.items() if all(a >= b for a, b in zip(x, seuils))}, "jours": n, "seuils": seuils}
 
 
 def jours_attendus(au: date) -> tuple[date | None, frozenset[date]]:
     """(dernier jour d'heures de marche reçu de Snowflake pour la plupart des sites, jours récents pas encore reçus). Compté sur tout le
-    parc, même pour le calcul d'un seul site, et seulement avec des heures utilisables par le moteur CPH."""
-    from django.db.models import Count, Q
-
-    from fuel_tracking.models import FuelSiteDailyFacts as F
-    from fuel_tracking.services.cph_engine import TRACKER_MIN_COVERAGE_MIN
-
-    rapport = Q(dse_runtime_h__range=(0, 24)) | Q(dg_on_runtime_h__range=(0, 24))
-    n = {j: x for j, *x in F.objects.filter(rapport | Q(tracker_runtime_h__range=(0, 24), tracker_covered_min__gte=TRACKER_MIN_COVERAGE_MIN),
-                                            date__range=(au - timedelta(days=60), au - timedelta(days=1)))
-         .order_by().values_list("date").annotate(n=Count("site_id", distinct=True), r=Count("site_id", distinct=True, filter=rapport))}
-    seuils = [PART_SITES_JOUR * max(x) for x in zip(*n.values())]
-    recus = {j for j, x in n.items() if all(a >= b for a, b in zip(x, seuils))}
+    parc suivi, même pour le calcul d'un seul site, et seulement avec des heures utilisables par le moteur CPH."""
+    recus = reception_heures(au)["recus"]
     if not recus:
         return None, frozenset()
     return max(recus), frozenset(j for j in _jours(au - timedelta(days=RATTRAPAGE_J), au - timedelta(days=1)) if j not in recus)
