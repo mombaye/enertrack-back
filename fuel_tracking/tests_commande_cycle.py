@@ -224,6 +224,10 @@ class CycleApiTests(TestCase):
             r2 = self.c.post(url + "calculer/", {"mois": "2026-12"}, format="json")      # second clic : pas de second calcul
         self.assertEqual((r.status_code, r2.status_code, r.json()["en_cours"]), (202, 202, True))
         delay.assert_called_once_with("2026-12", self.fm.pk)
+        from celery.app.routes import MapRoute
+        from django.conf import settings
+
+        self.assertEqual(MapRoute(settings.CELERY_TASK_ROUTES)(tasks.commande_cycle_calculer.name)["queue"], "fuel")   # jamais derrière les synchros
         self.assertEqual(self.c.get(url + "?mois=2026-12").json()["calcul"]["statut"], "EN_COURS")
         with mock.patch.object(C, "calculer", side_effect=RuntimeError("x")), self.assertRaises(RuntimeError):
             tasks.commande_cycle_calculer("2026-12", self.fm.pk)

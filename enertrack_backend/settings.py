@@ -253,6 +253,7 @@ CELERY_TASK_ROUTES = {
     "fuel_tracking.warm_conso_cache": {"queue": "fuel"},                   # préchauffage de l'écran Suivi Conso
     "fuel_tracking.refresh_ge_info": {"queue": "fuel"},                    # fabricant / type de GE (Suivi Conso)
     "fuel_tracking.validation_conso_v12_run": {"queue": "fuel"},           # contrôle conso v1.2 lancé depuis l'écran
+    "fuel_tracking.commande_cycle_calculer": {"queue": "fuel"},            # Commande Fuel calculée depuis l'écran
     # Toutes les autres tâches carburant (synchros Snowflake / ENOC planifiées, rattrapages nocturnes, bilans de la nuit, imports du
     # répertoire partagé, faits des jours manquants) : file « fuel_sync », worker celery-fuel-sync. Elles ne passent plus dans la
     # file « celery », qui reste à la certification et à l'estimation GRID (sous-tâches par facture / par site) et aux autres modules.
