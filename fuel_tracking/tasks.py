@@ -472,6 +472,25 @@ def validation_conso_v12_run(self, mois: str, username: str = "", sites=None):
     return {"run_id": run.pk, "duree_s": run.duree_s}
 
 
+@shared_task(name="fuel_tracking.commande_cycle_calculer", soft_time_limit=25 * 60, time_limit=30 * 60)
+def commande_cycle_calculer(mois: str, user_id: int | None = None):
+    """Commande Fuel : besoin d'un mois dont les mois de référence ne sont pas encore calculés (lecture seule sur les sources)."""
+    from django.contrib.auth import get_user_model
+
+    from fuel_tracking.services import commande_cycle as C
+
+    try:
+        cycle = C.calculer(mois, get_user_model().objects.filter(pk=user_id).first())
+    except ValueError as e:   # commande gelée, calcul incohérent : le motif est montré à l'écran
+        C.noter_calcul(mois, "ERREUR", str(e))
+        raise
+    except BaseException as e:
+        C.noter_calcul(mois, "ERREUR", f"calcul interrompu ({type(e).__name__}) : relancer, ou prévenir l'IT si cela se répète")
+        raise
+    C.noter_calcul(mois, None)
+    return {"mois": mois, "lignes": cycle.lignes.count()}
+
+
 @shared_task(name="fuel_tracking.simulation_conso_periode", soft_time_limit=40 * 60, time_limit=45 * 60)
 def simulation_conso_periode(date_debut: str, date_fin: str, params: dict):
     """Suivis Consommations, période de plus de 92 jours (simulation, 23/12/2026) : calcul hors du serveur web,

@@ -1,7 +1,8 @@
 """Lot R4 (addendum PO-1 § 4, 17/12/2026) : API du cycle de commande en 5 étapes (voir services/commande_cycle.py).
 
 GET  commandes/cycle/?mois=YYYY-MM&statut=&controle=&search=&page=&limit=   (mois en cours par défaut — A8)
-POST commandes/cycle/calculer/        {mois}                         étape 1  (Fuel Manager, Energy Desk Manager local)
+POST commandes/cycle/calculer/        {mois}                         étape 1  (Fuel Manager, Energy Desk Manager local) ; 202 si
+                                                                     le calcul continue en tâche de fond (« calcul » du GET)
 POST commandes/cycle/lignes/<id>/     {quantite_l, justification}    étape 2  (valider une quantité)
 POST commandes/cycle/valider-ops/     {mois, justifications_typologie} étape 2 — refusé tant qu'un contrôle n'est pas justifié (A7)
 POST commandes/cycle/geler/           {mois}                         étape 3  bon fournisseur, commande gelée
@@ -63,6 +64,7 @@ def _ligne(x, livre: dict, p: dict) -> dict:
          "besoin_rationnel_l": _f(x.besoin_rationnel_l), "commande_sans_marge_l": _f(x.commande_sans_marge_l),
          "marge_prevue_l": _f(x.marge_prevue_l), "capacite_exploitable_l": _f(x.capacite_exploitable_l), "plafonne_cuve": x.plafonne_cuve,
          "typologie_resumee": x.typologie_resumee or None, "zone": x.zone or None}
+    d["voie"] = C.voie(x.quantite_validee_l, p)   # « Commande Via EYDON » / « Via Carte » du fichier
     d.update(C.rapprochement(x.quantite_validee_l, lv if lv is not None else (0.0 if x.cycle.gelee else None), p))
     return d
 
@@ -88,7 +90,8 @@ def _typologies(cycle, lignes: list[dict], p: dict) -> list[dict]:
 def _synthese(cycle, lignes: list[dict]) -> dict:
     """Synthèse Commande du fichier du Fuel Manager (tableau de bord) : par catégorie / batch et par typologie facturée résumée,
     mois vs M-1 (nombre de sites, commande normale, saison hivernale, total, écarts), puis lignes d'ajustement saisies, TOTAL
-    COMMANDE et contrôle « Check » (catégories − typologies = 0)."""
+    COMMANDE et contrôle « Check » (catégories − typologies = 0). Comme dans le fichier, une quantité modifiée à la main par le
+    Fuel Manager compte dans les totaux ; sinon c'est la quantité calculée."""
     from fuel_tracking.models import FuelCommandeCycle, FuelCommandeLigne, FuelSuiviCommandeSite
 
     m1 = C.mois_precedents(cycle.mois, 1)[0]
@@ -107,7 +110,7 @@ def _synthese(cycle, lignes: list[dict]) -> dict:
         for x in lignes:
             e = cour.setdefault(cle(x) or "Non classé", [0, 0.0])
             e[0] += 1
-            e[1] += x["besoin_l"] or 0
+            e[1] += (x["quantite_validee_l"] if x["quantite_validee_l"] is not None else x["besoin_l"]) or 0
         avant: dict[str, list] = {}
         for r in prev:
             e = avant.setdefault(r[i_prev] or "Non classé", [0, 0.0])
@@ -209,7 +212,7 @@ class CommandeCycleView(APIView):
         droits = {"calculer": D.peut(request.user, D.IMPORTER), "valider": D.peut(request.user, D.VALIDER_QUANTITE),
                   "geler": D.peut(request.user, D.ENVOYER_DEMANDE), "cloturer": D.peut(request.user, D.CERTIFIER)}
         base = {"mois": mois, "mois_disponibles": list(FuelCommandeCycle.objects.values_list("mois", flat=True)), "droits": droits,
-                "parametres_defaut": C.PARAMS_DEFAUT, "a_valider": list(C.A_VALIDER), "controles_libelles": C.CONTROLES}
+                "calcul": C.etat_calcul(mois), "parametres_defaut": C.PARAMS_DEFAUT, "a_valider": list(C.A_VALIDER), "controles_libelles": C.CONTROLES}
         if cycle is None:
             return Response({**base, "existe": False, "etapes": _etapes(None)})
         p = {**C.PARAMS_DEFAUT, **(cycle.parametres or {})}
@@ -249,6 +252,9 @@ class CommandeCycleView(APIView):
                 "sans_marge_total_l": tot("commande_sans_marge_l"), "non_livre_total_l": tot("non_livre_l"),
                 "stock_debut_total_l": tot("stock_debut_l"), "stock_final_total_l": tot("stock_final_estime_l"),
                 "plafonnes_cuve": sum(1 for x in toutes if x["plafonne_cuve"]), "par_controle": par_controle,
+                "sites_commandes": sum(1 for x in toutes if x["voie"]),
+                "eydon_total_l": tot("quantite_validee_l", [x for x in toutes if x["voie"] == "EYDON"]),
+                "carte_total_l": tot("quantite_validee_l", [x for x in toutes if x["voie"] == "CARTE"]),
                 "bloquants": sum(1 for x in toutes if x["bloquant"]), "besoin_total_l": tot("besoin_l"), "ref_ops_total_l": tot("ref_ops_l"),
                 "quantite_validee_total_l": total_valide,
                 # contrôle de bouclage (§ 4.3) : somme des lignes = total affiché
@@ -272,12 +278,34 @@ class CommandeCycleCalculerView(APIView):
     def post(self, request):
         try:
             mois = _mois(request.data.get("mois"))
+            if self._en_fond(mois, request.user):
+                return Response({"mois": mois, "en_cours": True}, status=202)
             cycle = C.calculer(mois, request.user)
+            C.noter_calcul(mois, None)
         except C.CalculIncoherent as e:
             return Response({"detail": f"Défaut de calcul : {e}. Rien n'a été enregistré."}, status=500)
         except ValueError as e:
             return Response({"detail": str(e)}, status=400)
         return Response({"mois": cycle.mois, "lignes": cycle.lignes.count()})
+
+
+    @staticmethod
+    def _en_fond(mois: str, user) -> bool:
+        """Vrai si le calcul est lancé (ou déjà en cours) en tâche de fond : des mois de référence restent à calculer."""
+        from fuel_tracking.models import FuelCommandeCycle
+        from fuel_tracking.tasks import commande_cycle_calculer
+
+        if (C.etat_calcul(mois) or {}).get("statut") == "EN_COURS":
+            return True
+        if FuelCommandeCycle.objects.filter(mois=mois, gelee=True).exists() or not C.mois_a_preparer(mois):
+            return False
+        C.noter_calcul(mois, "EN_COURS")
+        try:
+            commande_cycle_calculer.delay(mois, user.pk)
+        except Exception:  # noqa: BLE001 — file d'attente indisponible : calcul direct
+            C.noter_calcul(mois, None)
+            return False
+        return True
 
 
 class CommandeLigneView(APIView):
@@ -408,9 +436,10 @@ class CommandeBonView(APIView):
             return Response({"detail": "Bon disponible après le gel de la commande (étape 3)."}, status=404)
         buf = io.StringIO()
         w = csv.writer(buf, delimiter=";")
-        w.writerow(["Mois", "Site", "Nom", "Typologie facturée", "Quantité commandée (L)"])
+        w.writerow(["Mois", "Site", "Nom", "Typologie facturée", "Quantité commandée (L)", "Voie"])
         for x in cycle.lignes.filter(quantite_validee_l__gt=0).order_by("site_id"):
-            w.writerow([cycle.mois, x.site_id, x.site_name, x.typologie, f"{x.quantite_validee_l:.0f}"])
+            w.writerow([cycle.mois, x.site_id, x.site_name, x.typologie, f"{x.quantite_validee_l:.0f}",
+                        "EYDON (camion)" if C.voie(x.quantite_validee_l) == "EYDON" else "Carte TOTAL"])
         r = HttpResponse("﻿" + buf.getvalue(), content_type="text/csv; charset=utf-8")
         r["Content-Disposition"] = f'attachment; filename="bon_commande_fuel_{cycle.mois}.csv"'
         return r
