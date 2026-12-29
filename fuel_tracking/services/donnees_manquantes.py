@@ -265,8 +265,12 @@ class _Audit:
             neg = next((x[c] for c in ("conso_negative_l", "conso_declaree_l", "stock_fin_l", "stock_debut_l") if (x.get(c) or 0) < -cs.EPS_L), None)
             if neg is None and x.get("conso_negative_l") is None:
                 continue
-            self.ajouter(BLOCAGES, x["site_id"], "Livraison ou relevé à corriger (conso négative)", 1, "conso du mois n.d., envoi à la Finance bloqué",
-                         "ENOC : vérifier les livraisons du mois et le relevé de fin", ED_LOCAL, valeur=f"calcul : {cs._fmt(neg).replace('-', '−')}",
+            # stock au 1er + entrées nettes déjà négatif : aucun relevé de fin ne peut lever le blocage
+            sans_releve = sum(x.get(c) or 0 for c in ("stock_debut_l", "livraisons_l", "rajouts_retraits_l")) < -cs.EPS_L
+            self.ajouter(BLOCAGES, x["site_id"], "Livraison ou retrait à corriger (conso négative)" if sans_releve else "Livraison ou relevé à corriger (conso négative)",
+                         1, "conso du mois n.d., envoi à la Finance bloqué" + (" ; un relevé de cuve ne suffit pas" if sans_releve else ""),
+                         "ENOC : saisir la livraison du mois oubliée, ou rejeter (sans le supprimer) le retrait faux" if sans_releve
+                         else "ENOC : vérifier les livraisons du mois et le relevé de fin", ED_LOCAL, valeur=f"calcul : {cs._fmt(neg).replace('-', '−')}",
                          litres=neg, detail=(x.get("phrase") or "").split(". ")[0])
         for cle, donnee, ou, qui in (
                 ("conso_nulle", "Heures de marche ou relevé (projection à 0 L/j sur un site qui a du carburant)", OU_RELEVE, ED_LOCAL),

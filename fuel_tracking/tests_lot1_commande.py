@@ -126,6 +126,32 @@ class MoisClotureTests(Base):
         self.assertEqual((L["SANS_FB"]["stock_actuel_l"], L["SANS_FB"]["source_stock"]), (1120.0, "CALCUL"))
         self.assertEqual((L["FIAB"]["stock_actuel_l"], L["FIAB"]["non_livre_l"]), (500.0, 700.0))
 
+    def test_ticket_apres_un_vieux_releve_de_cloture(self):
+        """MBR_0638 : clôture relevée le 05/11, puis ticket du 11/11. Le ticket, plus récent, n'est pas refusé pour son âge (44 jours)."""
+        Dem.objects.filter(site_id="CLO").update(date_releve=D(2026, 11, 5))
+        self.ticket("CLO", D(2026, 11, 11), 300, avant=100)
+        _d, L = self.janvier()
+        self.assertEqual((L["CLO"]["statut_calcul"], L["CLO"]["stock_actuel_l"], L["CLO"]["date_stock"]), ("CALCULE", 400.0, "2026-11-11"))
+        self.assertGreater(L["CLO"]["besoin_l"], 0)
+
+    def test_reste_d_arrondi_du_classeur_n_est_pas_une_conso_negative(self):
+        Dem.objects.filter(site_id="CLO").update(conso_finance_l=Decimal("-0.004"))
+        Dem.objects.filter(site_id="POST").update(conso_finance_l=-50)
+        _d, L = self.janvier()
+        self.assertEqual((L["CLO"]["mois_ref"], L["CLO"]["conso_mois_ref_l"], L["CLO"]["besoin_l"]), ("2026-11", 0.0, 0.0))
+        self.assertEqual(L["POST"]["mois_ref"], "2026-10")             # vraie conso négative, à corriger : le mois d'avant reste la référence
+
+    def test_un_releve_recent_debloque_un_site_sans_stock_de_cloture(self):
+        from fuel_tracking.models import FuelStockObservation as O
+
+        for s in ("VIEUX", "CLO"):
+            O.objects.create(source_type="ENOC_TERRAIN", source_event_id=s, site_id=s, observation_datetime=timezone.make_aware(timezone.datetime(2026, 12, 15, 9)),
+                             level_value=250, level_unit="L", level_liters=250)
+        fins = {"2026-11": {"CLO": {"stock_l": 500.0, "date": D(2026, 11, 28)}}, "2026-10": {"VIEUX": {"stock_l": 900.0, "date": D(2026, 10, 30)}}}
+        x, _n = C.stocks_commande(D(2026, 12, 25), fins, ["2026-11", "2026-10"])
+        self.assertEqual((x["VIEUX"]["stock_l"], x["VIEUX"]["date"]), (250.0, D(2026, 12, 15)))
+        self.assertEqual((x["CLO"]["stock_l"], x["CLO"]["date"]), (500.0, D(2026, 11, 28)))       # règle du fichier : clôture, puis tickets
+
     def test_releve_posterieur_a_la_date_de_commande(self):
         """Relevé fait après le jour où la commande est arrêtée : inconnu ce jour-là. Commande de janvier vue en janvier (arrêtée au 25/12)."""
         Dem.objects.filter(site_id="POST").update(date_releve=D(2026, 12, 27))

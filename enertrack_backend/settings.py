@@ -605,6 +605,8 @@ FUEL_GEL_FINANCE_JOURS = int(os.getenv("FUEL_GEL_FINANCE_JOURS", "5"))
 FUEL_FINANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_FINANCE_DESTINATAIRES", "").split(",") if a.strip()]
 # Relances des périodes ouvertes (addendum v1.2.1 § 3.4). Vide = Fuel Managers et Energy Desk locaux actifs (e-mail du compte).
 FUEL_RELANCE_DESTINATAIRES = [a.strip() for a in os.getenv("FUEL_RELANCE_DESTINATAIRES", "").split(",") if a.strip()]
+# Pilotage ESCO : mail quotidien des tickets à chaque compte qui a un rôle ESCO ; « 0 » dans .env l'arrête sans toucher aux rôles
+ESCO_ALERTES_MAIL_ACTIF = os.getenv("ESCO_ALERTES_MAIL_ACTIF", "1").strip().lower() in ("1", "true", "yes", "on", "oui")
 # A8 : destinataires du rapport et des alertes du batch d'estimation grid (en plus des rôles ESCO NRJ Desk / Grid Manager)
 GRID_ESTIMATION_DESTINATAIRES = [a.strip() for a in os.getenv("GRID_ESTIMATION_DESTINATAIRES", "").split(",") if a.strip()]
 FUEL_GUARD_CM_ESTIME = os.getenv("FUEL_GUARD_CM_ESTIME", "1").lower() in ("1", "true", "yes", "on")

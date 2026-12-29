@@ -155,6 +155,17 @@ class Themes(Base):
         self.assertIn("absent de l'inventaire des GE", z["detail"])
         self.assertEqual(r["synthese"]["heures_au"], "2026-12-28")
 
+    def test_blocage_qu_aucun_releve_ne_peut_lever(self):
+        """0 L au 1er et 160 L retirés : la conso reste négative quel que soit le relevé de fin."""
+        self.site("NEG", ck=0, cm=0)
+        ticket("P-1", "AUTRE", "PONCTION", reel_le=D(2026, 12, 10), reel=160, approuve=160, typ="Ponction retrait", source="NEG")
+        ticket("P-2", "NEG", "PONCTION", reel_le=D(2026, 12, 10), reel=160, approuve=160, typ="Ponction retrait")
+        self.mois(au=AU)
+        x = self.de(self.audit(), "NEG", DM.BLOCAGES)[0]
+        self.assertEqual((x["priorite"], x["genre"]), (1, "Livraison ou retrait à corriger (conso négative)"))
+        self.assertIn("un relevé de cuve ne suffit pas", x["consequence"])
+        self.assertIn("rejeter (sans le supprimer)", x["ou"])
+
     def test_blocage_en_priorite_1_et_enoc(self):
         self.site("NEG", ck=300, cm=300)
         self.site("ATTENTE")
@@ -165,6 +176,7 @@ class Themes(Base):
         x = self.de(r, "NEG", DM.BLOCAGES)[0]
         self.assertEqual((x["priorite"], x["genre"]), (1, "Livraison ou relevé à corriger (conso négative)"))
         self.assertLess(x["litres"], 0)
+        self.assertIn("relevé de fin", x["ou"])
         self.assertEqual(r["lignes"][0]["site_id"], "NEG")           # le plus urgent d'abord
         t = {y["type"]: y for y in r["enoc_par_type"]}
         self.assertEqual((t[K.NEGATIF]["nombre"], t[K.NEGATIF]["bloque_envoi"], t[K.RECENT]["bloque_envoi"]), (1, True, False))

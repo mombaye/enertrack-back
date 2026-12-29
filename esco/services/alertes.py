@@ -4,7 +4,7 @@ Chaque personne active qui a un rôle ESCO (users.CustomUser.role_esco) et une a
 de SES tickets ouverts : ceux qui lui sont affectés, plus ceux de son rôle que personne n'a encore pris. Les tickets en
 retard viennent en premier. Personne sans rôle ESCO = aucun mail (tous les comptes existants au départ).
 Envoi par le serveur de mail configuré (EMAIL_* dans l'environnement) ; sans configuration, Django l'écrit dans les logs.
-Un échec d'envoi n'interrompt pas les autres. Désactivable par ESCO_ALERTES_MAIL_ACTIF=False.
+Un échec d'envoi n'interrompt pas les autres. Désactivable par ESCO_ALERTES_MAIL_ACTIF=0 dans .env.
 """
 from __future__ import annotations
 

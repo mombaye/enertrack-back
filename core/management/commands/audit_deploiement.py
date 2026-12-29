@@ -160,9 +160,15 @@ class Command(BaseCommand):
                     "pas de serveur SMTP réel (EMAIL_*) : aucun mail ne part (Finance, alertes) — côté IT")
         self._check(bool(getattr(settings, "ENOC_MONGO_HOST", "")), "adresse ENOC réglée (relevés de gardien lus au calcul du mois)",
                     "adresse ENOC (ENOC_MONGO_HOST) non réglée : aucun relevé de gardien dans le stock, envoi Finance bloqué — côté IT")
-        prec = date.today().replace(day=1) - timedelta(days=1)
-        m = prec.strftime("%Y-%m")
-        self._info(f"mois à envoyer à la Finance : {m} — {'déjà gelé' if C.mois_gele(m) else 'pas encore envoyé'}")
+        from fuel_tracking.services import chaine_comptable as CC
+
+        dem, m = CC.mois_demarrage(), CC.mois_ouvert()
+        if dem:
+            self._info(f"clôture de départ : {dem}, déjà reçue par la Finance (fichier Excel importé), verrouillée")
+            self._info(f"prochain mois à envoyer à la Finance : {m}, possible après le {CC.gel_de(m):%d/%m/%Y}")
+        else:
+            m = (date.today().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+            self._info(f"mois à envoyer à la Finance : {m} — {'déjà gelé' if C.mois_gele(m) else 'pas encore envoyé'}")
 
     def _estimation(self):
         from billing.models import GridParameter

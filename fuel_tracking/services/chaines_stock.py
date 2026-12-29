@@ -187,14 +187,23 @@ TH_DOUTE = "heures de marche écartées certains jours (source présente moins d
 TH_ENVOYE = "mois envoyé avec des jours sans heures de marche"
 TH_SANS_CPH = "jours de marche sans CPH calculable"
 TH_PEU, TH_ZERO = "trop de jours sans heures de marche", "0 L calculé alors que le site a été ravitaillé"
+TH_NON_FIABLE = "temps de marche non fiable : 0 h lue alors que la cuve a baissé"
+MOTIF_HCPH = "conso théorique : heures de marche retenues × CPH, comme dans Suivi Conso Fuel"
 
 
 class ThBilan(NamedTuple):
     """Conso théorique d'un bilan. `manque` : jours sans théorique ; `valeurs` : litres donnés à chacun ; `cause` : pourquoi il n'y a pas de
-    théorique malgré tout."""
+    théorique malgré tout ; `hcph` : heures retenues × CPH de l'écran, faute de calcul jour par jour."""
     litres: float | None
     manque: tuple[date, ...] = ()
     valeurs: Mapping[date, float] = {}
+    cause: str = ""
+    hcph: bool = False
+
+
+class HeuresCph(NamedTuple):
+    """Heures de marche retenues × CPH sur toute la période d'un bilan (C8), ou la cause de son absence (vide : celle du calcul par jour)."""
+    litres: float | None
     cause: str = ""
 
 
@@ -206,6 +215,8 @@ class Contexte:
     cph_mois: Mapping[tuple[int, int], float] = field(default_factory=dict)   # cascade § 6, méthode 2
     th_lu: Mapping[date, float | None] | None = None      # `th`, jours manquants relus sur la période de chaque bilan (`th_par_bilan`)
     attendus: frozenset[date] = frozenset()       # jours que Snowflake n'a pas encore envoyés pour le parc (`jours_attendus`)
+    hcph: Mapping[tuple[date, date], HeuresCph] = field(default_factory=dict)    # {(début, fin) d'un bilan: heures retenues × CPH}
+    demandes: set[tuple[date, date]] = field(default_factory=set)      # bilans sans calcul jour par jour, dont `hcph` n'a pas encore été lu
     taux_prec: tuple[float, str] | None = None    # C6 : conso du mois précédent en L/j, et son libellé
     capacite_l: float | None = None
     sans_cuve: bool = False
@@ -239,6 +250,7 @@ class Contexte:
         Un compteur terrain discontinu encadre le jour complété : au moins les heures lues, au plus ces heures et le temps non couvert (`bornes`).
         Un jour pas encore reçu (`attendus`), une source écartée (`douteux`) ou des sources qui se contredisent dans le bilan (`contredits`) ne se
         devinent pas : None, avec la cause.
+        Pas assez de jours calculables (site hors du moteur jour par jour, sans abaque) : heures retenues × CPH de l'écran (`_par_hcph`).
         0 L sur un site ravitaillé est une donnée manquante et non une conso nulle (C6)."""
         vals = {j: self.th_lu_jour(j) for j in jours(a, b)}
         manque = tuple(j for j, v in vals.items() if v is None)
@@ -254,18 +266,18 @@ class Contexte:
         if any(j in getattr(th, "douteux", ()) for j in manque):
             return ThBilan(None, manque, cause=TH_DOUTE)
         if any(vues.get(j, 0) > 0 and not heures.get(j) for j in manque):       # site hors inventaire des GE
-            return ThBilan(None, manque, cause=TH_SANS_CPH)
+            return self._par_hcph(a, b, manque, TH_SANS_CPH)
         marche = [j for j in manque if heures.get(j, 0) > 0]
         refs = [j for j, v in connus.items() if v > 0 and heures.get(j, 0) > 0]
         if marche and len(refs) < min(TH_JOURS_MIN, len(marche)):
-            return ThBilan(None, manque, cause=TH_SANS_CPH)
+            return self._par_hcph(a, b, manque, TH_SANS_CPH)
         cph = sum(connus[j] for j in refs) / sum(heures[j] for j in refs) if refs else 0.0
         plus = {j: heures[j] * cph for j in marche}
         reste = [j for j in manque if j not in plus]
         if reste:
             base = {**connus, **plus}
             if len(base) < TH_JOURS_MIN or 2 * len(base) < len(vals):
-                return ThBilan(None, manque, cause=TH_PEU)
+                return self._par_hcph(a, b, manque, TH_PEU)
             moyenne = sum(base.values()) / len(base)
             par_mois: dict[tuple[int, int], float] = {}
             for j, v in base.items():
@@ -274,11 +286,25 @@ class Contexte:
                 return ThBilan(None, manque, cause=TH_ZERO)
             bornes = getattr(th, "bornes", {})
             if not cph and any(bornes.get(j, (0, 0))[0] > 0 for j in reste):
-                return ThBilan(None, manque, cause=TH_SANS_CPH)
+                return self._par_hcph(a, b, manque, TH_SANS_CPH)
             for j in reste:
                 bas, haut = bornes.get(j, (0.0, 24.0))
                 plus[j] = min(max(moyenne, bas * cph), haut * cph) if j in bornes else moyenne
         return ThBilan(sum(connus.values()) + sum(plus.values()), manque, plus)
+
+    def _par_hcph(self, a: date, b: date, manque: tuple[date, ...], cause: str) -> ThBilan:
+        """C8 (version 5 du 29/12/2026) : « une seule conso théorique par site et par période : heures retenues × CPH, identique dans la fiche,
+        le tableau et la chaîne terrain ». Prise quand le calcul jour par jour est impossible, et seulement dans ce cas ; répartie également
+        sur les jours du bilan. Constat du 29/12 en production : 582 sites sans abaque n'étaient pas certifiables, même avec un relevé."""
+        x = self.hcph.get((a, b))
+        if x is None:
+            self.demandes.add((a, b))
+            return ThBilan(None, manque, cause=cause)
+        if x.litres is None:
+            return ThBilan(None, manque, cause=x.cause or cause)
+        if x.litres <= 0 and self.recu(a, b) > 0:
+            return ThBilan(None, manque, cause=TH_ZERO)
+        return ThBilan(x.litres, manque, {j: x.litres / (b - a).days for j in jours(a, b)}, hcph=True)
 
     def entrees(self, a: date, b: date, finance: bool = False) -> float:
         """Entrées nettes (livraisons + rajouts − retraits) sur ]a ; b]. `finance` : sans les livraisons déjà déclarées
@@ -506,12 +532,16 @@ def bilan_mesure(debut: Borne, fin: Borne | None, ctx: Contexte, au: date | None
     brute = debut.stock_l + e - fin.stock_l
     retenue = brute - p
     th = ctx.th_bilan(debut.jour, fin.jour, au)
+    if th.hcph and th.litres <= 0 and retenue > SEUIL_FIXE_L:       # C9.2 : 0 h lue, mais la cuve s'est vidée
+        th = ThBilan(None, th.manque, cause=TH_NON_FIABLE)
     if th.manque and fige:
         th = ThBilan(None, th.manque, cause=TH_ENVOYE) if theo_fige is None else th._replace(litres=theo_fige, cause="")
     nc = any(not m.confirmee and debut.jour < m.jour <= fin.jour for m in ctx.mouvements)
     v = verdict(retenue, th.litres, p, ctx, debut, fin, nc)
     if th.cause:
         v["motif"] = f"conso théorique non calculable : {th.cause}"
+    elif th.hcph and not v.get("motif"):
+        v["motif"] = MOTIF_HCPH
     elif th.manque and not v.get("motif"):
         origine = "les jours connus du bilan" if th.valeurs else "la valeur enregistrée à l'envoi du mois"
         v["motif"] = f"conso théorique : {len(th.manque)} jour(s) sans heures ou sans CPH, complété(s) d'après {origine}"
@@ -576,9 +606,9 @@ def chaine_terrain(depart: Borne, donnees: Sequence[Donnee], ctx: Contexte, mois
 
 def etat_theorique(bilans: Sequence[Bilan], ctx: Contexte, j0: date, fin: date) -> dict | None:
     """Jours sans conso théorique des bilans qui touchent le mois, pour l'audit : `jours`, et `cause` si le bilan reste sans théorique.
-    Bilan ouvert : contrôlé jusqu'à `fin`, comme si le relevé tombait ce jour-là."""
+    Bilan ouvert : contrôlé jusqu'à `fin`, comme si le relevé tombait ce jour-là. Un bilan calculé en heures × CPH n'a pas de jour manquant."""
     ths = [b.th if b.ferme else ctx.th_bilan(b.debut.jour, fin) for b in bilans if (b.fin.jour > j0 if b.ferme else fin > b.debut.jour)]
-    ths = [x for x in ths if x and x.manque]
+    ths = [x for x in ths if x and x.manque and not x.hcph]
     if not ths:
         return None
     return {"jours": [j.isoformat() for x in ths for j in x.manque], "cause": next((x.cause for x in ths if x.litres is None), None)}

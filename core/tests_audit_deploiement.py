@@ -30,3 +30,13 @@ class AuditDeploiementTests(TestCase):
         self.assertNotIn("finance-secret", txt)
         self.assertIn("toutes bornées dans le temps", txt)
         self.assertEqual(avant, (EstimationBatch.objects.count(), ClotureCarburantMois.objects.count()))
+
+    def test_mois_a_envoyer_apres_la_cloture_importee(self):
+        """Novembre, reçu de l'Excel de clôture, n'est pas « à envoyer » : c'est décembre, après le 05/01."""
+        from fuel_tracking.tests_chaine_comptable import demarrage
+
+        demarrage("A")
+        txt = self.lancer()
+        self.assertIn("clôture de départ : 2026-11, déjà reçue par la Finance", txt)
+        self.assertIn("prochain mois à envoyer à la Finance : 2026-12, possible après le 05/01/2027", txt)
+        self.assertNotIn("2026-11 — pas encore envoyé", txt)

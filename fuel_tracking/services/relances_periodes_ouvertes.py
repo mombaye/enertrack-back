@@ -93,7 +93,7 @@ def liste_j_moins_3(mois: str, au: date | None = None) -> list[dict]:
     donnees = CC._donnees_terrain(set(dems), j - timedelta(days=120), min(au, jp5))
     planifies = _refuelings_planifies(set(dems), depuis, jp5)
     lignes_fin = {o.site_id: o for o in L.objects.filter(mois=mois)}
-    out = []
+    out = CC.LectureListe(erreurs=getattr(donnees, "erreurs", ()))        # une source muette : des sites relevés peuvent y figurer à tort
     for sid, dem in sorted(dems.items()):
         valides = [d for d in donnees.get(sid, []) if cs.valeur_borne(d, None)[0] is not None]
         recent = [d for d in valides if d.jour >= depuis]
@@ -268,6 +268,8 @@ def _envoyer(etape: str, mois: str, lignes: list[dict]) -> dict:
     corps = [f"{TITRES[etape]} — {mois}", "", f"{len(lignes)} site(s) : détail dans le fichier joint.", "",
              "Addendum v1.2.1 § 3.4 : un relevé réel entre J et J+5 ferme la période ; sinon le stock du dernier jour reste projeté "
              "(non certifiable).", "", "Message automatique EnerTrack."]
+    if getattr(lignes, "erreurs", None):
+        corps[3:3] = [f"Attention, {' ; '.join(sorted(lignes.erreurs))} : des sites déjà relevés peuvent figurer dans la liste."]
     m = EmailMessage(f"[EnerTrack] {TITRES[etape]} — {mois}", "\n".join(corps), settings.DEFAULT_FROM_EMAIL, dest)
     m.attach(f"enertrack_{etape.replace('+', 'plus').replace('-', 'moins')}_{mois}.xlsx", excel(etape, mois, lignes),
              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -289,6 +291,9 @@ def _relancer(etape: str, mois: str, au: date, envoyer_mails: bool) -> dict:
             return {"sites": len(lg)}
         if etape == "j+5" and not L.objects.filter(mois=mois).exists():      # liste vide faute de calcul : pas « rien à envoyer »
             return _tracer(etape, mois, {"statut": "echec", "sites": None, "detail": "lignes du mois pas encore calculées"}, au)
+        muettes = sorted(getattr(lg, "erreurs", ()))
+        if muettes and au < fenetre(etape, mois)[1]:      # réessayée demain ; le dernier jour, elle part avec un avertissement
+            return _tracer(etape, mois, {"statut": "echec", "sites": len(lg), "detail": f"liste incomplète : {' ; '.join(muettes)}"}, au)
         return envoyer(etape, mois, lg, au)
     except Exception as e:  # noqa: BLE001
         logger.exception("Relance %s de %s impossible", etape, mois)

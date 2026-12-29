@@ -219,6 +219,18 @@ class RelancesRattrapeesTests(TestCase):
         self.assertEqual((e["partie"], e["le"], e["motif"], f["statut"], f["due_du"], f["due_au"]),
                          (True, "2026-12-29", None, "a_venir", D(2027, 1, 5), D(2027, 1, 10)))
 
+    def test_source_muette_la_liste_attend_le_lendemain(self):
+        """ENOC ne répond pas : des sites déjà relevés seraient relancés à tort. Réessayée, puis envoyée le dernier jour avec un avertissement."""
+        vrai = CC._donnees_terrain
+
+        def muet(*a, **k):
+            return CC.Lecture(vrai(*a, **k), erreurs=[CC.GARDIENS_NON_LUS])
+        with mock.patch.object(CC, "_donnees_terrain", side_effect=muet):
+            r = R.tache_du_jour(au=D(2026, 12, 29))["j-3"]
+            self.assertEqual((r["statut"], r["detail"], len(mail.outbox)), ("echec", f"liste incomplète : {CC.GARDIENS_NON_LUS}", 0))
+            self.assertEqual(R.tache_du_jour(au=D(2026, 12, 31))["j-3"]["statut"], "envoye")
+        self.assertIn(CC.GARDIENS_NON_LUS, mail.outbox[0].body)
+
     def test_j_plus_5_jusqu_a_j_plus_10(self):
         r = R.tache_du_jour(au=D(2027, 1, 5))["j+5"]                      # aucune ligne calculée : pas « rien à envoyer »
         self.assertEqual((r["statut"], r["detail"]), ("echec", "lignes du mois pas encore calculées"))

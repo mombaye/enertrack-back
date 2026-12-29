@@ -14,10 +14,11 @@ from django.core.cache import cache
 from django.test import SimpleTestCase
 from django.utils import timezone
 
-from fuel_tracking.models import DemarrageChaineStock as Dem, LigneFinanceSite as L
+from fuel_tracking.models import BilanTerrain, DemarrageChaineStock as Dem, FuelSiteInventory, LigneFinanceSite as L
 from fuel_tracking.services import chaine_comptable as CC
 from fuel_tracking.services import chaines_stock as cs
 from fuel_tracking.services import cloture_mois as CL
+from fuel_tracking.services import donnees_manquantes as DM
 from fuel_tracking.services import moteur_unique as MU
 from fuel_tracking.services import stock_initial_sources as S
 
@@ -152,6 +153,42 @@ class C8UneSeuleTheorique(Ecran, VraiMoteur):
         self.assertNotIn("qualifier", av["alerte_detail"])
         x = L.objects.get(site_id="DBL_0408", mois="2026-12").detail["theorique_hcph"]
         self.assertAlmostEqual(x["litres"], 1680, places=1)
+
+    def test_site_hors_du_moteur_jour_par_jour(self):
+        """GE non confirmé par l'inventaire Snowflake : aucun jour calculé, mais l'écran sait calculer heures × CPH. Le bilan prend cette
+        même théorique. A : relevé conforme ; B : 224 L disparus ; C : contrôleur à 0 h contre l'alarme ; O : encore ouvert ; Z : GE à l'arrêt."""
+        cas = {"A": lambda j: {}, "B": lambda j: {}, "C": lambda j: {"dse_runtime_h": 0} if j == D(2026, 12, 15) else {}, "O": lambda j: {},
+               "Z": lambda j: {"dse_runtime_h": 0, "dg_on_runtime_h": 0}}
+        for s, h in cas.items():
+            self.reel(s, D(2026, 11, 1), D(2026, 12, 28), h)
+        FuelSiteInventory.objects.update(dg_count=None)
+        self.base_ge(*cas)
+        self.mois(au=AU)
+        litres = {x.site_id: x.detail["theorique_hcph"]["litres"] for x in L.objects.filter(mois="2026-12")}
+        self.assertGreater(litres["A"], 0)
+        avant = {x.site_id: (x.conso_declaree_l, x.stock_fin_l) for x in L.objects.filter(mois="2026-12", site_id="O")}
+        for s, v in (("A", litres["A"]), ("B", litres["B"] + 224), ("C", litres["C"]), ("Z", 0)):
+            self.gardien(s, D(2026, 12, 28), round(3000 - v))
+        self.mois(au=AU)
+        self.assertEqual({s: self.etat(s)[0] for s in cas}, {"A": cs.CERTIFIE, "B": cs.A_QUALIFIER, "C": cs.NON_CALCULABLE, "O": cs.PERIODE_OUVERTE,
+                                                             "Z": cs.CERTIFIE})
+        self.assertAlmostEqual(self.etat("A")[1], litres["A"], places=1)              # la même théorique que le tableau et la fiche
+        self.assertEqual((self.motif("A"), self.motif("C")), (cs.MOTIF_HCPH, f"conso théorique non calculable : {cs.TH_CONTREDIT}"))
+        self.assertEqual({x.site_id: (x.conso_declaree_l, x.stock_fin_l) for x in L.objects.filter(mois="2026-12", site_id="O")}, avant)
+        self.assertIsNone(L.objects.get(site_id="O", mois="2026-12").detail["theorique"])
+        self.assertFalse([y for y in self.de(self.audit(), "O", DM.THEORIQUE) if "non certifiable" in y["consequence"]])
+
+    def test_lecture_en_panne_les_verdicts_enregistres_restent(self):
+        self.reel("A", D(2026, 11, 1), D(2026, 12, 28))
+        FuelSiteInventory.objects.update(dg_count=None)
+        self.base_ge("A")
+        self.mois(au=AU)
+        self.gardien("A", D(2026, 12, 28), round(3000 - L.objects.get(site_id="A").detail["theorique_hcph"]["litres"]))
+        self.mois(au=AU)
+        self.assertEqual(self.etat()[0], cs.CERTIFIE)
+        with mock.patch.object(CC, "hcph_bilans", return_value=CC.Lecture(erreurs=[CC.THEORIQUE_NON_LUE])), self.assertRaises(CC.SourcesNonLues):
+            CC.calculer_mois("2026-12", au=AU)
+        self.assertEqual(self.etat()[0], cs.CERTIFIE)
 
     def test_periode_du_02_au_04_decembre(self):
         self.reel("DBL_0408", D(2026, 11, 1), D(2026, 12, 28), ce=D(2026, 11, 30))

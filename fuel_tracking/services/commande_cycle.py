@@ -274,7 +274,8 @@ def cloture_recue(mois: str, au: date | None = None) -> dict[str, dict]:
     for d in Dem.objects.filter(mois_cloture=mois):
         x = out.setdefault(d.site_id.upper(), {})
         if d.conso_finance_l is not None:
-            x["conso"] = {"mois": mois, "conso_l": float(d.conso_finance_l), "jours": jours, "certifie": None, "source": CLOTURE}
+            fb = float(d.conso_finance_l)       # moins d'un demi-litre : reste d'arrondi du classeur (−0,001 L), pas une conso négative
+            x["conso"] = {"mois": mois, "conso_l": 0.0 if abs(fb) < 0.5 else fb, "jours": jours, "certifie": None, "source": CLOTURE}
         if not CC.sans_cuve(d) and (au is None or d.date_releve <= au):
             x["stock"] = {"stock_l": float(d.stock_releve_l), "date": d.date_releve, "source": CLOTURE, "a_fiabiliser": ck_estimee(d)}
     return out
@@ -429,7 +430,8 @@ def stocks_commande(au: date, fins: dict[str, dict], complets: list[str]) -> tup
         out.update({s: {**x, "cloture": m == complets[0]} for s, x in (fins.get(m) or {}).items()})
     releves = stocks_a_date(au)
     for s, x in releves.items():
-        out.setdefault(s, {"stock_l": x["stock_l"], "date": x["date"]})
+        if s not in out or (not out[s]["cloture"] and x["date"] > out[s]["date"]):      # stock d'un mois plus ancien : un relevé fait depuis passe devant
+            out[s] = {"stock_l": x["stock_l"], "date": x["date"]}
     livres: dict[str, list] = {}
     ouverts: dict[str, list] = {}
     for sid, _m, t in CC.tickets_enoc():
@@ -454,12 +456,13 @@ def stocks_commande(au: date, fins: dict[str, dict], complets: list[str]) -> tup
             attente[sid] = attente.get(sid, 0.0) + q
     for sid, lst in livres.items():
         x = out.get(sid)
+        garde = {"cloture": True} if x and x.get("cloture") else {}      # un ticket fait après la clôture n'est pas moins bien accepté qu'elle
         for jour, _ref, t, q in sorted(lst, key=lambda e: (e[0], e[1])):
             signe = -1 if t.type == cs.RETRAIT else 1
             if t.avant_l is not None and q is not None:
-                x = {"stock_l": max(0.0, t.avant_l + signe * abs(q)), "date": jour}
+                x = {"stock_l": max(0.0, t.avant_l + signe * abs(q)), "date": jour, **garde}
             elif t.apres_l is not None:
-                x = {"stock_l": float(t.apres_l), "date": jour}
+                x = {"stock_l": float(t.apres_l), "date": jour, **garde}
             elif q is not None and x is not None:
                 # quantité ajoutée au relevé : ce n'est plus le chiffre de la clôture
                 x = {**{k: v for k, v in x.items() if k != "source"}, "stock_l": max(0.0, x["stock_l"] + signe * abs(q))}

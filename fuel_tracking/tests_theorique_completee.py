@@ -152,6 +152,82 @@ class BilanMesure(SimpleTestCase):
         self.assertEqual(bilan(ctx(dec(20), attendus=dec(21)), au=D(2027, 1, 5)).statut, cs.CERTIFIE)
 
 
+class SansJourParJour(SimpleTestCase):
+    """C8 (version 5) : un site sans calcul jour par jour est contrôlé avec heures retenues × CPH, la théorique de l'écran."""
+    P = (J0, J)
+
+    def c(self, x=None, mouvements=(), **k):
+        c = ctx(dec(*range(1, 32)), mouvements=mouvements, **k)
+        c.hcph = {self.P: x} if x else {}
+        return c
+
+    def nd(self, b, cause):
+        self.assertEqual((b.theo_l, b.statut, b.verdict["motif"]), (None, cs.NON_CALCULABLE, f"conso théorique non calculable : {cause}"))
+
+    def test_verdict_avec_heures_x_cph(self):
+        for s1, st, ecart in ((380, cs.CERTIFIE, 0), (200, cs.A_QUALIFIER, 180)):
+            b = bilan(self.c(cs.HeuresCph(620.0)), s1=s1)
+            self.assertEqual((b.theo_l, b.statut, b.verdict["ecart_l"], b.verdict["motif"]), (620, st, ecart, cs.MOTIF_HCPH))
+
+    def test_la_demande_est_notee_tant_que_la_valeur_n_est_pas_lue(self):
+        c = self.c()
+        self.nd(bilan(c), cs.TH_PEU)
+        self.assertEqual(c.demandes, {self.P})
+        c = ctx(dec(4))                                      # calcul jour par jour possible : rien n'est demandé, le verdict ne change pas
+        c.hcph = {self.P: cs.HeuresCph(9999.0)}
+        self.assertEqual((bilan(c).theo_l, c.demandes), (620, set()))
+
+    def test_sans_valeur_la_cause_reste(self):
+        self.nd(bilan(self.c(cs.HeuresCph(None))), cs.TH_PEU)
+        self.nd(bilan(self.c(cs.HeuresCph(None, cs.TH_SANS_CPH))), cs.TH_SANS_CPH)
+
+    def test_zero_litre_ne_certifie_pas_une_cuve_qui_se_vide(self):
+        self.nd(bilan(self.c(cs.HeuresCph(0.0), LIVRE), s1=1400), cs.TH_ZERO)
+        self.nd(bilan(self.c(cs.HeuresCph(0.0)), s1=380), cs.TH_NON_FIABLE)
+        self.assertEqual(bilan(self.c(cs.HeuresCph(0.0)), s1=980).statut, cs.CERTIFIE)       # GE à l'arrêt, cuve stable
+
+    def test_contradiction_doute_et_attente_restent_nd(self):
+        x = cs.HeuresCph(620.0)
+        c = self.c(x)
+        c.th.contredits = dec(3)
+        self.nd(bilan(c), cs.TH_CONTREDIT)
+        self.nd(bilan(self.c(x, douteux=dec(3))), cs.TH_DOUTE)
+        self.nd(bilan(self.c(x, attendus=dec(31))), cs.TH_ATTENTE)
+
+    def test_part_du_mois_au_nombre_de_jours(self):
+        """Quelques jours connus à 0 L ne faussent pas le partage entre deux mois : 660 L sur 33 jours."""
+        fin = D(2027, 1, 2)
+        c = ctx(dec(*range(1, 32)), valeurs={D(2027, 1, 1): 0.0, D(2027, 1, 2): 0.0})
+        c.hcph = {(J0, fin): cs.HeuresCph(660.0)}
+        b = bilan(c, fin=fin, s1=340)
+        self.assertEqual((b.statut, round(b.part_conso(J0, J, c), 6), round(b.part_conso(J, fin, c), 6)), (cs.CERTIFIE, 620, 40))
+
+    def test_mois_envoye_le_verdict_ne_bouge_plus(self):
+        self.nd(bilan(self.c(cs.HeuresCph(620.0)), fige=True), cs.TH_ENVOYE)
+        self.assertAlmostEqual(bilan(self.c(cs.HeuresCph(700.0)), fige=True, theo_fige=600.0).theo_l, 600)
+
+    def test_etat_pour_l_audit(self):
+        ouvert = lambda c: [cs.bilan_mesure(cs.Borne(J0, 1000, cs.RELEVE_ENOC), None, c)]  # noqa: E731
+        self.assertEqual(cs.etat_theorique(ouvert(self.c()), self.c(), J0, J)["cause"], cs.TH_PEU)
+        c = self.c(cs.HeuresCph(620.0))
+        self.assertIsNone(cs.etat_theorique(ouvert(c), c, J0, J))
+
+    def test_valeur_de_l_ecran(self):
+        d = dict(litres=310.0, heures=100.0, jours=31, jours_vus=31, reserve=None, arret_confirme=False)
+        v = lambda th=None, **k: CC._hcph_bilan({**d, **k}, J0, J, th)  # noqa: E731
+        self.assertEqual(v(), (310.0, ""))
+        self.assertEqual(v(jours_vus=20), (310 / 20 * 31, ""))                   # jours sans heures : au taux des jours vus
+        self.assertEqual(v(jours_vus=15), (None, cs.TH_PEU))
+        self.assertEqual(v(reserve="heures à confirmer"), (None, cs.TH_DOUTE))
+        self.assertEqual(v(litres=None), (None, cs.TH_SANS_CPH))
+        self.assertEqual(v(litres=None, heures=None), (None, ""))
+        self.assertEqual(CC._hcph_bilan(None, J0, J, None), (None, ""))
+        th = CC.JoursTh()
+        self.assertEqual(v(th, litres=0.0, heures=0.0), (0.0, ""))
+        th.vues = {D(2026, 12, 3): 5.0}
+        self.assertEqual(v(th, litres=0.0, heures=0.0), (None, cs.TH_CONTREDIT))
+
+
 class Mois(Base):
     def setUp(self):
         super().setUp()

@@ -105,6 +105,14 @@ class Lecture(dict):
         self.erreurs: set[str] = set(erreurs)
 
 
+class LectureListe(list):
+    """Liste construite à partir d'une lecture ; `erreurs` : motifs des sources qui n'ont pas répondu."""
+
+    def __init__(self, *a, erreurs=()):
+        super().__init__(*a)
+        self.erreurs: set[str] = set(erreurs)
+
+
 GARDIENS_NON_LUS = "Relevés de gardien ENOC non lus"
 THEORIQUE_NON_LUE = "Heures de marche et CPH non lus"
 SOURCES_TTL = 7 * 24 * 3600      # motif du dernier calcul gardé en cache : le calcul de la nuit le renouvelle ou l'efface
@@ -470,15 +478,21 @@ def _lectures_rejetees(out: dict, d0: date, d1: date) -> None:
 
 def _vues_hors_inventaire(out: dict, sites: set[str], d0: date, d1: date) -> None:
     """Sites sans heures jour par jour (absents de l'inventaire des GE, ou rattachés à plusieurs DATA_ID) : heures de marche vues par
-    l'alarme ou le contrôleur, pour qu'un GE en marche n'y soit pas non plus compté à 0 L (P1-3). Aucun litre n'est calculé ici."""
+    l'alarme ou le contrôleur, pour qu'un GE en marche n'y soit pas non plus compté à 0 L (P1-3). Aucun litre n'est calculé ici.
+    Une seule source en marche contre un 0 h lu : jour contredit, comme dans `_th`."""
     from django.db.models import Q
 
     from fuel_tracking.models import FuelSiteDailyFacts as F
+    from fuel_tracking.services.cph_engine import TRACKER_MIN_COVERAGE_MIN
 
     sans = sorted(s for s in sites if not getattr(out.get(s), "vues", None))
-    for s, j, *hs in (F.objects.filter(Q(dg_on_runtime_h__gt=0) | Q(dse_runtime_h__gt=0), site_id__in=sans, date__range=(d0, d1))
-                      .values_list("site_id", "date", "dg_on_runtime_h", "dse_runtime_h")):
-        h = max((float(z) for z in hs if z is not None and 0 <= z <= 24), default=0.0)
+    for s, j, *hs, t, cov in (F.objects.filter(Q(dg_on_runtime_h__gt=0) | Q(dse_runtime_h__gt=0) | Q(tracker_runtime_h__gt=0), site_id__in=sans,
+                                               date__range=(d0, d1))
+                              .values_list("site_id", "date", "dg_on_runtime_h", "dse_runtime_h", "tracker_runtime_h", "tracker_covered_min")):
+        dg, dse, tr = (float(z) if z is not None and 0 <= z <= 24 else None for z in (*hs, t if (cov or 0) >= TRACKER_MIN_COVERAGE_MIN else None))
+        if sum(1 for z in (dg, dse, tr) if z) == 1 and 0 in (dse, tr):
+            out.setdefault(s, JoursTh()).contredits.add(j)
+        h = max(dg or 0.0, dse or 0.0)
         if h > 0:
             v = out.setdefault(s, JoursTh()).vues
             v[j] = max(v.get(j, 0.0), h)
@@ -669,6 +683,40 @@ def theorique_hcph(fenetres: dict[str, tuple[date, date]]) -> dict[str, dict]:
                   "reserve": e.get("tm_retenu_reserve_motif") if e.get("tm_retenu_reserve") else None, "alerte": e.get("tm_alerte_plafond"),
                   "arret_confirme": v == 0 and terrain is not None and terrain < MARCHE_MIN_H}      # le compteur lu sur site n'a pas avancé
     return out
+
+
+def hcph_bilans(demandes: dict[str, set[tuple[date, date]]], th: dict[str, dict]) -> dict[str, dict[tuple[date, date], cs.HeuresCph]]:
+    """C8 : heures retenues × CPH sur la période de chaque bilan sans calcul jour par jour (`Contexte.demandes`), avec les mêmes règles que
+    l'analyse d'une période : des jours sans heures sont complétés au taux des jours vus, si la moitié du bilan au moins est vue. Des heures
+    données avec réserve, ou un 0 L contredit par une source qui voit le GE tourner, ne certifient rien."""
+    out: dict[str, dict] = Lecture()
+    reste = {s: sorted(ps) for s, ps in demandes.items() if ps}
+    while reste:
+        tour = {s: ps.pop() for s, ps in reste.items()}
+        reste = {s: ps for s, ps in reste.items() if ps}
+        try:
+            lus = theorique_hcph({s: (a + timedelta(days=1), b) for s, (a, b) in tour.items()})
+        except Exception:  # noqa: BLE001 — bilan « non calculable » avec son motif ; un résultat déjà enregistré n'est pas remplacé
+            logger.exception("Conso théorique (heures × CPH) des bilans illisible")
+            out.erreurs.add(THEORIQUE_NON_LUE)
+            return out
+        for s, (a, b) in tour.items():
+            out.setdefault(s, {})[(a, b)] = _hcph_bilan(lus.get(s), a, b, th.get(s))
+    return out
+
+
+def _hcph_bilan(d: dict | None, a: date, b: date, th: dict | None) -> cs.HeuresCph:
+    if not d or d.get("litres") is None:
+        return cs.HeuresCph(None, cs.TH_SANS_CPH if d and d.get("heures") is not None else "")
+    n, vus, taux = (b - a).days, d.get("jours_vus") or 0, taux_theorique(d)
+    if vus < min(cs.TH_JOURS_MIN, n) or 2 * vus < n:
+        return cs.HeuresCph(None, cs.TH_PEU)
+    if taux is None:                                       # heures données avec réserve
+        return cs.HeuresCph(None, cs.TH_DOUTE)
+    v = d["litres"] if vus >= n else taux * n
+    if zero_contredit(taux, sum(h for j, h in getattr(th, "vues", {}).items() if a < j <= b)):
+        return cs.HeuresCph(None, cs.TH_CONTREDIT)
+    return cs.HeuresCph(float(v))
 
 
 def _theo_ecran_periode(sites: set[str], deb: date, fin: date) -> dict[str, float | None]:
@@ -993,7 +1041,10 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
                 d_[e["ref"]] = d_.get(e["ref"], 0.0) + float(e["litres"])
     jdem = cs.dernier_jour(*_am(mois_demarrage()))
 
-    lignes, bilans_out = [], {}
+    def chaine(sid: str, ctx: cs.Contexte, depart: cs.Borne) -> list:
+        return cs.chaine_terrain(depart, donnees.get(sid, []), ctx, [(a, m)], au=au, historique=hist.get(sid, []))
+
+    sites_prets = []
     for sid, dem in sorted(dems.items()):
         mv = []
         ids_pertes_mois = []
@@ -1023,7 +1074,21 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         ctx.sans_cuve = sans_cuve(dem) and not (livre > 0 and sid in base_ge)
         ecarte = livre > 0 and hors_ge(dem, base_ge)
         depart = borne_depart(dem)
-        bilans = [] if ecarte else cs.chaine_terrain(depart, donnees.get(sid, []), ctx, [(a, m)], au=au, historique=hist.get(sid, []))
+        bilans = [] if ecarte else chaine(sid, ctx, depart)
+        cs.etat_theorique(bilans, ctx, j0, fin_th)         # bilan encore ouvert : sa théorique est demandée aussi, pour l'audit
+        sites_prets.append((sid, dem, mv, ids_pertes_mois, ctx, livre, ecarte, depart, bilans))
+    # C8 : bilans sans calcul jour par jour, contrôlés avec heures retenues × CPH ; lus en une fois pour tout le parc
+    # moteur jour par jour en panne : rien n'est complété, ses contrôles (sources contradictoires, valeurs écartées) n'ont pas été faits
+    hcph = {} if THEORIQUE_NON_LUE in non_lues else hcph_bilans({x[0]: x[4].demandes for x in sites_prets if x[4].demandes}, th)
+    non_lues |= getattr(hcph, "erreurs", set())
+    if persister:
+        _garder_si_non_lue(mois, non_lues, sites)
+
+    lignes, bilans_out = [], {}
+    for sid, dem, mv, ids_pertes_mois, ctx, livre, ecarte, depart, bilans in sites_prets:
+        if sid in hcph:
+            ctx.hcph = hcph[sid]
+            bilans = chaine(sid, ctx, depart)
         sf_prec = figes.get(sid)
         if sf_prec is None:
             ligne = {"mois": mois, "statut_stock": cs.NON_CALCULABLE, "libelle_statut": "NON CALCULABLE",
