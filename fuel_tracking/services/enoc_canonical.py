@@ -885,8 +885,8 @@ def sync_qualified(movements=None, user=None) -> dict:
         for m in qs:
             stats["lus"] += 1
             c = extract(m)
-            c["_site_resolved"] = resolver.resolve(c["site_id"]) if c["site_id"] else None
-            c["_source_site_resolved"] = resolver.resolve(c["ponction_source_site_id"]) if c["ponction_source_site_id"] else None
+            c["_site_resolved"] = resolver.resolve_enoc(c["site_id"]) if c["site_id"] else None
+            c["_source_site_resolved"] = resolver.resolve_enoc(c["ponction_source_site_id"]) if c["ponction_source_site_id"] else None
             q_vals = qualify(c, now)
             fp = fingerprint(c)
             values = {k: c[k] for k in CANONICAL_FIELDS}

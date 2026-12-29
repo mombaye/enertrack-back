@@ -426,94 +426,133 @@ MARCHE_MIN_H = 1.0   # heures dans le mois à partir desquelles un GE est dit «
 MOIS_JOURS_MIN = 5   # en dessous, un mois commencé ne donne pas de taux : celui du mois précédent est repris
 
 
-def _theo_ecran(sites: set[str], lo: date, hi: date, au: date) -> dict[str, dict[tuple[int, int], float]]:
-    """Conso théorique de l'écran Suivi Conso (temps de marche GE retenu × CPH, `estimation_theorique`), ramenée au mois civil :
-    {site: {(année, mois): litres du mois entier}}. Elle couvre les sites que le calcul jour par jour ne couvre pas (un jour de
-    données manquant suffit à l'écarter). Taux = litres ÷ jours réellement vus par la source d'heures ; rien n'est inventé : un
-    site sans heures, sans puissance ou sans courbe reste absent. Lecture de la base seulement (ni Snowflake, ni ENOC)."""
+def dernier_jour_recu() -> date | None:
+    """Dernier jour de données Snowflake en base, tous sites confondus."""
+    from django.db.models import Max
+
+    from fuel_tracking.models import FuelSiteDailyFacts as F
+
+    return F.objects.aggregate(d=Max("date"))["d"]
+
+
+def theorique_mois(annee: int, mois: int, sites: set[str], au: date) -> dict[str, dict]:
+    """C8 : conso théorique du mois civil, la même partout (écran, fiche, taux de projection) : {site: détail de `theorique_hcph`} du 1er au
+    dernier jour reçu. Calculée une fois pour tout le parc et gardée en mémoire tant que ni les heures ni les fichiers ne changent."""
     from django.core.cache import cache
     from django.db.models import Max
 
-    from fuel_tracking.models import DemarrageChaineStock as Dem, FuelDailyFactsSyncRun as Run, FuelImportBatch, FuelSiteDailyFacts as F
+    from fuel_tracking.models import DemarrageChaineStock as Dem, FuelDailyFactsSyncRun as Run, FuelImportBatch
 
-    out: dict[str, dict] = {}
-    vus = F.objects.aggregate(d=Max("date"))["d"]
+    vus = dernier_jour_recu()
     if not sites or vus is None:
-        return out
+        return {}
+    deb, j1 = date(annee, mois, 1), cs.dernier_jour(annee, mois)
+    fin = min(j1, au - timedelta(days=1), vus)
+    if fin < deb:
+        return {}
     tous = {d.site_id for d in Dem.objects.all() if not sans_cuve(d)} | set(sites)
     lot = FuelImportBatch.objects.aggregate(i=Max("id"))["i"]
+    # dernière lecture des heures qui touche ce mois : des heures arrivées depuis changent la clé du cache
+    lu = Run.objects.filter(status=Run.Status.SUCCESS, date_from__lte=fin, date_to__gte=deb).aggregate(f=Max("finished_at"))["f"]
+    cle = f"fuel-theo-ecran:v3:{annee}-{mois:02d}:{fin}:{au}:{lot}:{len(tous)}:{lu}".replace(" ", "T")
+    try:
+        vals = cache.get(cle)
+    except Exception:  # noqa: BLE001 — cache en panne : calcul direct
+        vals = None
+    if vals is None or not set(sites) <= set(vals):
+        try:
+            vals = theorique_hcph({s: (deb, fin) for s in tous})
+        except Exception:  # noqa: BLE001 — la théorique manquante laisse le site « non calculable », avec son motif
+            logger.exception("Conso théorique de l'écran illisible (%s → %s)", deb, fin)
+            return {}
+        try:
+            cache.set(cle, vals, 6 * 3600)
+        except Exception:  # noqa: BLE001
+            pass
+    return {s: vals[s] for s in sites if s in vals}
 
-    def lu_le(d1: date, d2: date):
-        """Dernière lecture des heures qui touche ce mois : des heures arrivées depuis changent la clé du cache."""
-        return Run.objects.filter(status=Run.Status.SUCCESS, date_from__lte=d2, date_to__gte=d1).aggregate(f=Max("finished_at"))["f"]
 
+def _theo_ecran(sites: set[str], lo: date, hi: date, au: date) -> dict[str, dict[tuple[int, int], float]]:
+    """Conso théorique (temps de marche GE retenu × CPH) ramenée au mois civil : {site: {(année, mois): litres du mois entier}}, à partir de
+    5 jours écoulés. Taux = litres ÷ jours réellement vus par la source d'heures ; rien n'est inventé : un site sans heures, sans puissance
+    ou sans courbe reste absent. Lecture de la base seulement (ni Snowflake, ni ENOC)."""
+    out: dict[str, dict] = {}
     x, m = lo.year, lo.month
     while (x, m) <= (hi.year, hi.month):
-        deb, j1 = date(x, m, 1), cs.dernier_jour(x, m)
-        fin = min(j1, au - timedelta(days=1), vus)
-        if (fin - deb).days + 1 >= MOIS_JOURS_MIN:
-            cle = f"fuel-theo-ecran:v2:{x}-{m:02d}:{fin}:{au}:{lot}:{len(tous)}:{lu_le(deb, fin)}".replace(" ", "T")
-            try:
-                vals = cache.get(cle)
-            except Exception:  # noqa: BLE001 — cache en panne : calcul direct
-                vals = None
-            if vals is None or not set(sites) <= set(vals):
-                try:
-                    vals = _theo_ecran_periode(tous, deb, fin)
-                except Exception:  # noqa: BLE001 — la théorique manquante laisse le site « non calculable », avec son motif
-                    logger.exception("Conso théorique de l'écran illisible (%s → %s)", deb, fin)
-                    vals = {}
-                else:
-                    try:
-                        cache.set(cle, vals, 6 * 3600)
-                    except Exception:  # noqa: BLE001
-                        pass
-            for s in sites:
-                v = vals.get(s)
-                if v is not None:
-                    out.setdefault(s, {})[(x, m)] = v if isinstance(v, ArretConfirme) else v * j1.day
+        for s, d in theorique_mois(x, m, sites, au).items():
+            v = taux_theorique(d)
+            if v is not None and d["jours"] >= MOIS_JOURS_MIN:
+                out.setdefault(s, {})[(x, m)] = v if isinstance(v, ArretConfirme) else v * cs.dernier_jour(x, m).day
         x, m = cs.mois_suivant(x, m)
     return out
 
 
-def _theo_ecran_periode(sites: set[str], deb: date, fin: date) -> dict[str, float | None]:
-    """{site: conso théorique en L/j sur [deb ; fin]}, None si l'écran ne peut pas la calculer. Mêmes fonctions que le tableau,
-    sur les dates exactes, sans relancer le moteur unique (c'est lui qui appelle ce calcul)."""
+def taux_theorique(d: dict | None) -> float | None:
+    """Taux L/j d'une conso théorique. None si elle est absente, ou donnée avec réserve : affichée, mais elle ne projette pas un stock."""
+    if not d or d.get("litres") is None or d.get("reserve") or not d.get("jours_vus"):
+        return None
+    return ArretConfirme(0) if d.get("arret_confirme") else d["litres"] / d["jours_vus"]
+
+
+def theorique_hcph(fenetres: dict[str, tuple[date, date]]) -> dict[str, dict]:
+    """C8, version 5 du 29/12/2026 : LA conso théorique, heures de marche retenues × CPH, sur la fenêtre de chaque site (premier jour ; dernier
+    jour, compris). Mêmes fonctions que le tableau, sans relancer le moteur unique (c'est lui qui appelle ce calcul). {site: {litres, heures,
+    source, cph_l_h, jours, jours_vus, du, au, motif, reserve, arret_confirme}} ; litres None avec son motif si les heures ou le CPH manquent."""
     from fuel_tracking.services import conso_comparison as C
     from fuel_tracking.services import moteur_unique as MU
     from fuel_tracking.services import stock_initial_sources as S
 
-    n = (fin - deb).days + 1
-    rows = [C._row(None, None, deb, fin, n, None, {}, None, site_id=s) for s in sorted(sites)]
-    S.mark_custom_period(rows, deb, fin)
+    rows = []
+    for s, (deb, fin) in sorted(fenetres.items()):
+        if deb <= fin:
+            r = C._row(None, None, deb, fin, (fin - deb).days + 1, None, {}, None, site_id=s)
+            S.mark_custom_period([r], deb, fin)
+            r["fenetre_exacte"] = True
+            rows.append(r)
+    if not rows:
+        return {}
     with MU.sans_moteur():
         S.enrich(rows, fetch=False)
     src = {k: x for k, _, x in S.TM_SOURCES}
-    jours_vus = {src["tm_dg_on"]: "tm_dg_on_jours", src["tm_rectifier"]: "tm_rectifier_jours"}   # compteurs : période entière
+    vus = {src[k]: f"{k}_jours" for k in ("tm_dg_on", "tm_rectifier", "tm_index_fms", "tm_controleur")}      # relevé de terrain : période entière
     out = {}
     for r in rows:
-        e = r.get("estimation_theorique") or {}
-        v = e.get("conso_theorique_l")
-        k = min(e.get(jours_vus.get(e.get("tm_source"), "")) or n, n)
-        terrain = e.get("tm_terrain_h")
-        confirme = v == 0 and terrain is not None and terrain < MARCHE_MIN_H      # le compteur lu sur site n'a pas avancé
-        out[str(r["site_id"]).upper()] = None if v is None else ArretConfirme(0) if confirme else float(v) / k
+        s, e = str(r["site_id"]).upper(), r.get("estimation_theorique") or {}
+        deb, fin = fenetres[s] if s in fenetres else fenetres[r["site_id"]]
+        n = (fin - deb).days + 1
+        v, h, terrain = e.get("conso_theorique_l"), e.get("tm_retenu_h"), e.get("tm_terrain_h")
+        out[s] = {"litres": None if v is None else float(v), "heures": h, "source": e.get("tm_source"), "cph_l_h": e.get("cph_l_h"),
+                  "jours": n, "jours_vus": min(e.get(vus.get(e.get("tm_source"), "")) or n, n), "du": deb.isoformat(), "au": fin.isoformat(),
+                  "motif": None if v is not None else (e.get("conso_theorique_motif") or ("temps de marche n.d." if h is None else "CPH n.d.")),
+                  "reserve": e.get("tm_retenu_reserve_motif") if e.get("tm_retenu_reserve") else None, "alerte": e.get("tm_alerte_plafond"),
+                  "arret_confirme": v == 0 and terrain is not None and terrain < MARCHE_MIN_H}      # le compteur lu sur site n'a pas avancé
     return out
 
 
+def _theo_ecran_periode(sites: set[str], deb: date, fin: date) -> dict[str, float | None]:
+    """{site: conso théorique en L/j sur [deb ; fin]}, None si l'écran ne peut pas la calculer."""
+    d = theorique_hcph({s: (deb, fin) for s in sites})
+    return {str(s).upper(): taux_theorique(d.get(str(s).upper())) for s in sites}
+
+
 def cph_mois_sites(th: dict, sites: set[str], a: date, b: date, au: date) -> dict[str, dict]:
-    """Méthode 2 du § 6 pour chaque site : jours calculés du mois ; à défaut, conso théorique de l'écran sur ce mois."""
-    manque = set()
+    """Méthode 2 du § 6 pour chaque site. Mois de la chaîne (décembre 2026 et après, C8) : heures retenues × CPH, la théorique de l'écran ; à
+    défaut, jours calculés du mois. Mois d'avant, déjà clôturés : jours calculés d'abord, comme au moment de leur clôture."""
+    manque, pm = set(), premier_mois()
     x, m = a.year, a.month
     while (x, m) <= (b.year, b.month):
         if (min(cs.dernier_jour(x, m), au - timedelta(days=1)) - date(x, m, 1)).days + 1 >= MOIS_JOURS_MIN:
+            if pm and _mois(x, m) >= pm:
+                manque = set(sites)
+                break
             for s in sites:
                 v = _mois_calcules(th.get(s), date(x, m, 1), date(x, m, 1), au).get((x, m))
                 if v is None or zero_contredit(v, heures_vues(th.get(s), au).get((x, m), 0)):
                     manque.add(s)
         x, m = cs.mois_suivant(x, m)
     ecran = _theo_ecran(manque, a, b, au) if manque else {}
-    return {s: cph_mois(th.get(s), a, b, au, ecran.get(s)) for s in sites}
+    dem = _am(pm) if pm else None
+    return {s: cph_mois(th.get(s), a, b, au, ecran.get(s), dem) for s in sites}
 
 
 def _mois_calcules(th: dict | None, a: date, b: date, au: date) -> dict:
@@ -534,15 +573,19 @@ def _mois_calcules(th: dict | None, a: date, b: date, au: date) -> dict:
     return out
 
 
-def cph_mois(th: dict | None, a: date, b: date, au: date, ecran: dict | None = None) -> dict:
+def cph_mois(th: dict | None, a: date, b: date, au: date, ecran: dict | None = None, depuis: tuple[int, int] | None = None) -> dict:
     """Cascade § 6, méthode 2 : CPH du mois = moyenne journalière des jours calculés du mois × jours du mois, quand quelques jours
     manquent (ou ne sont pas encore passés). Au moins 5 jours et la moitié des jours écoulés doivent être calculés ; sinon la conso
-    théorique de l'écran sur le même mois (`ecran`) ; sinon rien.
+    théorique de l'écran sur le même mois (`ecran`) ; sinon rien. À partir du mois `depuis` (C8), c'est l'inverse : la théorique de l'écran
+    d'abord, dite dans `hcph`, pour qu'un site n'ait qu'une conso théorique.
     P1-3 : un mois où une source voit le GE tourner n'est jamais à 0 L, ni par l'écran (qui a pu retenir une alarme restée à 0 h), ni
     en reprenant le taux nul du mois précédent (GE redémarré, sans CPH) : il reste sans valeur, et il est dit dans `contredits`."""
     vues, ecran = heures_vues(th, au), ecran or {}
     calc = {k: v for k, v in _mois_calcules(th, a, b, au).items() if k not in ecran or not zero_contredit(v, vues.get(k, 0))}
-    out = cs.CphMois({**ecran, **calc})
+    premier = {k: v for k, v in ecran.items() if depuis and k >= depuis and not zero_contredit(v, vues.get(k, 0))
+               and not (v <= 0 and calc.get(k, 0) > 0 and not isinstance(v, ArretConfirme))}
+    out = cs.CphMois({**ecran, **calc, **premier})
+    out.hcph = frozenset(premier)
     contredits = {k for k, v in out.items() if zero_contredit(v, vues.get(k, 0))}
     for k in contredits:
         del out[k]
@@ -558,8 +601,43 @@ def cph_mois(th: dict | None, a: date, b: date, au: date, ecran: dict | None = N
                 out[(x, m)] = out[p] / cs.dernier_jour(*p).day * cs.dernier_jour(x, m).day
         x, m = cs.mois_suivant(x, m)
     out.repris = frozenset(set(out) - propres)
+    out.arrets = frozenset(k for k, v in out.items() if isinstance(v, ArretConfirme))
     out.contredits = frozenset(contredits)
     out.en_marche = frozenset(k for k, h in vues.items() if h >= MARCHE_MIN_H)
+    return out
+
+
+MOIS_FR = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre")
+TAUX_PRECEDENT = "taux du mois précédent"
+
+
+def taux_mois_precedent(mois: str, sites: set[str]) -> dict[str, tuple[float, str]]:
+    """Dernier rang de la cascade § 6 (C6, version 5 du 29/12/2026) : {site: (conso du mois précédent en L/j, libellé)}. Mois de démarrage : conso
+    reçue par la Finance (colonne FB de S5) ; ensuite, conso courante du mois envoyé, sans ses régularisations. Un mois lui-même projeté avec
+    ce taux, ou limité par une cuve vide, ne sert pas de référence : le mois d'avant est lu à sa place, et le libellé le dit."""
+    from fuel_tracking.models import DemarrageChaineStock as Dem, LigneFinanceSite as L
+
+    dem, vu, out, reste = mois_demarrage(), _am(mois), {}, set(sites)
+    while dem and reste:
+        vu = cs.mois_precedent(*vu)
+        p, n = _mois(*vu), cs.dernier_jour(*vu).day
+        if p < dem:
+            break
+        if p == dem:
+            lus = [(s, v, None) for s, v in Dem.objects.filter(mois_cloture=p, site_id__in=reste).values_list("site_id", "conso_finance_l")]
+        else:
+            lus = list(L.objects.filter(mois=p, site_id__in=reste).values_list("site_id", "conso_courante_l", "detail"))
+        for s, v, x in lus:
+            x = x or {}
+            if x.get("cuve_vide") or (str(x.get("taux_projection_source") or "").startswith(("taux du mois", "taux de ")) and not (x.get("passage") or {}).get("bilans")):
+                continue
+            if v is None and x:
+                continue
+            reste.discard(s)
+            if v is not None and v > 0:
+                nom = f"{MOIS_FR[vu[1] - 1]} {vu[0]}"
+                det = f"{nom} : {float(v):.1f} L sur {n} j".replace(".", ",")
+                out[s] = (float(v) / n, f"{TAUX_PRECEDENT} ({det})" if vu == cs.mois_precedent(*_am(mois)) else f"taux de {nom}, dernier mois mesuré ({det})")
     return out
 
 
@@ -628,6 +706,9 @@ def sites_base_ge() -> set[str]:
     from fuel_tracking.services.base_ge import latest_sites
 
     return {s.upper() for s in latest_sites()}
+
+
+LIB_HORS_GE = "Livraisons sur sites sans GE ni cuve (hors conso ESCO)"
 
 
 def hors_ge(dem, base_ge: set[str]) -> bool:
@@ -742,7 +823,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         periodes[s] = [(x.debut.jour, min(cs.dernier_jour(*x.mois) + timedelta(days=cs.FENETRE_APRES_J), hier), x.fin.jour) for x in h if x.ferme] + [
             (debut, min(d1, hier), d1)]
     th_lu = th_par_bilan(th, periodes)
-    caps = _capacites(actifs)
+    caps, taux_prec, theo_mois = _capacites(actifs), taux_mois_precedent(mois, actifs), theorique_mois(a, m, actifs, au)
     recu_au, attendus = jours_attendus(au)
     fin_th = min(j, recu_au or au - timedelta(days=1))       # un bilan ouvert est contrôlé jusque-là (`etat_theorique`)
     deja = set()
@@ -782,7 +863,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
                 mo = marquer_declarees(mo, dem, jdem)
             mv.append(mo)
         ctx = cs.Contexte(mouvements=mv, th=th.get(sid), th_lu=th_lu.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}),
-                          attendus=attendus)
+                          attendus=attendus, taux_prec=taux_prec.get(sid))
         livre = ctx.recu(j0, j)
         # A7 : site « sans GE et sans cuve » livré ; calculé seulement si la Base GE en vigueur confirme un GE
         ctx.sans_cuve = sans_cuve(dem) and not (livre > 0 and sid in base_ge)
@@ -801,11 +882,14 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         if ecarte:
             ligne = cs.ecarter(ligne, f"{MOTIF_HORS_GE} : {cs._fmt(livre)} reçus, non certifié, hors conso déclarée tant que la Base GE "
                                       "ne confirme pas un GE ou une cuve")
+        ligne["terrain"] = ({"initial": cs.bloc_vide(MOTIF_HORS_GE), "final": cs.bloc_vide(MOTIF_HORS_GE), "tickets_refuses": {"motif_nd": MOTIF_HORS_GE}}
+                            if ecarte or ctx.sans_cuve else cs.vue_terrain(a, m, bilans, depart, donnees.get(sid, ()), caps.get(sid), au))
         ligne["certification"] = cs.vue_certification(a, m, bilans, ligne, au) if sf_prec is not None else {"statut": None}
         ligne.update(site_id=sid, site_name=dem.site_name, region=dem.region, pertes_ids=ids_pertes_mois)
         if not ctx.sans_cuve:
             # théorique du mois civil, même cascade que la projection (C6 : jamais 0 L/j quand ce taux vient d'être refusé)
-            ce_ = cs.conso_estimee(j0, j, ctx, bilans, livre if ligne.get("zero_refuse") else 0.0)
+            ce_ = cs.conso_estimee(j0, j, ctx, bilans, livre if ligne.get("zero_refuse") else 0.0, theorique=True)
+            ligne["theorique_hcph"] = theo_mois.get(sid)      # heures × CPH, telles que l'écran les montre (C8)
             ligne["conso_theorique_mois_l"], ligne["conso_theorique_methode"] = cs._r(ce_["litres"]), ce_["libelle"]
             ligne["theorique"] = cs.etat_theorique(bilans, ctx, j0, fin_th)
             ligne["mouvements"] = detail_mouvements(mv, min(j0, dem.date_releve) if prem else j0, max(d1, j))
@@ -834,7 +918,8 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
     return resume(mois, lignes)
 
 
-DRAPEAUX = ("nature_regularisation", "cuve_vide", "zero_refuse", "conso_negative_l", "releve_a_faire", "hors_ge")
+DRAPEAUX = ("nature_regularisation", "cuve_vide", "zero_refuse", "conso_negative_l", "releve_a_faire", "hors_ge",
+            "taux_projection_l_j", "taux_projection_source", "taux_nul", "theorique_hcph", "terrain")
 
 
 def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
@@ -990,9 +1075,10 @@ def resume(mois: str, lignes: list[dict] | None = None, limite: int | None = 50)
             for n in (cs.REGUL_TRANSITION, cs.REGUL_R6)}
     negatifs = [x["site_id"] for x in lignes if x.get("conso_negative_l") is not None
                 or any((x.get(k) or 0) < -cs.EPS_L for k in ("stock_debut_l", "stock_fin_l", "conso_declaree_l"))]
-    a_zero = [x["site_id"] for x in calcules if x.get("statut_stock") == cs.ESTIME_PROJETE and not x.get("cuve_vide")
+    # C6 : le taux projeté fait foi, pas la conso (0,1 L suffisait à passer) ; ligne d'un calcul plus ancien : conso à 0 L d'un site ravitaillé
+    a_zero = [x["site_id"] for x in calcules if (x["taux_nul"] if "taux_nul" in x else x.get("statut_stock") == cs.ESTIME_PROJETE and not x.get("cuve_vide")
               and not x["conso_declaree_l"] and any(e["litres"] > 0 for e in x.get("entrees_comptees") or [])
-              and not (x.get("passage") or {}).get("bilans")]
+              and not (x.get("passage") or {}).get("bilans"))]
     compte = lambda k: {v: sum(1 for x in lignes if (x.get(k) or "") == v) for v in sorted({x.get(k) or "" for x in lignes})}  # noqa: E731
     bouclage = [x["site_id"] for x in lignes if x.get("bouclage_l") is not None and abs(x["bouclage_l"]) > 0.5]
     continuite = [x["site_id"] for x in lignes if x.get("stock_debut_l") is not None and x["site_id"] in figes
@@ -1010,9 +1096,7 @@ def resume(mois: str, lignes: list[dict] | None = None, limite: int | None = 50)
         "mois": mois, "sites": len(lignes), "totaux": tot, "sites_calcules": sum(1 for x in calcules if x.get("statut_stock") != cs.PAS_DE_BILAN), "non_calculables": a_part,
         "totaux_parc": {k: som(k, lignes) for k in FLUX}, "bilan": bilan, "regularisations": regs,
         "releves_a_faire": sum(1 for x in lignes if x.get("releve_a_faire")), "cuves_vides": sum(1 for x in lignes if x.get("cuve_vide")),
-        "sites_hors_ge": {"sites": sum(1 for x in lignes if x.get("hors_ge")), "litres": round(sum(
-            (x.get("pertes_sites_solaires_l") or 0) + sum(e["litres"] for e in (x.get("entrees_comptees") or []) if e["litres"] > 0)
-            for x in lignes if x.get("hors_ge")), 1)},
+        "sites_hors_ge": synthese_hors_ge(lignes), "conso_estimee": synthese_conso_estimee(lignes),
         "livraisons_non_confirmees": synthese_non_confirmees(lignes),
         "demarrage": synthese_demarrage(lignes),
         "statuts_stock": compte("statut_stock"), "confiance": compte("confiance"), "certification": certifs,
@@ -1036,13 +1120,63 @@ def resume(mois: str, lignes: list[dict] | None = None, limite: int | None = 50)
 
 def non_confirmees(lignes: list[dict]) -> list[tuple[str, dict]]:
     """A5 : demandes validées, pas encore clôturées, comptées dans le mois. Une seule règle pour la vue Direction et l'onglet Contrôle."""
-    return [(x["site_id"], m) for x in lignes for m in (x.get("mouvements") or []) if m["statut"] == "livraison non confirmée"]
+    return [(x["site_id"], m) for x in lignes for m in mouvements_du_mois(x) if m["statut"] == "livraison non confirmée"]
+
+
+def mouvements_du_mois(x: dict) -> list[dict]:
+    """A1, A8 : mouvements retenus dans le mois civil de la ligne. Ni ceux déjà compris dans la clôture de novembre, ni ceux lus autour du mois
+    pour les bornes (avant le 1er, de J + 1 à J + 5), ni ceux d'un site sans bilan."""
+    if x.get("statut_stock") == cs.PAS_DE_BILAN:
+        return []
+    return [m for m in x.get("mouvements") or [] if str(m["jour"])[:7] == x.get("mois", str(m["jour"])[:7]) and m["statut"] != "déclarée en novembre"]
+
+
+def synthese_hors_ge(lignes: list[dict]) -> dict:
+    """A7 : carburant livré sur des sites sans GE ni cuve, un seul chiffre sur tous les écrans. `litres_avec_stock` : part déjà comprise dans les
+    livraisons du mois (sites qui portent un stock, non calculables)."""
+    ls = [x for x in lignes if x.get("hors_ge")]
+    a_stock = [x for x in ls if x.get("statut_stock") != cs.PAS_DE_BILAN]
+    return {"sites": len(ls), "litres": round(sum(litres_hors_ge(x) for x in ls), 1), "avec_stock": len(a_stock),
+            "litres_avec_stock": round(sum(litres_hors_ge(x) for x in a_stock), 1)}
+
+
+def litres_hors_ge(x: dict) -> float:
+    return ((x.get("pertes_sites_solaires_l") or 0) + sum(e["litres"] for e in (x.get("entrees_comptees") or []) if e["litres"] > 0)) if x.get("hors_ge") else 0.0
+
+
+def livraisons_hors_ge(mois: list[str], site_ids: set[str] | None = None) -> dict:
+    """A7 : la même synthèse, relue en base pour un ou plusieurs mois ; un site livré deux mois de suite compte une fois."""
+    from fuel_tracking.models import LigneFinanceSite as L
+
+    qs = L.objects.filter(mois__in=mois, detail__hors_ge=True)
+    ls = [_ligne_db(o) for o in (qs if site_ids is None else qs.filter(site_id__in=site_ids))]
+    r = synthese_hors_ge(ls)
+    return {**r, "sites": len({x["site_id"] for x in ls}), "avec_stock": len({x["site_id"] for x in ls if x.get("statut_stock") != cs.PAS_DE_BILAN})}
 
 
 def synthese_non_confirmees(lignes: list[dict]) -> dict:
     ms = non_confirmees(lignes)
     return {"demandes": len(ms), "sites": len({s for s, _ in ms}), "litres": round(sum(abs(m["litres"] or 0) for _, m in ms), 1),
-            "retraits_l": round(sum(-m["litres"] for _, m in ms if (m["litres"] or 0) < 0), 1)}
+            "retraits_l": round(sum(-m["litres"] for _, m in ms if (m["litres"] or 0) < 0), 1),
+            "livraisons_l": round(sum(m["litres"] or 0 for _, m in ms if m["nature"] == cs.LIVRAISON), 1),
+            "rajouts_l": round(sum(m["litres"] or 0 for _, m in ms if m["nature"] == cs.RAJOUT), 1),
+            "net_l": round(sum(m["litres"] or 0 for _, m in ms), 1)}
+
+
+def texte_non_confirmees(r: dict) -> str:
+    """A1 : la même phrase dans la vue Direction et dans l'export."""
+    return (f"{r['demandes']} demande(s) sur {r['sites']} site(s) : {r['livraisons_l']:g} L de livraisons, {r['rajouts_l']:g} L de rajouts, "
+            f"{r['retraits_l']:g} L de retraits, soit {r['net_l']:g} L net")
+
+
+def synthese_conso_estimee(lignes: list[dict]) -> dict:
+    """A1 : part estimée de la conso déclarée du mois (colonne « Part estimée » du Tableau de passage), dont celle des sites en période ouverte."""
+    ls = [x for x in lignes if x.get("conso_declaree_l") is not None and x.get("statut_stock") != cs.PAS_DE_BILAN and x.get("passage")]
+    e = lambda xs: round(sum(x["passage"].get("estime_l") or 0 for x in xs), 1)  # noqa: E731
+    return {"litres": e(ls), "sites": sum(1 for x in ls if abs(x["passage"].get("estime_l") or 0) > 0.05),
+            "dont_periode_ouverte_l": e([x for x in ls if (x.get("certification") or {}).get("statut") == cs.PERIODE_OUVERTE]),
+            "mesuree_l": round(sum(x["passage"].get("mesure_l") or 0 for x in ls), 1),
+            "regularisations_l": round(sum(x["conso_declaree_l"] - (x["passage"].get("mesure_l") or 0) - (x["passage"].get("estime_l") or 0) for x in ls), 1)}
 
 
 def synthese_demarrage(lignes: list[dict]) -> dict | None:
@@ -1376,6 +1510,9 @@ def aligner_lignes_finance(kp: dict, d_from: date, d_to: date, site_ids: set[str
         poser("estimation_stock_fin_prec_l", c["stock_debut_l"], "Σ stock au 1er jour = SF_c(N−1) figé à l'envoi du mois précédent (R1).")
         poser("estimation_conso_mois_l", c["conso_declaree_l"], "Σ conso déclarée = stock au 1er + entrées − pertes − stock au dernier jour (R3).")
         poser("estimation_livraison_l", c["livraisons_l"], "Σ livraisons datées du mois civil (R2).")
+        h = livraisons_hors_ge(liste, site_ids)       # A7 : du carburant livré ne disparaît jamais du tableau Finance
+        poser("livraisons_sans_cuve_l", h["litres"], "Σ livraisons sur des sites sans GE ni cuve : hors bilan et hors conso.")
+        kp["livraisons_sans_cuve_l"].update(libelle=LIB_HORS_GE, sites=h["sites"], avec_stock=h["avec_stock"], deja_comptees_l=h["litres_avec_stock"])
         if c.get("manquants"):   # P1-11 : un « n.d. » donne son motif et le nombre de sites ; la somme partielle est dite partielle
             for k_, p_ in (("estimation_conso_mois_l", "conso_partielle_l"), ("estimation_stock_fin_l", "stock_fin_partiel_l")):
                 kp[k_].update(partiel_l=c.get(p_), sites_nd=c["manquants"],

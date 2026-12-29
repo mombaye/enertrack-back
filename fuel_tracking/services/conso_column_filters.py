@@ -19,7 +19,7 @@ FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor"
                                                        # colonnes du fichier Base GE VF7 (16/12/2026)
                                                        "statut_facturation", "batch_operationnel", "ville", "zone_urbain_rural", "type_site",
                                                        "typologie_reelle", "typo_simple", "typologie_facturee_standard",
-                                                       "details_typologie_facturee_standard", "statut_facture_ge", "puissance_contractuelle",
+                                                       "details_typologie_facturee_standard", "statut_facture_ge", "coherence_inventaire", "puissance_contractuelle",
                                                        "priorite", "categorie", "site_class")) \
     + tuple(f"{b}.{k}" for b in ("stock_initial_sources", "stock_final_sources") for k in (
         "date", "terrain_l", "gardiennage_l", "fms_l", "fms_fiabilite_pct", "fms_certification", "retenue_l", "source", "compteur_terrain_h", "compteur_gardiennage_h",
@@ -35,7 +35,11 @@ FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor"
         "p_grid_pct_crete", "p_grid_pct_mediane", "p_grid_pct_min",
         "taux_charge", "cph_l_h", "cph_min_l_h", "cph_median_l_h", "cph_max_l_h", "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_source")) \
     + ("boost.sous_palier", "analyse_variation.conso_boost_l", "conso_estimee.conso_l", "conso_estimee.source", "conso_estimee.stock_final_l") \
-    + tuple(f"analyse_variation.{k}" for k in ("conso_theorique_retenue_l", "variation_l", "grande_difference", "delta_l", "alerte", "tolerance_l")) \
+    + tuple(f"{b}.{k}" for b in ("stock_initial_terrain", "stock_final_terrain") for k in ("date", "terrain_l", "gardiennage_l", "fms_l", "retenue_l", "source")) \
+    + ("tickets_refuses.libelle", "tickets_refuses.motifs", "analyse_variation.certification.statut") \
+    + tuple(f"estimation_theorique.{k}" for k in ("tm_ge_status1_h", "p5_ge_kw", "p5_ge_min_kw", "p5_ge_max_kw")) \
+    + tuple(f"analyse_variation.{k}" for k in ("conso_theorique_retenue_l", "variation_l", "grande_difference", "delta_l", "alerte", "tolerance_l",
+                                               "conso_declaree_l", "variation_mesuree_l", "delta_mesure_l", "taux_projection_l_j", "taux_projection_source")) \
     + tuple(f"analyse_mensuelle.{k}" for k in ("nb_jours", "conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l", "tolerance_l", "alerte")) \
     + tuple(f"analyse_target.{k}" for k in ("typologie_facturee", "puissance_facturee", "target_l_j", "target_mois_l", "estimation_mois_l", "delta_l", "tolerance_l", "alerte")) \
     + tuple(f"estimation_stock.{k}" for k in ("stock_debut_mois_l", "stock_fin_mois_l"))
@@ -64,7 +68,33 @@ def value(row: dict, key: str):
     if key in TOP:
         return row.get(key)
     bloc, champ = key.split(".", 1)
-    return (row.get(bloc) or {}).get(champ)
+    b = row.get(bloc) or {}
+    if champ == "alerte" and b.get(champ) is None and b.get("alerte_nd"):
+        return f"n.d. — {b['alerte_nd']}"          # C10 : filtrable, jamais confondu avec une case vide
+    for k in champ.split("."):
+        b = b.get(k) if isinstance(b, dict) else None
+    return b
+
+
+PLAGES = {"plage:0": lambda x: x == 0, "plage:1-100": lambda x: 0 < x <= 100, "plage:>100": lambda x: x > 100, "plage:<0": lambda x: x < 0}
+
+
+def accepte(v: str, permis: set[str]) -> bool:
+    """A11 : valeur choisie, plage de nombres (« plage:0 », « plage:1-100 », « plage:>100 », « plage:<0 »), ou tout sauf une valeur
+    (« sauf:… »). Une case vide n'entre dans aucune plage."""
+    if v in permis:
+        return True
+    sauf = {x[5:] for x in permis if x.startswith("sauf:")}
+    if sauf and v not in sauf:
+        return True
+    plages = [PLAGES[x] for x in permis if x in PLAGES]
+    if not plages or v == "":
+        return False
+    try:
+        x = float(v)
+    except ValueError:
+        return False
+    return any(p(x) for p in plages)
 
 
 def index(enriched_rows: list[dict]) -> dict:
@@ -89,7 +119,7 @@ def keep(idx: dict, filters: dict[str, set[str]], site_id: str, skip: str | None
     vals = idx.get(site_id)
     if vals is None:
         return not filters
-    return all(vals.get(k, "") in allowed for k, allowed in filters.items() if k != skip)
+    return all(accepte(vals.get(k, ""), allowed) for k, allowed in filters.items() if k != skip)
 
 
 def distinct(idx: dict, filters: dict[str, set[str]], site_ids, col: str) -> list[dict]:

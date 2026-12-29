@@ -68,6 +68,7 @@ class ConsommationsView(APIView):
         if synth:   # synthèse du mois = totaux du tableau (décision du 25/11/2026)
             synth = dict(synth)
             analyse = synth.pop("_analyse", None)   # synthèse de l'analyse variation de stock Vs estimation théorique
+            data["totaux_lignes"] = synth.pop("_totaux_lignes", None)   # C11 : Total, sites boostés, sites hors tableau, ensemble du parc
             data["vue_ensemble"] = synth.pop("_vue", None)   # vue Analyste « Vue d'ensemble » (refonte, 17/12/2026)
             prev = data.get("kpis_closing") or {"mois": d_from.strftime("%Y-%m"), "debut": d_from.isoformat(), "fin": d_to.isoformat()}
             data["kpis_closing"] = {**prev, "source": "TABLEAU_SUIVI_CONSO", "fichier": None, "kpis": {**(prev.get("kpis") or {}), **synth},
@@ -263,15 +264,9 @@ def _cached_totals(d_from, d_to, p, rows):
 
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
-    from fuel_tracking.services.chaine_comptable import version_ecran
-
-    try:
-        vchaine = version_ecran()
-    except Exception:  # noqa: BLE001
-        vchaine = None
-    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), vchaine],
+    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), _vchaine()],
                      default=str)
-    key = "fuel-conso-totaux-v41:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v42:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -292,9 +287,11 @@ def _cached_totals(d_from, d_to, p, rows):
         sans_filtre = not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end",
                                                                                               "colonne", "tri", "seuil",
                                                                                               "seuil_target", "seuil_mensuel")}
-        from fuel_tracking.services.moteur_unique import lignes_hors_tableau
+        from fuel_tracking.services.moteur_unique import concerne, lignes_hors_tableau, totaux_lignes
 
-        tous = full + lignes_hors_tableau(full, d_from, d_to) if sans_filtre else full
+        hors = lignes_hors_tableau(full, d_from, d_to) if sans_filtre else []
+        tous = full + hors
+        lt = totaux_lignes(full, hors) if concerne(d_to) else None
         kp, an = table_kpis(tous, d_from, d_to, ref), analyse_synthese(tous)
         from fuel_tracking.services.chaine_comptable import aligner_lignes_finance
         from fuel_tracking.services.vue_ensemble import vue_ensemble
@@ -303,7 +300,7 @@ def _cached_totals(d_from, d_to, p, rows):
         # addendum v1.2.1 § 15.5 : un seul chiffre de stock et de conso, celui de la chaîne comptable (même que l'export Finance)
         kp = aligner_lignes_finance(kp, d_from, d_to, None if sans_filtre else {str(r.get("site_id") or "").upper() for r in full})
         mois_entier = d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month
-        out = (S.totals(full, enriched=True), {**kp, "_analyse": an,
+        out = (lt[0]["totaux"] if lt else S.totals(full, enriched=True), {**kp, "_analyse": an, "_totaux_lignes": lt,
                                                "_vue": vue_ensemble(tous, kp, an, d_from, d_to, enregistrer=sans_filtre and mois_entier)})
     except Exception:  # noqa: BLE001 — jamais bloquant : le tableau s'affiche sans la ligne de totaux
         import logging
@@ -315,6 +312,16 @@ def _cached_totals(d_from, d_to, p, rows):
     except Exception:  # noqa: BLE001
         pass
     return out
+
+
+def _vchaine():
+    """Version des chaînes de stock : un nouveau calcul du mois périme les totaux et les listes de filtres."""
+    from fuel_tracking.services.chaine_comptable import version_ecran
+
+    try:
+        return version_ecran()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _cached_index(d_from, d_to, p, rows):
@@ -331,8 +338,8 @@ def _cached_index(d_from, d_to, p, rows):
 
     params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
-    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le")], default=str)
-    key = "fuel-conso-colonnes-v32:" + hashlib.sha1(raw.encode()).hexdigest()
+    raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), _vchaine()], default=str)
+    key = "fuel-conso-colonnes-v33:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001

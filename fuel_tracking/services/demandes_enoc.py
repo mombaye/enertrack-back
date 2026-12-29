@@ -33,14 +33,19 @@ def liste(mois: str, lignes: list[dict] | None = None, au: date | None = None) -
     dems = {d.site_id: d for d in Dem.objects.all()}
     caps = CC._capacites(set(dems))
     out, vues = [], set()
-    for q in EQ.objects.order_by("site_id_resolved", "pk").values(*CC.CHAMPS_TICKET, "execution_state"):
+    for q in EQ.objects.order_by("site_id_resolved", "pk").values(*dict.fromkeys((*CC.CHAMPS_TICKET, "execution_state", "site_id"))):
         t = CC.ticket_de(q)
         site = (q["site_id_resolved"] or "").upper()
         mv, do, motif = cs.lire_ticket(t, gel, CC.age_max_ticket())
         rejetee = q["execution_state"] == "REJETEE"
         jour = (mv.jour if mv else None) or t.realise_le or t.valide_le or t.demande_le
-        if jour is None or not (d0 <= jour <= j):
+        if jour is None:
             continue
+        hors = None
+        if not d0 <= jour <= j:      # A8 : demande du mois, réalisée un autre mois : montrée, avec son motif, jamais comptée ici
+            if not (any(x and d0 <= x <= j for x in (t.demande_le, t.valide_le)) and t.realise_le == jour):
+                continue
+            hors = f"exclue, réalisée en {CC.NOMS_MOIS[jour.month - 1]}" + ("" if jour < d0 else " : comptée ce mois-là")
         qte = t.realise_l if t.realise_l is not None else t.approuve_l
         x = {"site_id": site or None, "site_name": q["site_name"] or getattr(dems.get(site), "site_name", None), "ref": t.ref or None, "jour": jour.isoformat(),
              "nature": "Carte Total" if q["type_family"] == "TOTAL_CARD" else NATURES.get(t.type, t.type), "statut_enoc": q["raw_status"] or None,
@@ -49,8 +54,12 @@ def liste(mois: str, lignes: list[dict] | None = None, au: date | None = None) -
         ligne = par.get(site)
         if rejetee:
             x["motif"] = "demande rejetée dans ENOC"
-        elif not site or site not in dems:
-            x["motif"] = "site inconnu ou absent de la clôture de démarrage"
+        elif hors:
+            x["motif"] = hors
+        elif not site:
+            x["motif"] = f"site non reconnu dans EnerTrack (saisi dans ENOC : « {q['site_id'] or q['site_name'] or 'rien'} »)"
+        elif site not in dems:
+            x["motif"] = "site connu, mais absent de la clôture de démarrage"
         elif not t.ref:
             x["motif"] = "demande sans numéro ENOC"
         elif t.statut == "AUTRE":
@@ -60,14 +69,14 @@ def liste(mois: str, lignes: list[dict] | None = None, au: date | None = None) -
             x["motif"] = motif
         elif c is not None and c["statut"] == "déclarée en novembre":
             x["motif"] = "déjà comprise dans la clôture de novembre (avant ou à la date du relevé de clôture)"
-        elif ligne is not None and ligne.get("statut_stock") == cs.PAS_DE_BILAN:
-            x["motif"] = f"{CC.MOTIF_HORS_GE} : hors bilan et hors conso"
         elif c is None:
             x["motif"] = "doublon probable d'une livraison clôturée, ou demande arrivée après le calcul du mois"
+        elif ligne is not None and ligne.get("statut_stock") == cs.PAS_DE_BILAN:
+            x["motif"] = f"{CC.MOTIF_HORS_GE} : hors bilan et hors conso" if ligne.get("hors_ge") else "site sans cuve : hors bilan"
         else:
             x.update(compte_l=c["litres"], decision="Retenue", motif="quantité approuvée, livraison non confirmée" if not mv.confirmee else "quantité réalisée, à sa date")
             if ligne.get("conso_declaree_l") is None:
-                x["motif"] += " ; site non calculable, compté à part"
+                x["motif"] += f" ; {CC.MOTIF_HORS_GE} : hors conso, compté à part" if ligne.get("hors_ge") else " ; site non calculable, compté à part"
         if do is not None and not rejetee and site in dems:
             v, refus = cs.valeur_borne(do, caps.get(site))
             x["borne"] = f"oui ({cs._fmt(v)})" if v is not None else f"non : {refus}"

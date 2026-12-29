@@ -19,10 +19,11 @@ from datetime import date, timedelta
 from fuel_tracking.services import chaines_stock as cs
 
 logger = logging.getLogger(__name__)
-CACHE = "fuel-moteur-unique-v10:"
+CACHE = "fuel-moteur-unique-v12:"
 TTL = 6 * 3600
 REGULARISEE = "régularisée"          # statut d'une perte validée après l'envoi de son mois (chaine_comptable)
-SOURCE_THEO = "Chaînes de stock (heures GE × CPH)"
+SOURCE_THEO = "Heures GE retenues × CPH"
+BORNE_ESTIMEE = "borne estimée"
 _SUSPENDU: ContextVar[bool] = ContextVar("fuel_moteur_unique_suspendu", default=False)
 
 
@@ -91,7 +92,7 @@ def _calculer(d1: date, d2: date, au: date) -> dict:
     t, mois = PC.type_periode(d1, d2)
     pm = CC.premier_mois()
     if t != PC.ANALYSE and pm and mois[0] >= pm:
-        return _mois_entiers(t, mois, d1, d2)
+        return _mois_entiers(t, mois, d1, d2, au)
     dems, departs, motifs, sans_cuve, bt = PC._plan(d1, d2, None)
     vals = PC.analyser(d1, d2, departs, dems, bt, au)
     for s, m in motifs.items():
@@ -101,12 +102,47 @@ def _calculer(d1: date, d2: date, au: date) -> dict:
     return {"type": PC.ANALYSE, "mois": [], "sites": vals, "sans_cuve": sans_cuve}
 
 
-def _mois_entiers(t: str, mois: list[str], d1: date, d2: date) -> dict:
+def _theoriques(mois: list[str], par: dict[str, dict[str, dict]], au: date) -> dict[str, dict]:
+    """C8 : heures retenues × CPH de chaque site sur les mois demandés. Mois envoyé : celle gardée à l'envoi, qui ne bouge plus."""
+    from fuel_tracking.services import chaine_comptable as CC
+
+    dets: dict[str, list[dict]] = {}
+    for m in mois:
+        gardees = {s: x[m].get("theorique_hcph") for s, x in par.items() if m in x} if CC.L_fige(m) else {}
+        vivantes = CC.theorique_mois(*CC._am(m), {s for s in par if not gardees.get(s)}, au)
+        for s in par:
+            d = gardees.get(s) or vivantes.get(s)
+            dets.setdefault(s, []).append(d or {"litres": None, "motif": "heures de marche du mois pas encore reçues"})
+    return {s: ds[0] if len(ds) == 1 else fusion_theorique(ds) for s, ds in dets.items()}
+
+
+def fusion_theorique(ds: list[dict]) -> dict:
+    """Théorique de plusieurs mois : somme des mois, chacun avec ses heures et son CPH ; CPH affichée = litres ÷ heures."""
+    manque = next((d.get("motif") or "conso théorique n.d." for d in ds if d.get("litres") is None), None)
+    if manque:
+        return {"litres": None, "motif": manque, "heures": None, "cph_l_h": None}
+    lit, h = round(sum(d["litres"] for d in ds), 2), round(sum(d["heures"] or 0 for d in ds), 2)
+    return {"litres": lit, "heures": h, "cph_l_h": round(lit / h, 3) if h else ds[-1].get("cph_l_h"), "source": " ; ".join(dict.fromkeys(d["source"] for d in ds if d.get("source"))),
+            "jours": sum(d["jours"] for d in ds), "jours_vus": sum(d["jours_vus"] for d in ds), "du": ds[0]["du"], "au": ds[-1]["au"], "motif": None,
+            "reserve": next((d["reserve"] for d in ds if d.get("reserve")), None), "alerte": next((d["alerte"] for d in ds if d.get("alerte")), None),
+            "arret_confirme": all(d.get("arret_confirme") for d in ds)}
+
+
+def temps_non_fiable(detail: dict | None, baisse: float | None, du: str, au: str) -> str | None:
+    """C9.2 : 0 h de marche lue alors que la cuve a baissé entre deux relevés réels, au-delà de l'incertitude d'un relevé (50 L)."""
+    if not detail or detail.get("litres") is None or (detail.get("heures") or 0) > 0 or baisse is None or baisse <= cs.SEUIL_FIXE_L:
+        return None
+    j = lambda x: f"{x[8:10]}/{x[5:7]}"  # noqa: E731
+    return f"temps de marche non fiable : 0 h lue ({detail.get('source') or 'source n.d.'}), alors que la cuve a baissé de {cs._fmt(baisse)} entre les relevés du {j(du)} et du {j(au)}"
+
+
+def _mois_entiers(t: str, mois: list[str], d1: date, d2: date, au: date) -> dict:
     """Mois entier(s) : lignes Finance (stock au 1er figé, flux, conso déclarée, stock au dernier jour) + certification terrain."""
     from fuel_tracking.services import certification_terrain as CT
     from fuel_tracking.services import chaine_comptable as CC
 
     par: dict[str, list[dict]] = {}
+    du_mois: dict[str, dict[str, dict]] = {}
     mvts: dict[str, list[dict]] = {}
     for m in mois:
         ls = CC.resume(m)["lignes"]
@@ -114,12 +150,14 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date) -> dict:
             ls = CC.calculer_mois(m, persister=False)["lignes"]   # calcul de la nuit pas encore passé
         for x in ls:
             par.setdefault(x["site_id"], []).append(x)
+            du_mois.setdefault(x["site_id"], {})[m] = x
             # la ligne d'un mois garde les mouvements jusqu'à J+5, repris par celle du mois suivant : chacun n'est compté que dans son mois
             mvts.setdefault(x["site_id"], []).extend(y for y in x.get("mouvements") or [] if y["jour"][:7] == m or y["jour"][:7] not in mois
                                                      or str(y["statut"]).startswith(REGULARISEE))
     certs = [CT.statuts_par_site(m) for m in mois]
     prec_l = _conso_mois_precedent(mois[0]) if len(mois) == 1 else {}
     vals, sans_cuve = {}, []
+    details = _theoriques(mois, du_mois, au)
     for s, ls in par.items():
         a, z = ls[0], ls[-1]
         if z.get("statut_stock") == cs.PAS_DE_BILAN:
@@ -138,6 +176,16 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date) -> dict:
         ferme = st in CT.CERTIFIES or st in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, CT.NON_CERTIFIE, CT.A_RECERTIFIER, cs.NON_CERTIFIABLE)
         if len(mois) > 1 and (cert[-1] or {}).get("statut") == cs.PERIODE_OUVERTE:
             ferme = False                    # le dernier mois finit sur une estimation : rien n'est mesuré jusqu'à la fin de la période
+        # C8.2, C8.4 : ce qui est mesuré, c'est la variation entre deux relevés réels ; sans elle, une borne au moins est estimée
+        mesure = (cert[-1] or {}).get("mesure") if len(mois) == 1 else _mesures([(c or {}).get("mesure") for c in cert])
+        if len(mois) > 1 and not ferme:
+            mesure = None
+        # certification lue sans ses bilans (« mesure » absente) : son statut fermé suffit
+        borne_est = mesure is None and conso is not None and not (ferme and "mesure" not in (cert[-1] or {}))
+        det = dict(details.get(s) or {})
+        faux = temps_non_fiable(det, mesure["variation_l"], mesure["debut"], mesure["fin"]) if mesure else None
+        if faux:
+            det.update(litres=None, motif=faux, non_fiable=True)
         v = {"statut": "MOIS" if conso is not None else cs.NON_CALCULABLE, "site_name": z.get("site_name"), "region": z.get("region"),
              "debut": {"jour": d1.isoformat(), "stock_l": a.get("stock_debut_l"), "libelle": "STOCK FIGÉ AU 1ER", "statut": "FIGE",
                        "phrase": "stock comptable figé du mois précédent, reçu par la Finance"},
@@ -146,23 +194,33 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date) -> dict:
              "livraisons_l": som("livraisons_l"), "rajouts_l": lit(cs.RAJOUT), "retraits_l": lit(cs.RETRAIT),
              "vols_l": lit(cs.VOL), "vidanges_l": lit(cs.VIDANGE), "pertes_l": som("pertes_l"),
              "pertes_regularisees_l": som("pertes_regularisees_l"), "ecart_inventaire_l": som("ecart_inventaire_l"),
-             "regularisation_livraisons_l": som("regularisation_livraisons_l"), "conso_l": conso, "conso_theorique_l": theo,
-             "conso_theorique_methode": z.get("conso_theorique_methode"), "conso_estimee": estime and not ferme,
-             "mesurable": ferme and conso is not None and theo is not None, "certification": st,
+             "regularisation_livraisons_l": som("regularisation_livraisons_l"), "conso_l": conso, "conso_theorique_l": det.get("litres"),
+             "theorique_detail": det or None, "theorique_comparee_l": theo, "conso_theorique_methode": z.get("conso_theorique_methode"),
+             "taux_projection_l_j": z.get("taux_projection_l_j"), "taux_projection_source": z.get("taux_projection_source"),
+             # C10 : « Conforme » ou « En écart » seulement sur une conso mesurée, bilan terrain certifié ou à qualifier
+             "conso_mesuree": conso is not None and not borne_est and st != cs.NON_CERTIFIABLE and ferme, "terrain": _terrain(ls),
+             "borne_estimee": borne_est, "borne_estimee_motif": None, "mesure": mesure, "conso_estimee": estime and not ferme,
+             "mesurable": ferme and conso is not None and theo is not None and not borne_est, "certification": st,
              "certification_libelle": CT.LIBELLES.get(st, st), "certifie": st in CT.CERTIFIES, "alertes": z.get("alertes") or [],
              "bilan_terrain": next((c["bilan"] for c in cert if c and c["statut"] == st and c.get("bilan")), None),
              "livraison_non_confirmee": any(x.get("livraison_non_confirmee") for x in ls), "mouvements": mv, "motif": None,
              "conso_prec_l": prec_l.get(s), "regularisation_cloture_l": som("regularisation_cloture_l"),
-             "non_certifiable": "borne ou livraison estimée" if st == cs.NON_CERTIFIABLE else None, "conso_negative_l": z.get("conso_negative_l"),
+             "non_certifiable": "livraison non confirmée" if st == cs.NON_CERTIFIABLE and not borne_est else None, "conso_negative_l": z.get("conso_negative_l"),
              "cuve_vide": bool(z.get("cuve_vide")), "releve_a_faire": bool(z.get("releve_a_faire")), "hors_ge": bool(z.get("hors_ge"))}
         if conso is None:
             v["motif"] = z.get("phrase") or "stock au dernier jour non calculable"
-        elif theo is None and not v["conso_estimee"]:
+        elif theo is None and not v["conso_estimee"] and not borne_est:
             v["motif"] = "conso théorique absente sur tout ou partie de la période : écart non calculable"
         elif not ferme:
             # relevé de fin reçu, mais pas de conso théorique : la cause est celle du bilan, la période n'est plus ouverte
             v["motif"] = (st == cs.NON_CALCULABLE and next((c["motif"] for c in cert if c and c["statut"] == st and c["motif"]), None)) or (
                 "période ouverte : conso estimée, non certifiable, écart non mesurable")
+        if borne_est:
+            v["borne_estimee_motif"] = ("relevé de départ ou de fin estimé" if st == cs.NON_CERTIFIABLE else "aucun relevé réel ne ferme la période" if st in (None, cs.PERIODE_OUVERTE)
+                                        else (cert[-1] or {}).get("motif") or "aucun relevé réel de fin")
+            v["motif"] = v["motif"] or f"borne estimée : {v['borne_estimee_motif']}"
+        if faux:
+            v["alertes"] = [*v["alertes"], faux]
         # L'écart mesure le mois : une régularisation d'un mois déjà envoyé est dans la conso déclarée, jamais dans l'écart
         v["conso_comparee_l"] = conso
         if conso is not None:
@@ -175,6 +233,33 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date) -> dict:
         v["ecart_l"] = round(v["conso_comparee_l"] - theo, 3) if v["mesurable"] else None
         vals[s] = v
     return {"type": t, "mois": mois, "sites": vals, "sans_cuve": sorted(sans_cuve)}
+
+
+def _terrain(ls: list[dict]) -> dict:
+    """C7 : première borne du premier mois, dernière borne du dernier mois, tickets refusés de tous les mois."""
+    ts = [x.get("terrain") for x in ls]
+    if any(not t for t in ts):
+        m = "mois calculé avant la version 5 du 29/12/2026 : relancer le calcul du mois"
+        return {"initial": cs.bloc_vide(m), "final": cs.bloc_vide(m), "tickets_refuses": {"motif_nd": m}}
+    if len(ts) == 1:
+        return ts[0]
+    tr = [t["tickets_refuses"] for t in ts]
+    vus = {(y["ref"], y["jour"]): y for t in tr for y in t.get("liste") or []}      # un ticket de J + 1 à J + 5 est lu par deux mois
+    return {"initial": ts[0]["initial"], "final": ts[-1]["final"],
+            "tickets_refuses": next((t for t in tr if t.get("motif_nd")), None) or cs.refus_en_texte([vus[k] for k in sorted(vus, key=lambda k: (k[1], k[0] or ""))])}
+
+
+def _mesures(ms: list[dict | None]) -> dict | None:
+    """Variation mesurée de plusieurs mois : somme de leurs bilans ; un bilan à cheval sur deux mois n'est compté qu'une fois."""
+    if not ms or any(m is None for m in ms):
+        return None
+    vus = {(m["debut"], m["fin"]): m for m in ms}
+    ms = [m for k, m in sorted(vus.items())]
+    if any(a["fin"] > b["debut"] for a, b in zip(ms, ms[1:])):       # bilans qui se recouvrent : la somme compterait des jours deux fois
+        return None
+    theo = None if any(m["conso_theorique_l"] is None for m in ms) else round(sum(m["conso_theorique_l"] for m in ms), 3)
+    return {"variation_l": round(sum(m["variation_l"] for m in ms), 3), "conso_theorique_l": theo, "debut": ms[0]["debut"], "fin": ms[-1]["fin"],
+            "bilans": sum(m["bilans"] for m in ms), "non_confirmee": any(m["non_confirmee"] for m in ms)}
 
 
 def _part_anterieure(ls: list[dict], d1: date) -> float | None:
@@ -220,12 +305,18 @@ def motif_court(motif: str | None) -> str:
     for cle, lib in (("conso négative", "conso négative : livraison manquante ou relevé faux à corriger"),
                      ("sans GE ni cuve (S5)", "livraison sur un site sans GE ni cuve (S5)"),
                      ("alors que le site a reçu", "conso non estimable : 0 L/j sur un site ravitaillé, relevé à faire"),
+                     ("alors que la cuve contient", "conso non estimable : 0 L/j avec du carburant en cuve, relevé à faire"),
                      ("voit le GE tourner", "conso non estimable : GE en marche mais 0 L calculé (CPH ou heures à vérifier)"),
-                     ("non estimable", "conso non estimable (ni théorique, ni CPH, ni taux d'un bilan mesuré)"), ("relevé de départ du", "relevé de départ après la période"),
+                     ("non estimable", "conso non estimable (ni théorique, ni CPH, ni taux d'un bilan mesuré, ni conso du mois précédent)"), ("relevé de départ du", "relevé de départ après la période"),
                      ("non figé", "stock au 1er non figé (site absent de la clôture de novembre)"), ("aucun relevé réel", "aucun relevé réel")):
         if cle in m:
             return lib
     return m if len(m) < 80 else m[:77] + "…"
+
+
+def theo_comparee(x: dict) -> float | None:
+    """Théorique qui sert à l'écart et au seuil : heures × CPH ramenées à tous les jours de la période, comme la conso comparée."""
+    return x.get("theorique_comparee_l") if x.get("theorique_comparee_l") is not None else x.get("conso_theorique_l")
 
 
 def totaux(vals) -> dict:
@@ -238,7 +329,7 @@ def totaux(vals) -> dict:
     mes = [x for x in vals if x.get("conso_l") is not None and not x.get("conso_estimee")]
     est = [x for x in vals if x.get("conso_l") is not None and x.get("conso_estimee")]
     ecarts = [x for x in vals if x.get("mesurable") and x.get("ecart_l") is not None and not x.get("non_certifiable")]
-    dans = sum(1 for x in ecarts if abs(x["ecart_l"]) <= max(cs.SEUIL_FIXE_L, cs.SEUIL_PCT / 100 * abs(x.get("conso_theorique_l") or 0)))
+    dans = sum(1 for x in ecarts if abs(x["ecart_l"]) <= max(cs.SEUIL_FIXE_L, cs.SEUIL_PCT / 100 * abs(theo_comparee(x) or 0)))
     return {"conso_l": som("conso_l")[0], "sites_conso": som("conso_l")[1], "conso_mesuree_l": som("conso_l", mes)[0], "sites_mesures": len(mes),
             "conso_estimee_l": som("conso_l", est)[0], "sites_estimes": len(est), "conso_theorique_l": som("conso_theorique_l")[0],
             "ecart_l": som("ecart_l", ecarts)[0], "sites_ecart": len(ecarts), "sites_dans_seuil": dans, "sites_hors_seuil": len(ecarts) - dans,
@@ -247,25 +338,55 @@ def totaux(vals) -> dict:
 
 
 def perimetre(rows: list[dict], d1: date, d2: date) -> dict:
-    """Un seul périmètre par période, avec le détail des exclusions (écrans à aligner)."""
+    """A1 (version 5) : un seul périmètre par période, celui de la chaîne comptable, avec le détail des exclusions. Les sites du tableau que la
+    chaîne ne suit pas (sans cuve, absents de la clôture de novembre) sont dits à part."""
     r = calcul(d1, d2)
     vals, sc = r["sites"], set(r["sans_cuve"])
     ids = [str(x.get("site_id") or "").upper() for x in rows if not x.get("boost")]
     calc = [s for s in ids if s in vals and vals[s].get("conso_l") is not None]
     motifs: dict[str, list[str]] = {}
+    hc: dict[str, list[str]] = {}
     for s in ids:
-        if s in vals and vals[s].get("conso_l") is None:
-            k = motif_court(vals[s].get("motif"))
-        elif s not in vals:
-            k = "sans cuve (clôture de novembre)" if s in sc else "absent de la clôture de novembre (import S5)"
-        else:
-            continue
-        motifs.setdefault(k, []).append(s)
+        if s not in vals:
+            hc.setdefault("sans cuve (clôture de novembre)" if s in sc else "absent de la clôture de novembre (import S5)", []).append(s)
+        elif vals[s].get("conso_l") is None:
+            motifs.setdefault(motif_court(vals[s].get("motif")), []).append(s)
+    dits = lambda d: [{"motif": k, "sites": len(l_), "ids": sorted(l_)[:20]} for k, l_ in sorted(d.items(), key=lambda x: -len(x[1]))]  # noqa: E731
     hors = sum(1 for x in rows if x.get("hors_tableau"))
-    return {"sites": len(ids), "calcules": len(calc), "exclus": [{"motif": k, "sites": len(l_), "ids": sorted(l_)[:20]} for k, l_ in sorted(motifs.items(), key=lambda x: -len(x[1]))],
+    n_hc = sum(len(x) for x in hc.values())
+    return {"sites": len(ids) - n_hc, "calcules": len(calc), "exclus": dits(motifs), "hors_chaine": {"sites": n_hc, "motifs": dits(hc)},
+            "hors_ge": _hors_ge(d1, d2, ids) if r["type"] == "MOIS" else None,
             "hors_tableau": hors, "hors_tableau_note": "sites ajoutés depuis la clôture de novembre (GE mobiles, sites boostés ou sortis du parc) : "
                                                        "comptés dans les totaux",
+            "hors_tableau_ids": sorted(str(x.get("site_id")) for x in rows if x.get("hors_tableau"))[:50],
             "sites_boostes": sum(1 for x in rows if x.get("boost")), "chaine": len(vals), "sans_cuve": len(sc), "type": r["type"]}
+
+
+def _hors_ge(d1: date, d2: date, ids: list[str]) -> dict:
+    """A7 : même chiffre que la vue Direction et l'export, sur les sites affichés."""
+    from fuel_tracking.services import chaine_comptable as CC
+
+    return CC.livraisons_hors_ge([d1.strftime("%Y-%m")], set(ids))
+
+
+def _refs_carte(refs: set[str]) -> set[str]:
+    """Demandes ENOC de type « Carte Total » parmi `refs`."""
+    from django.db.models import Q
+
+    from fuel_tracking.models import FuelEnocQualifiedMovement as Q_
+
+    if not refs:
+        return set()
+    qs = Q_.objects.filter(type_family="TOTAL_CARD").filter(Q(enoc_reference__in=refs) | Q(enoc_request_id__in=refs))
+    return {str(a or b) for a, b in qs.values_list("enoc_reference", "enoc_request_id")}
+
+
+def _livraisons(v: dict, type_: str | None, d1: date, d2: date) -> list[dict]:
+    """Livraisons comptées dans la période : mois entier du 1er au dernier jour, analyse après le relevé de départ."""
+    deb = (v.get("debut") or {}).get("jour") or d1.isoformat()
+    lo = d1.isoformat() if type_ in ("MOIS", "MOIS_MULTIPLES") else None
+    return [m for m in v.get("mouvements") or [] if m["nature"] == cs.LIVRAISON and (m["jour"] >= lo if lo else m["jour"] > deb) and m["jour"] <= d2.isoformat()
+            and m["statut"] != "déclarée en novembre" and not str(m["statut"]).startswith(REGULARISEE)]
 
 
 def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
@@ -283,6 +404,7 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
     from fuel_tracking.services import chaine_comptable as CC
 
     vols = CC.vols_declares(d1, d2)["par_site"]        # déclarés, pas encore validés : la liste « à instruire » dit les mêmes litres que le total
+    cartes = _refs_carte({m["ref"] for v in r["sites"].values() for m in v.get("mouvements") or [] if m["nature"] == cs.LIVRAISON and m["ref"]})
     for row in rows:
         if row.get("boost"):
             continue
@@ -295,8 +417,14 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
                                                "certification_libelle", "certifie", "reserves", "alertes", "livraison_non_confirmee",
                                                "pertes_regularisees_l", "ecart_inventaire_l", "regularisation_livraisons_l", "mouvements",
                                                "conso_prec_l", "regularisation_cloture_l", "non_certifiable", "conso_negative_l", "cuve_vide",
-                                               "releve_a_faire", "hors_ge", "bilan_terrain")}
-        row["moteur"].update(type=r["type"], vols_a_instruire_l=vols.get(s))
+                                               "releve_a_faire", "hors_ge", "bilan_terrain", "theorique_detail", "theorique_comparee_l",
+                                               "taux_projection_l_j", "taux_projection_source", "borne_estimee", "borne_estimee_motif", "mesure",
+                                               "conso_mesuree")}
+        t_ = v.get("terrain") or {}
+        row["stock_initial_terrain"] = dict(t_.get("initial") or cs.bloc_vide(v.get("motif")))
+        row["stock_final_terrain"] = dict(t_.get("final") or cs.bloc_vide(v.get("motif")))
+        row["tickets_refuses"] = t_.get("tickets_refuses") or {"motif_nd": v.get("motif")}
+        row["moteur"].update(type=r["type"], vols_a_instruire_l=vols.get(s), hors_chaine=panne is None and s not in r["sites"])
         deb, fin = v.get("debut") or {}, v.get("fin") or {}
         for bloc, x in (("stock_initial_sources", deb), ("stock_final_sources", fin)):
             b = row.setdefault(bloc, {})
@@ -305,23 +433,39 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
                      retenue_motif=None if x.get("stock_l") is not None else v.get("motif"), hors_capacite_motifs=None, date_decalee=None)
         rv = row.setdefault("ravitaillement", {})
         if v.get("livraisons_l") is not None:
-            carte = rv.get("carte_total_l")
             liv = v["livraisons_l"]
-            # total du moteur ; la part Carte Total lue à côté est gardée si elle tient dans ce total
-            carte = min(float(carte), liv) if carte is not None else 0.0
-            rv.update(eydon_l=round(liv - carte, 3), carte_total_l=round(carte, 3), ajout_l=v.get("rajouts_l"), retrait_l=v.get("retraits_l"),
+            # C11 : EYDON = livraisons par camion, Carte Total = demandes ENOC de type Carte Total, sur les seules livraisons comptées
+            carte = min(sum(m["litres"] for m in _livraisons(v, r["type"], d1, d2) if m["ref"] in cartes), liv)
+            rv.update(corrections_refueling=None, nb_mouvements_enoc=len(v.get("mouvements") or []),
+                      eydon_l=round(liv - carte, 3), carte_total_l=round(carte, 3), ajout_l=v.get("rajouts_l"), retrait_l=v.get("retraits_l"),
                       vole_l=v.get("vols_l"), fuite_l=v.get("vidanges_l"), vole_retenu_l=v.get("vols_l"), vidange_retenu_l=v.get("vidanges_l"),
                       source="ENOC", pertes_source="pertes qualifiées (validées)", debut=deb.get("jour"), fin=fin.get("jour"))
         else:
             for k in ("eydon_l", "carte_total_l", "ajout_l", "retrait_l", "vole_l", "fuite_l", "vole_retenu_l", "vidange_retenu_l"):
                 rv[k] = None
         e = row.setdefault("estimation_theorique", {})
-        if v.get("conso_theorique_l") is not None:
-            e.update(conso_retenue_l=v["conso_theorique_l"], conso_retenue_source=SOURCE_THEO, conso_retenue_motif=None)
-        else:
-            e.update(conso_retenue_l=None, conso_retenue_source=None, conso_retenue_motif=v.get("motif") or "conso théorique n.d.")
+        poser_theorique(e, v.get("theorique_detail"), v.get("motif"))
         row["conso_estimee"] = None
     return True
+
+
+def poser_theorique(e: dict, d: dict | None, motif: str | None) -> None:
+    """C8.1 : la ligne du tableau montre les heures, le CPH et les litres du moteur : heures × CPH = litres, partout les mêmes."""
+    if not d:
+        e.update(conso_retenue_l=None, conso_retenue_source=None, conso_retenue_motif=motif or "conso théorique n.d.",
+                 conso_theorique_l=None, conso_theorique_motif=motif or "conso théorique n.d.")
+        return
+    if d.get("heures") is not None:
+        e.update(tm_retenu_h=d["heures"], tm_source=d.get("source"))
+    if d.get("cph_l_h") is not None:
+        e["cph_l_h"] = d["cph_l_h"]
+    if d.get("du"):
+        e.update(tm_fenetre_debut=d["du"], tm_fenetre_fin=d["au"])
+    ok = d.get("litres") is not None
+    e.update(conso_theorique_l=d.get("litres"), conso_theorique_motif=d.get("motif"), conso_retenue_l=d.get("litres"),
+             conso_retenue_source=SOURCE_THEO if ok else None, conso_retenue_motif=None if ok else d.get("motif") or motif or "conso théorique n.d.")
+    if d.get("non_fiable"):
+        e.update(tm_non_fiable=True, tm_non_fiable_motif=d.get("motif"))
 
 
 def lignes_hors_tableau(rows: list[dict], d1: date, d2: date) -> list[dict]:
@@ -347,6 +491,27 @@ def lignes_hors_tableau(rows: list[dict], d1: date, d2: date) -> list[dict]:
     return out
 
 
+def totaux_lignes(full: list[dict], hors: list[dict]) -> list[dict]:
+    """C11 : la ligne Total est la somme des lignes affichées ; les sites hors tableau et les sites boostés ont chacun la leur, et « Ensemble du
+    parc » donne les totaux de l'export Finance. Un site boosté suivi par la chaîne ne compte qu'une fois, par sa ligne hors tableau."""
+    from fuel_tracking.services import stock_initial_sources as S
+
+    tab, boost = [x for x in full if not x.get("boost")], [x for x in full if x.get("boost")]
+    out = []
+
+    def ligne(cle, lib, xs, note=None):
+        out.append({"cle": cle, "libelle": f"{lib} ({len(xs)})", "sites": len(xs), "note": note, "totaux": S.totals(xs, enriched=True)})
+
+    if tab or not boost:
+        ligne("tableau", "Total", tab, "somme des lignes affichées, avec les filtres en cours")
+    if boost:
+        ligne("boostes", "Sites boostés, hors bilan", boost, "sites sans GE fixe : aucun stock suivi, donc hors du bilan matière")
+    if hors:
+        ligne("hors_tableau", "Sites hors tableau", hors, "sites suivis par la chaîne de stock mais absents de la Base GE (GE mobiles, sites boostés ou sortis du parc)")
+        ligne("ensemble", "Ensemble du parc", tab + hors, "Total + sites hors tableau : mêmes totaux que l'export Finance")
+    return out
+
+
 def periode_des_lignes(rows: list[dict]) -> tuple[date | None, date | None]:
     """Période affichée (identique pour toutes les lignes du tableau)."""
     for r in rows:
@@ -365,7 +530,7 @@ def motif_bilan(mu: dict) -> str | None:
     b = mu.get("bilan_terrain")
     if mu.get("type") not in ("MOIS", "MOIS_MULTIPLES") or mu.get("certifie") or not b or mu.get("ecart_l") is None:
         return None
-    if abs(mu["ecart_l"]) > seuil_unique(mu.get("conso_theorique_l")) or abs(b["ecart_l"]) <= b["seuil_l"]:
+    if abs(mu["ecart_l"]) > seuil_unique(theo_comparee(mu)) or abs(b["ecart_l"]) <= b["seuil_l"]:
         return None
     deb, fin = (date.fromisoformat(b[k]) for k in ("debut", "fin"))
     return f"le bilan terrain du {deb:%d/%m} au {fin:%d/%m} dépasse son seuil ({cs._fmt(abs(b['ecart_l']))} > {cs._fmt(b['seuil_l'])}) : à qualifier"
@@ -399,6 +564,17 @@ def certification(row: dict) -> dict:
             "motif": mu.get("motif") if mu.get("conso_l") is None else "période d'analyse (§ 5.2), pour information ; choisir un mois entier"}
 
 
+ND_NON_MESUREE = "conso non mesurée"
+
+
+def non_mesuree(mu: dict | None) -> str | None:
+    """C10 : mois entier dont la conso n'est pas mesurée entre deux relevés réels : aucun verdict face au mois précédent ni au target."""
+    if not mu or mu.get("type") != "MOIS" or mu.get("conso_mesuree"):
+        return None
+    m = mu.get("non_certifiable") or mu.get("motif") or mu.get("certification_libelle") or "aucun relevé réel de fin"
+    return f"Conso non mesurée : {str(m).rstrip('.')}. Aucun verdict tant qu'aucun relevé réel ne ferme le mois."
+
+
 MOTIF_PAS_DE_PROJECTION = "la période n'est pas un mois entier : aucune conso du mois n'en est déduite (taux × jours) ; choisir un mois entier"
 
 
@@ -419,11 +595,15 @@ def analyse_mensuelle(row: dict, am: dict) -> dict:
     tol = None if n1 is None else round(max(mini, pct * abs(n1)), 3)
     dm = None if delta is not None else (f"conso du mois n.d. ({mu.get('motif')})" if est is None else "conso du mois précédent n.d. pour ce site")
     al, am_, ad = S.monthly_alert(delta, est, n1, am.get("mois_n_libelle"), am.get("mois_n1_libelle"), est,
-                                  tol if tol is not None else S.SEUIL_ALERTE_MENSUELLE_L, None)
+                                  tol if tol is not None else S.SEUIL_ALERTE_MENSUELLE_L, S._seuil_formule(mini, pct, n1) if tol is not None else None)
+    nm = non_mesuree(mu)
+    if nm:
+        al, am_, ad = None, nm, nm
     return {**am, "estimation_mois_l": est, "conso_n1_l": n1, "equivalent_n1_l": n1, "delta_l": delta, "delta_motif": dm,
             "equivalent_n1_motif": None if n1 is not None else "conso du mois précédent absente de la clôture pour ce site",
-            "fichier_n1": None, "periode_n1": None, "tolerance_l": tol, "seuil_alerte_l": tol, "tolerance_formule": None,
-            "alerte": al, "alerte_motif": am_ or dm, "alerte_detail": ad or (f"Calcul impossible : {dm}." if dm else None),
+            "fichier_n1": None, "periode_n1": None, "tolerance_l": tol, "seuil_alerte_l": tol,
+            "tolerance_formule": None if tol is None else f"{S._seuil_formule(mini, pct, n1)} = {S._l0(tol)}",
+            "alerte_nd": ND_NON_MESUREE if nm else None, "alerte": al, "alerte_motif": am_ or dm, "alerte_detail": ad or (f"Calcul impossible : {dm}." if dm else None),
             "conso_moyenne_l_j": None if est is None or not am.get("jours_mois_n") else round(est / am["jours_mois_n"], 3),
             "conso_moyenne_motif": None if est is not None else mu.get("motif"), "nb_jours": am.get("jours_mois_n")}
 
@@ -436,7 +616,11 @@ def estimation_stock(row: dict, es: dict) -> dict:
         v = b.get("retenue_l")
         out.update({f"{cle}_mois_l": v, f"{cle}_motif": None if v is not None else b.get("retenue_motif"), f"{cle}_calcul": b.get("phrase"),
                     f"{cle}_jours": 0 if v is not None else None, f"{cle}_taux_l_j": None, f"{cle}_plancher": False,
-                    f"{cle}_releve_l": v, f"{cle}_date_releve": b.get("date"), f"{cle}_date_estimee": b.get("date"), f"{cle}_taux_lib": None})
+                    f"{cle}_releve_l": v, f"{cle}_date_releve": b.get("date"), f"{cle}_date_estimee": b.get("date"), f"{cle}_taux_lib": None,
+                    f"{cle}_statut": b.get("statut"), f"{cle}_confiance": b.get("confiance")})
+    mu = row.get("moteur") or {}
+    if out.get("stock_fin_mois_l") is not None and mu.get("taux_projection_l_j") is not None:
+        out.update(stock_fin_taux_l_j=mu["taux_projection_l_j"], stock_fin_taux_lib=mu.get("taux_projection_source"))
     return out
 
 

@@ -3822,7 +3822,7 @@ class MonthlyAnalysisTests(MvpBase):
         self.assertEqual((a["mois_n1_libelle"], a["jours_n1"]), ("SEPTEMBRE 2026", 32))
         self.assertEqual(a["equivalent_n1_l"], 620.0)               # 640 ÷ 32 × 31
         self.assertEqual(a["delta_l"], 0.0)
-        self.assertEqual((a["alerte"], a["seuil_alerte_l"]), ("Conforme", 200.0))
+        self.assertEqual((a["alerte"], a["seuil_alerte_l"]), ("Conforme", 50.0))      # C10 : max(50 L ; 5 %) par défaut
 
     def test_alerte_app_fuel_seuil_200(self):
         """Consigne du fichier Output App Fuel (colonne CB) : vert si −200 < Delta < 200 L, rouge si ≥ 200 L ou ≤ −200 L."""
@@ -3840,7 +3840,7 @@ class MonthlyAnalysisTests(MvpBase):
         self.assertEqual(S.monthly_alert(None, None, 570.0, "OCTOBRE 2026", "SEPTEMBRE 2026"), (None, None, None))
 
     def test_seuil_mensuel_choisi_a_l_ecran(self):
-        """Même liste de formules que la partie variation, base = Equivalent conso mois N-1 ; défaut 200 L fixe (consigne Ops)."""
+        """Même liste de formules que la partie variation, base = Equivalent conso mois N-1 ; défaut max(50 L ; 5 %), comme la certification (C10, 29/12/2026)."""
         from fuel_tracking.services import stock_initial_sources as S
 
         def lines(c1):   # équivalent N-1 = c1 ÷ 31 × 31 = c1
@@ -3848,8 +3848,9 @@ class MonthlyAnalysisTests(MvpBase):
                             "n1": {"periode": ["2026-08-31", "2026-10-01"], "conso_closing_l": c1}}}
         a = S.monthly_analysis(self.row(var=1643.0), lines(1400.0))                  # 53 L/j × 31 − 1 400 = 243 L
         self.assertEqual((a["equivalent_n1_l"], a["delta_l"]), (1400.0, 243.0))
-        self.assertEqual((a["tolerance_l"], a["seuil_code"], a["alerte"]), (200.0, "200_0", "En écart"))   # défaut : consigne Ops
-        self.assertEqual(a["tolerance_formule"], "200 L fixe = 200 L")
+        self.assertEqual((a["tolerance_l"], a["seuil_code"], a["alerte"]), (70.0, "50_5", "En écart"))   # défaut : règle de certification
+        self.assertTrue(a["tolerance_formule"].startswith("max(50 L ; 5 % × 1"), a["tolerance_formule"])
+        self.assertEqual(S.monthly_analysis(self.row(var=1643.0), lines(1400.0), seuil="200_0")["tolerance_formule"], "200 L fixe = 200 L")   # au choix
         a = S.monthly_analysis(self.row(var=1643.0), lines(1400.0), seuil="50_10")   # max(50 ; 10 % × 1 400) = 140 L
         self.assertEqual((a["tolerance_l"], a["seuil_alerte_l"], a["alerte"]), (140.0, 140.0, "En écart"))
         self.assertTrue(a["tolerance_formule"].startswith("max(50 L ; 10 % × 1"), a["tolerance_formule"])
@@ -3862,13 +3863,13 @@ class MonthlyAnalysisTests(MvpBase):
         self.assertEqual(a["tolerance_l"], 140.0)
         a = S.monthly_analysis(self.row(var=-50.0), lines(1400.0), seuil="0_10")     # variation négative : prioritaire
         self.assertEqual(a["alerte"], "Variation négative")
-        self.assertEqual(S.monthly_analysis(self.row(var=1643.0), lines(1400.0), seuil="xx")["seuil_code"], "200_0")
+        self.assertEqual(S.monthly_analysis(self.row(var=1643.0), lines(1400.0), seuil="xx")["seuil_code"], "50_5")
         a = S.monthly_analysis(self.row(), {"S_1": {"fin": {"periode": ["2026-09-30", "2026-10-31"]}, "n1": None}}, seuil="50_5")
         self.assertEqual((a["tolerance_l"], a["alerte"]), (None, None))              # équivalent N-1 n.d. : seuil n.d.
         self.assertIn("équivalent N-1 n.d.", a["tolerance_motif"])
         o = S.seuils_mensuels_options("50_5")
-        self.assertEqual((o["code"], o["defaut"], o["options"][0]["code"]), ("50_5", "200_0", "200_0"))
-        self.assertIn({"code": "50_5", "libelle": "max(50 L ; 5 % de l'équivalent N-1)"}, o["options"])
+        self.assertEqual((o["code"], o["defaut"], o["options"][0]["code"]), ("50_5", "50_5", "50_5"))
+        self.assertIn({"code": "50_5", "libelle": "max(50 L ; 5 % de l'équivalent N-1) — règle du process"}, o["options"])
         self.assertEqual(len(o["options"]), len(S.SEUILS_ALERTE) + 1)
 
     def test_absent_jamais_zero(self):
@@ -3947,19 +3948,20 @@ class TargetAnalysisTests(SimpleTestCase):
 
         lines = {"KLK_0497": {"fin": {"target_mensuel_l": 0.0}}}
         a = S.target_analysis(self.row(est=150.0), lines, {}, None)
-        self.assertEqual((a["target_mois_l"], a["delta_l"], a["alerte"]), (0.0, -150.0, "Conforme"))
+        self.assertEqual((a["target_mois_l"], a["delta_l"], a["alerte"]), (0.0, -150.0, "En écart"))
+        self.assertEqual(S.target_analysis(self.row(est=150.0), lines, {}, None, seuil="200_0")["alerte"], "Conforme")
         a = S.target_analysis(self.row(est=250.0), lines, {}, None)
         self.assertEqual(a["alerte"], "En écart")
         a = S.target_analysis(self.row(est=-300.0, var=-300.0), lines, {}, None)
         self.assertEqual(a["alerte"], "Variation négative")
 
     def test_seuil_target_choisi_a_l_ecran(self):
-        """Même liste de formules que la partie variation, base = Fuel target [L/mois] ; défaut 200 L fixe (consigne Ops)."""
+        """Même liste de formules que la partie variation, base = Fuel target [L/mois] ; défaut max(50 L ; 5 %), comme la certification (C10, 29/12/2026)."""
         from fuel_tracking.services import stock_initial_sources as S
 
         lines = {"KLK_0497": {"fin": {"target_mensuel_l": 1400.0}}}
         a = S.target_analysis(self.row(est=1650.0), lines, {}, None)              # écart 250 L
-        self.assertEqual((a["tolerance_l"], a["seuil_code"], a["alerte"]), (200.0, "200_0", "En écart"))   # défaut : consigne Ops
+        self.assertEqual((a["tolerance_l"], a["seuil_code"], a["alerte"]), (70.0, "50_5", "En écart"))   # défaut : règle de certification
         a = S.target_analysis(self.row(est=1650.0), lines, {}, None, seuil="50_10")   # max(50 ; 10 % × 1 400) = 140 L
         self.assertEqual((a["tolerance_l"], a["alerte"]), (140.0, "En écart"))
         self.assertTrue(a["tolerance_formule"].startswith("max(50 L ; 10 % × 1"), a["tolerance_formule"])
@@ -3971,13 +3973,13 @@ class TargetAnalysisTests(SimpleTestCase):
         self.assertEqual(a["alerte"], "Conforme")
         self.assertIn("sous le seuil de 100 L (max(100 L ; 5 % × 1", a["alerte_detail"])
         a = S.target_analysis(self.row(est=1650.0), lines, {}, None, seuil="xx")      # code inconnu : défaut
-        self.assertEqual(a["seuil_code"], "200_0")
+        self.assertEqual(a["seuil_code"], "50_5")
         a = S.target_analysis(self.row(), {}, {}, None, seuil="50_5")                 # target n.d. : seuil n.d.
         self.assertEqual((a["tolerance_l"], a["alerte"]), (None, None))
         self.assertIn("target n.d.", a["tolerance_motif"])
         o = S.seuils_target_options("50_5")
-        self.assertEqual((o["code"], o["defaut"], o["options"][0]["code"]), ("50_5", "200_0", "200_0"))
-        self.assertIn({"code": "50_5", "libelle": "max(50 L ; 5 % du target)"}, o["options"])
+        self.assertEqual((o["code"], o["defaut"], o["options"][0]["code"]), ("50_5", "50_5", "50_5"))
+        self.assertIn({"code": "50_5", "libelle": "max(50 L ; 5 % du target) — règle du process"}, o["options"])
         self.assertEqual(len(o["options"]), len(S.SEUILS_ALERTE) + 1)
 
     def test_lecture_onglet_akt_inv(self):

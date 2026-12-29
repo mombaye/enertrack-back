@@ -1,5 +1,5 @@
-"""Vérifie sur la base réelle les corrections demandées le 28/12/2026 pour la clôture de décembre : P1-1 à P1-15, puis C1 à C6
-et A1 à A7 (corrections restantes). Lecture seule.
+"""Vérifie sur la base réelle les corrections demandées pour la clôture de décembre : P1-1 à P1-15, C1 à C6 et A1 à A7 (28/12/2026), puis la
+version 5 du 29/12/2026 (C6 à C11, A1, A7 à A9), avec les sites cités par l'Energy Desk. Lecture seule.
 
     python manage.py verifier_corrections_decembre [--mois 2026-12] [--fin-analyse 2026-12-09] [--csv-ge-arret /tmp/ge_a_0h.csv]
 
@@ -23,7 +23,7 @@ def _l(v) -> str:
 
 
 class Command(BaseCommand):
-    help = "Vérifie P1-1 à P1-15, C1 à C6 et A1 à A7 sur la base réelle (lecture seule)."
+    help = "Vérifie P1-1 à P1-15, C1 à C11 et A1 à A9 sur la base réelle (lecture seule)."
 
     def add_arguments(self, parser):
         parser.add_argument("--mois", default="2026-12")
@@ -38,7 +38,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **o):
         self.n = {"OK": 0, "KO": 0, "INFO": 0}
-        for f in (self.novembre, self.finance, self.tickets, self.vols, self.controle, self.moteur, self.points_p2, self.corrections_c, self.corrections_a):
+        for f in (self.novembre, self.finance, self.tickets, self.vols, self.controle, self.moteur, self.points_p2, self.corrections_c, self.corrections_a, self.version5):
             try:
                 f(o)
             except Exception as e:  # noqa: BLE001 — un contrôle en erreur n'arrête pas les autres
@@ -139,8 +139,8 @@ class Command(BaseCommand):
 
         faux = sorted(s for s in tous if (hm.get(s) or 0) >= CC.MARCHE_MIN_H)
         d = date(int(o["mois"][:4]), int(o["mois"][5:7]), 1)
-        lus = CC._theo_ecran(set(faux), d, d, auj) if faux else {}
-        arretes = {s for s in faux if isinstance(lus.get(s, {}).get((d.year, d.month)), CC.ArretConfirme)}
+        lus = CC.theorique_mois(d.year, d.month, set(faux), auj) if faux else {}
+        arretes = {s for s in faux if (lus.get(s) or {}).get("arret_confirme")}
         faux = [s for s in faux if s not in arretes]
 
         def cas(s):
@@ -300,7 +300,7 @@ class Command(BaseCommand):
             ok, det = False, str(e)
         self.dire(ok, "C5 ", "Export Finance (les deux boutons donnent ce fichier)", det)
         z = k["conso_nulle"]
-        self.dire(z["ok"], "C6 ", "Aucune conso estimée à 0 L sur un site ravitaillé",
+        self.dire(z["ok"], "C6 ", "Aucun taux projeté à 0 L/j sur un site qui a du carburant",
                   f"{z['nb']} site(s) {z['sites'][:10]}" + "".join(f"\n         {dit(s)}" for s in ("FARARE", "NDIARAO", "SARE_SARA", "DIANE")))
 
     def corrections_a(self, o):
@@ -321,8 +321,11 @@ class Command(BaseCommand):
         kp = vue(date(a, m, 1), date.fromordinal(dern))
         v = kp["_vue"]
         pe, ce = v["perimetre"], v["certification"]
-        self.dire(pe["sites"] == ce["sites"], "A1 ", "Un seul périmètre : cascade, certification et sites à traiter",
-                  f"{pe['sites']} sites, {pe['calcules']} calculés, {pe['hors_tableau']} hors tableau ; certification sur {ce['sites']} ; "
+        r1 = CC.resume(o["mois"])
+        nc1 = r1["controles"]["non_calculables"]["nb"]
+        nc2 = sum(x["sites"] for x in pe["exclus"])
+        self.dire(pe["sites"] == ce["sites"] and nc1 == nc2, "A1 ", "Un seul périmètre, celui de la chaîne comptable : mêmes sites et mêmes non calculables partout",
+                  f"non calculables : Direction {nc1}, Analyste {nc2} ; à part, hors chaîne : {pe['hors_chaine']} ; {pe['sites']} sites, {pe['calcules']} calculés, {pe['hors_tableau']} hors tableau ; certification sur {ce['sites']} ; "
                   + " ; ".join(f"{x['sites']} {x['motif']}" + (f" {x['ids']}" if x["sites"] <= 5 else "") for x in pe["exclus"]))
         an = vue(date(a, m, 1), date.fromisoformat(o["fin_analyse"]))["_vue"]["certification"]
         self.dire(an["certifies"] is None and "non_certifiables" in (an.get("analyse") or {}), "A2 ",
@@ -350,6 +353,107 @@ class Command(BaseCommand):
         h = CC.resume(o["mois"])["sites_hors_ge"]
         n = next((x for x in c["par_type"] if x["type"] == K.HORS_GE), None)
         self.dire(n is not None, "A7 ", "Livraisons sur un site sans GE ni cuve (S5) : signalées, hors conso déclarée", f"{h} ; onglet Contrôle : {n}")
+
+    def version5(self, o):
+        """Version 5 du 29/12/2026 : C6 à C11, A1, A7 à A9, avec les sites cités par l'Energy Desk."""
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services import demandes_enoc as DE
+        from fuel_tracking.services import stock_initial_sources as S
+        from fuel_tracking.views_comparison import _cached_build, _cached_totals
+
+        a, m = CC._am(o["mois"])
+        d1, d31 = date(a, m, 1), cs.dernier_jour(a, m)
+        n1 = lambda v: "n.d." if v is None else f"{v:,.1f}".replace(",", " ").replace(".", ",")  # noqa: E731
+
+        def ecran(x, y):
+            p = {"date_debut": x.isoformat(), "date_fin": y.isoformat()}
+            base = _cached_build(x, y, p)["rows"]
+            return {z["site_id"]: z for z in S.enriched_copy(base) if not z.get("boost")}, _cached_totals(x, y, p, base)[1]
+
+        r = CC.resume(o["mois"])
+        ls = {x["site_id"]: x for x in r["lignes"]}
+        rows, kp = ecran(d1, d31)
+        # C6
+        proj = [x for x in ls.values() if x.get("conso_declaree_l") is not None and x.get("statut_stock") == cs.ESTIME_PROJETE and not x.get("cuve_vide")]
+        nuls = [x["site_id"] for x in proj if x.get("taux_nul")]
+        par: dict = {}
+        for x in proj:
+            k = str(x.get("taux_projection_source") or "source n.d.").split(" (")[0].split(" du ")[0]
+            par[k] = par.get(k, 0) + 1
+        self.dire(not nuls, "C6 v5", "Aucun site projeté à 0 L/j ; chaque taux dit sa source", f"{len(proj)} site(s) projetés, {len(nuls)} à 0 L/j {nuls[:5]} ; {par}")
+        for s in ("KDG_2709", "KDG_2748"):
+            x = ls.get(s) or {}
+            self.dire(None, "C6 v5", f"{s} {x.get('site_name') or 'absent'}", f"{n1(x.get('taux_projection_l_j'))} L/j, {x.get('taux_projection_source') or 'source n.d.'} ; conso "
+                      f"{_l(x.get('conso_declaree_l'))} ; {x.get('libelle_statut') or ''}")
+        # C8
+        trois = lambda z: [(z.get("estimation_theorique") or {}).get("conso_theorique_l"), (z.get("analyse_variation") or {}).get("conso_theorique_retenue_l"),  # noqa: E731
+                           (z.get("moteur") or {}).get("conso_theorique_l")]
+        diff = [s for s, z in rows.items() if len({None if v is None else round(v, 1) for v in trois(z)}) > 1]
+        self.dire(not diff, "C8 v5", "Une seule conso théorique par site (heures × CPH) : tableau, fiche et chaîne de stock", f"{len(rows)} sites, {len(diff)} écart(s) {diff[:5]}")
+        faux = [s for s, z in rows.items() if (z.get("moteur") or {}).get("borne_estimee") and any(
+            (z["analyse_variation"] or {}).get(k) is not None for k in ("variation_mesuree_l", "delta_l", "delta_mesure_l", "alerte"))]
+        self.dire(not faux, "C8 v5", "Borne estimée : ni variation mesurée, ni delta, ni verdict", f"{sum(1 for z in rows.values() if (z.get('moteur') or {}).get('borne_estimee'))} site(s) à borne estimée, {len(faux)} faux {faux[:5]}")
+
+        def theo(z):
+            e = (z or {}).get("estimation_theorique") or {}
+            return (f"{n1(e.get('tm_retenu_h'))} h × {n1(e.get('cph_l_h'))} L/h = {' / '.join(n1(v) for v in trois(z or {}))} L"
+                    + (f" ({e['conso_theorique_motif']})" if e.get("conso_theorique_motif") else ""))
+        self.dire(None, "C8 v5", "DBL_0408, mois", theo(rows.get("DBL_0408")))
+        # C7
+        def borne(z, k):
+            b = (z or {}).get(k) or {}
+            return f"{b.get('date') or 'sans date'}, {_l(b.get('retenue_l'))}, {b.get('source') or b.get('motif') or 'n.d.'}" + (f" ({b['mention']})" if b.get("mention") else "")
+        sans = [s for s, z in rows.items() if "relancer le calcul" in str((z.get("stock_initial_terrain") or {}).get("motif") or "")]
+        faux = [s for s, z in rows.items() if (z.get("stock_final_terrain") or {}).get("jours_ouverts") is not None and z["stock_final_terrain"].get("retenue_l") is not None]
+        self.dire(not sans and not faux, "C7 v5", "Blocs de stock : vrais relevés, à leur date ; aucune quantité projetée", f"{sum(1 for z in rows.values() if (z.get('stock_final_terrain') or {}).get('retenue_l') is not None)} "
+                  f"relevé(s) de fin, {sum(1 for z in rows.values() if (z.get('stock_final_terrain') or {}).get('jours_ouverts') is not None)} période(s) ouverte(s)"
+                  + (f" ; {len(sans)} site(s) sans bloc → calculer_chaine_comptable --mois {o['mois']}" if sans else ""))
+        for s in ("BKL_0098", "DBL_0069", "ZIG_1292"):
+            z = rows.get(s)
+            t = (z or {}).get("tickets_refuses") or {}
+            self.dire(None, "C7 v5", s, f"initial {borne(z, 'stock_initial_terrain')} ; final {borne(z, 'stock_final_terrain')} ; stock figé {_l(((z or {}).get('estimation_stock') or {}).get('stock_debut_mois_l'))}, "
+                      f"projeté {_l(((z or {}).get('estimation_stock') or {}).get('stock_fin_mois_l'))} ; tickets refusés {t.get('libelle') or 'n.d.'}" + (f" : {t['motifs']}" if t.get("motifs") else ""))
+        # C9
+        e_ = lambda z: z.get("estimation_theorique") or {}  # noqa: E731
+        trop = [s for s, z in rows.items() if e_(z).get("tm_retenu_h") is not None and e_(z).get("tm_fenetre_h") and e_(z)["tm_retenu_h"] > e_(z)["tm_fenetre_h"] + .01]
+        red = [s for s, z in rows.items() if e_(z).get("tm_dg_on_h") is not None and "rectifier" in str(e_(z).get("tm_source") or "").lower()]
+        self.dire(not trop and not red, "C9 v5", "Temps de marche : jamais plus que la période, jamais le redresseur quand day_dg_on existe",
+                  f"{len(trop)} dépassement(s) {trop[:5]}, {len(red)} redresseur(s) {red[:5]} ; {sum(1 for z in rows.values() if e_(z).get('tm_non_fiable'))} temps de marche non fiable(s)")
+        for s in ("BKL_1113", "BKL_1474", "DBL_0376", "DBL_0069"):
+            e = e_(rows.get(s) or {})
+            self.dire(None, "C9 v5", s, f"retenu {n1(e.get('tm_retenu_h'))} h ({e.get('tm_source') or 'n.d.'}) ; day_dg_on {n1(e.get('tm_dg_on_h'))} h ; redresseur {n1(e.get('tm_rectifier_h'))} h"
+                      + (f" ; {e['tm_non_fiable_motif']}" if e.get("tm_non_fiable_motif") else ""))
+        if o["mois"] == "2026-12":
+            p2, _k = ecran(date(2026, 12, 2), date(2026, 12, 4))
+            z = p2.get("DBL_0408") or {}
+            h = e_(z).get("tm_retenu_h")
+            self.dire(h is None or h <= 48.01, "C8 C9", "DBL_0408, du 02 au 04/12 : 48 h au plus", f"{theo(z)} ; delta {n1((z.get('analyse_variation') or {}).get('delta_l'))} "
+                      f"({(z.get('analyse_variation') or {}).get('variation_mesuree_motif') or 'mesuré'})")
+        # C10
+        blocs = ("analyse_mensuelle", "analyse_target")
+        faux = [s for s, z in rows.items() if not (z.get("moteur") or {}).get("conso_mesuree") and any((z.get(b) or {}).get("alerte") for b in blocs)]
+        self.dire(not faux, "C10 v5", "Aucun verdict sur une conso non mesurée ; seuil par défaut max(50 L ; 5 %)", f"{len(faux)} site(s) {faux[:5]} ; seuils {S.SEUIL_MENSUEL_DEFAUT}, {S.SEUIL_TARGET_DEFAUT} ; "
+                  + " ; ".join(f"{s} : " + ", ".join(str((rows.get(s, {}).get(b) or {}).get("alerte") or (rows.get(s, {}).get(b) or {}).get("alerte_nd") or "n.d.") for b in blocs) for s in ("BKL_0086", "ORG_0581")))
+        # C11
+        tl = {x["cle"]: x for x in kp.get("_totaux_lignes") or []}
+        t = (tl.get("ensemble") or tl.get("tableau") or {}).get("totaux") or {}
+        g = lambda b, k: ((t.get(b) or {}).get(k) or {}).get("total")  # noqa: E731
+        liv, st, parc = (g("ravitaillement", "eydon_l") or 0) + (g("ravitaillement", "carte_total_l") or 0), g("estimation_stock", "stock_debut_mois_l"), r["totaux_parc"]
+        self.dire(abs(liv - parc["livraisons_l"]) <= 1 and abs((st or 0) - parc["stock_debut_l"]) <= 1, "C11 v5", "Ligne Total : ensemble du parc = export Finance",
+                  f"livraisons {_l(liv)} (camion {_l(g('ravitaillement', 'eydon_l'))}, Carte Total {_l(g('ravitaillement', 'carte_total_l'))}) contre {_l(parc['livraisons_l'])} ; stock au 1er {_l(st)} "
+                  f"contre {_l(parc['stock_debut_l'])} ; lignes : " + ", ".join(x["libelle"] for x in tl.values()))
+        # A1, A7, A8, A9
+        h, k7 = r["sites_hors_ge"], kp.get("livraisons_sans_cuve_l") or {}
+        dem = DE.liste(o["mois"], r["lignes"])
+        mvt = [x for x in dem if CC.MOTIF_HORS_GE in str(x["motif"])]
+        self.dire(k7.get("valeur") is not None and abs(k7["valeur"] - h["litres"]) <= 1, "A7 v5", "Sites sans GE ni cuve : un seul chiffre, avec sa ligne Finance",
+                  f"Direction et export {h} ; écran Finance {_l(k7.get('valeur'))} ; onglet Mouvements {len({x['site_id'] for x in mvt})} site(s)")
+        self.dire(None, "A1 v5", "Livraisons non confirmées, conso estimée", f"{CC.texte_non_confirmees(r['livraisons_non_confirmees'])} ; {r['conso_estimee']}")
+        refs = {x["ref"]: f"{x['decision']}, {x['motif']}" for x in dem}
+        self.dire(None, "A8 v5", "Demandes exclues dites avec leur motif", " ; ".join(f"{q} : {refs.get(q, 'absente')}" for q in ("FUEL-261205-WX", "FUEL-261201-YA")) + " ; sites non reconnus : "
+                  + (", ".join(f"{x['ref']} ({_l(x['quantite_l'])}) {x['motif']}" for x in dem if "site non reconnu" in str(x["motif"])) or "aucun"))
+        co = [s for s, z in rows.items() if (z.get("inventaire") or {}).get("coherence_inventaire") == "À vérifier"]
+        self.dire(None, "A9 v5", "Cohérence inventaire : facturé sans GE, mais GE ou stock présent", f"{len(co)} site(s) à vérifier {co[:10]}")
 
     def points_p2(self, o):
         """Points P2 du document et remarque A10 de l'audit (le chaînage, la certification et les relances : verifier_addendum_v121)."""

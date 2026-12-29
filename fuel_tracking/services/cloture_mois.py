@@ -34,6 +34,8 @@ LIGNES_CHAINE = [
     ("stock_a_part_l", "dont stock au 1er des sites non calculables, hors bilan"),
     ("estimation_livraison_l", "Livraisons Fuel du mois"),
     ("livraisons_a_part_l", "dont livraisons des sites non calculables, hors bilan"),
+    ("livraisons_sans_cuve_l", "Livraisons sur sites sans GE ni cuve (hors conso ESCO)"),
+    ("livraisons_sans_cuve_comptees_l", "dont déjà comprises dans les livraisons du mois (sites qui portent un stock)"),
     ("rajouts_retraits_l", "Rajouts et retraits du mois"),
     ("regularisation_livraisons_l", "Régularisation des livraisons du mois précédent"),
     ("pertes_l", "Vols et vidanges qualifiés du mois"),
@@ -203,7 +205,7 @@ def envoi_autorise(mois: str, c=None) -> tuple[bool, list[str]]:
             if not r["lignes"]:
                 motifs.append("lignes Finance pas encore calculées")
             for cle, lib in (("bouclage_ligne", "bouclage des lignes"), ("continuite", "continuité avec le stock figé"), ("cumul", "cumul depuis le démarrage"),
-                             ("negatifs", "stock négatif ou conso déclarée négative"), ("conso_nulle", "conso à 0 L sur un site ravitaillé"),
+                             ("negatifs", "stock négatif ou conso déclarée négative"), ("conso_nulle", "taux projeté à 0 L/j sur un site qui a du carburant"),
                              ("bilan", "bilan matière"), ("commentaires_manquants", "commentaires de régularisation manquants")):
                 if not k[cle]["ok"]:
                     motifs.append(f"{lib} : " + (f"{k[cle]['ecart_l']} L" if cle in ("cumul", "bilan") else f"{k[cle]['nb']} site(s)"))
@@ -269,7 +271,7 @@ def _chaine_finale(mois: str) -> dict | None:
             "Contrôles bloquants de l'envoi Finance non respectés : "
             f"bouclage {k['bouclage_ligne']['nb']} site(s), continuité {k['continuite']['nb']} site(s), "
             f"cumul {k['cumul']['ecart_l']} L, stock ou conso négatifs {k['negatifs']['nb']} site(s) {k['negatifs']['sites'][:5]}, "
-            f"conso à 0 L sur site ravitaillé {k['conso_nulle']['nb']} site(s), bilan matière {k['bilan']['ecart_l']} L, commentaires de régularisation manquants {k['commentaires_manquants']['nb']} site(s).",
+            f"taux projeté à 0 L/j sur un site qui a du carburant {k['conso_nulle']['nb']} site(s), bilan matière {k['bilan']['ecart_l']} L, commentaires de régularisation manquants {k['commentaires_manquants']['nb']} site(s).",
             409, controles=k)
     return r
 
@@ -290,6 +292,8 @@ def _chiffres_chaine(chiffres: dict, r: dict) -> None:
                       ("stock_a_part_l", ap["stock_debut_l"], f"{ap['sites']} site(s) non calculable(s), sortis des deux bornes du bilan"),
                       ("estimation_livraison_l", tp["livraisons_l"], "livraisons datées du mois (R2), tout le parc"),
                       ("livraisons_a_part_l", ap["livraisons_l"], "sites non calculables"),
+                      ("livraisons_sans_cuve_l", r["sites_hors_ge"]["litres"], f"{r['sites_hors_ge']['sites']} site(s), hors bilan et hors conso"),
+                      ("livraisons_sans_cuve_comptees_l", r["sites_hors_ge"]["litres_avec_stock"], f"{r['sites_hors_ge']['avec_stock']} site(s), non calculables"),
                       ("rajouts_retraits_l", t["rajouts_retraits_l"], "ponctions datées du mois (R2)"),
                       ("regularisation_livraisons_l", t["regularisation_livraisons_l"], "régularisation (R6)"),
                       ("pertes_l", t["pertes_l"], "pertes validées, datées du mois"),
@@ -398,9 +402,10 @@ COLONNES_FINANCE = [  # § 8.1 et C5 : une ligne par site et par mois
     ("conso_courante_l", "dont conso courante (L)"), ("regul_transition_l", "dont régularisation de transition (L)"),
     ("regul_r6_l", "dont régularisation clôture N−1, prorata (L)"), ("reclassement_l", "dont reclassement (L)"),
     ("verdicts", "Verdict du bilan terrain"), ("demandes", "N° des demandes ENOC"), ("bouclage_l", "Bouclage (L)"),
-    ("motif_nd", "Motif si non calculable"), ("alertes", "Alertes"), ("pertes_sites_solaires_l", "Livraisons, sites sans cuve (L)"),
+    ("motif_nd", "Motif si non calculable"), ("alertes", "Alertes"), ("pertes_sites_solaires_l", "Livraisons, sites sans cuve ni stock (L)"),
     ("motif_regularisation", "Motif de la régularisation"), ("commentaire_regularisation", "Commentaire de régularisation"),
-    ("phrase", "Calcul du stock au dernier jour"),
+    ("phrase", "Calcul du stock au dernier jour"), ("taux_projection_l_j", "Taux de projection (L/j)"), ("taux_projection_source", "Source du taux de projection"),
+    ("livraisons_hors_ge_l", "Livraisons, sites sans GE ni cuve, hors conso ESCO (L)"),
 ]
 SOMMABLES = {k for k, _ in COLONNES_FINANCE if k.endswith("_l")}
 CONFIANCES = {"HAUTE": "haute", "MOYENNE": "moyenne", "FAIBLE": "faible", "TRES_FAIBLE": "très faible"}
@@ -410,6 +415,10 @@ def _cellule(x: dict, k: str):
     v = x.get(k)
     if k == "livraisons_non_confirmees_l":
         return round(sum(y["litres"] for y in (x.get("livraisons_non_confirmees") or []) if y["nature"] == "LIVRAISON"), 3)
+    if k == "livraisons_hors_ge_l":
+        from fuel_tracking.services.chaine_comptable import litres_hors_ge
+
+        return litres_hors_ge(x)
     if k == "livraisons_confirmees_l":
         t = x.get("livraisons_l")
         return None if t is None else round(t - _cellule(x, "livraisons_non_confirmees_l"), 3)
@@ -497,22 +506,30 @@ def _feuilles_chaine(wb, entete, mois: str) -> None:
     if dem:
         ws.freeze_panes, ws.auto_filter.ref = "A2", ws.dimensions
     k = r["controles"]
+    from fuel_tracking.services import chaine_comptable as CC
+
+    ce, h, cer = r["conso_estimee"], r["sites_hors_ge"], r.get("certification") or {}
     ws = wb.create_sheet("Contrôles")
     _feuille(ws, entete, ["Contrôle (§ 8.3)", "Résultat", "Détail"], [
         ["Bouclage de chaque ligne", "OK" if k["bouclage_ligne"]["ok"] else "KO", f"{k['bouclage_ligne']['nb']} site(s) en écart"],
         ["Continuité avec le stock figé N−1", "OK" if k["continuite"]["ok"] else "KO", f"{k['continuite']['nb']} site(s) en écart"],
         ["Cumul depuis le démarrage", "OK" if k["cumul"]["ok"] else "KO",
          f"déclaré {k['cumul'].get('declare_l')} L, attendu {k['cumul'].get('attendu_l')} L ; dont mesuré {k['cumul'].get('mesure_l')} L, "
-         f"estimé {k['cumul'].get('estime_l')} L"],
+         f"estimé et régularisations {k['cumul'].get('estime_l')} L"],
         ["Aucun stock négatif, aucune conso déclarée négative", "OK" if k["negatifs"]["ok"] else "KO",
          f"{k['negatifs']['nb']} site(s) " + ", ".join(k["negatifs"]["sites"][:20])],
-        ["Aucune conso à 0 L sur un site ravitaillé", "OK" if k["conso_nulle"]["ok"] else "KO", f"{k['conso_nulle']['nb']} site(s)"],
+        ["Aucun taux projeté à 0 L/j sur un site qui a du carburant", "OK" if k["conso_nulle"]["ok"] else "KO", f"{k['conso_nulle']['nb']} site(s)"],
         ["Bilan matière : somme des postes = conso déclarée", "OK" if k["bilan"]["ok"] else "KO", f"écart {k['bilan']['ecart_l']} L"],
         ["Commentaires de régularisation (> 50 L)", "OK" if k["commentaires_manquants"]["ok"] else "KO",
          f"{k['commentaires_manquants']['nb']} manquant(s)"],
         ["Sites non calculables", None, f"{k['non_calculables']['nb']} site(s)"],
-        ["Périodes ouvertes (estimé, non certifié)", None,
-         f"{r['periodes_ouvertes']['sites']} site(s), {r['periodes_ouvertes']['conso_estimee_non_certifiee_l']} L"],
+        ["Conso estimée du mois", None, f"{ce['litres']} L sur {ce['sites']} site(s), dont {ce['dont_periode_ouverte_l']} L sur des sites en période ouverte ; "
+         f"mesurée {ce['mesuree_l']} L, régularisations {ce['regularisations_l']} L"],
+        ["Périodes ouvertes (pas de relevé de fin, non certifié)", None, f"{r['periodes_ouvertes']['sites']} site(s)"],
+        ["Livraisons non confirmées", None, CC.texte_non_confirmees(r["livraisons_non_confirmees"])],
+        ["Livraisons sur sites sans GE ni cuve (hors conso ESCO)", None, f"{h['sites']} site(s), {h['litres']} L, dont {h['avec_stock']} avec un stock "
+         f"({h['litres_avec_stock']} L), déjà parmi les non calculables"],
+        ["Certification", None, f"{cer.get('certifies', 0)} site(s) certifié(s) sur {sum(1 for x in lignes if x.get('statut_stock') != 'PAS_DE_BILAN')}"],
     ])
     # § 3.4 : liste résiduelle à J + 5 jointe à la clôture, avec la conso projetée non certifiée
     from fuel_tracking.services import relances_periodes_ouvertes as R
@@ -559,7 +576,8 @@ COLONNES_ANALYSE = (("site_id", "Site"), ("site_name", "Nom"), ("region", "Régi
                     ("livraisons_l", "Livraisons (L)"), ("rajouts_l", "Rajouts (L)"), ("retraits_l", "Retraits (L)"), ("vols_l", "Vols qualifiés (L)"),
                     ("vidanges_l", "Vidanges qualifiées (L)"), ("conso_l", "Conso de la période (L)"), ("fin_l", "Stock à la fin (L)"),
                     ("fin_statut", "Statut de la fin"), ("fin_confiance", "Confiance de la fin"), ("conso_theorique_l", "Conso théorique (L)"), ("ecart_l", "Écart (L)"),
-                    ("ecart_libelle", "Lecture de l'écart"), ("motif", "Motif"))
+                    ("ecart_libelle", "Lecture de l'écart"), ("motif", "Motif"), ("heures", "Temps de marche GE retenu (h)"), ("cph_l_h", "CPH (L/h)"),
+                    ("taux_projection_l_j", "Taux de projection (L/j)"), ("taux_projection_source", "Source du taux de projection"))
 
 
 def _confiance(borne: dict) -> str | None:
@@ -578,7 +596,8 @@ def fichier_periode(d0: date, d1: date) -> tuple[str, bytes]:
     lignes = []
     for s, v in sorted(r["sites"].items()):
         deb, fin = v.get("debut") or {}, v.get("fin") or {}
-        x = {**v, "site_id": s, "debut_l": deb.get("stock_l"), "debut_statut": deb.get("libelle"), "fin_l": fin.get("stock_l"), "fin_statut": fin.get("libelle"),
+        det = v.get("theorique_detail") or {}
+        x = {**v, "heures": det.get("heures"), "cph_l_h": det.get("cph_l_h"), "site_id": s, "debut_l": deb.get("stock_l"), "debut_statut": deb.get("libelle"), "fin_l": fin.get("stock_l"), "fin_statut": fin.get("libelle"),
              "debut_confiance": _confiance(deb), "fin_confiance": _confiance(fin)}
         lignes.append([_sur(x.get(k)) for k, _ in COLONNES_ANALYSE])
     wb, entete = _classeur()

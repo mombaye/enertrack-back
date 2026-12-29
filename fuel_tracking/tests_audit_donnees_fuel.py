@@ -50,7 +50,7 @@ class Base(_Base):
     def site(self, s, jours=28, region="Dakar", **k):
         """Site complet au départ : clôture de novembre, région, heures de marche chaque jour, du 15/11 au 28/12."""
         demarrage(s, **k)
-        Dem.objects.filter(site_id=s).update(region=region, site_name=f"NOM {s}", conso_finance_l=100, fichier="S5.xlsx")
+        Dem.objects.filter(site_id=s).update(region=region, site_name=f"NOM {s}", conso_finance_l=0, fichier="S5.xlsx")
         self.k += 1
         F.objects.bulk_create(F(country="Senegal", data_id=self.k, site_id=s, date=D(2026, 11, 30) + timedelta(days=j), dg_on_runtime_h=Decimal(4))
                               for j in range(-15 if jours else 1, jours + 1))
@@ -437,9 +437,9 @@ class Relecture(Base):
         for s in ("TROU", "AVANT", "SANSINV", "DOUBLE"):
             self.assertEqual([y["priorite"] for y in self.de(r, s, DM.THEORIQUE)], [3 if s in ("SANSINV", "DOUBLE") else 4], s)
         self.assertIn("heures sans litres : 01/12 au 28/12", self.de(r, "SANSINV", DM.THEORIQUE)[0]["detail"])
-        # relevé du jour même : il attend seulement les heures du 29/12, rien à demander
-        self.assertEqual(self.genres(r, "DUJOUR"), [(4, "heures des derniers jours attendues")])
-        self.assertEqual((r["synthese"]["sites_complets"], r["synthese"]["certification"]["sites_certifies"]), (4, 3))
+        # relevé du jour même, 0 h lue et 600 L en cuve (C6, version 5) : 0 L/j ne sert pas à projeter la fin du mois, relevé à faire
+        self.assertEqual(self.genres(r, "DUJOUR"), [(2, "Relevé à faire : cuve vide probable ou conso non estimable")])
+        self.assertEqual((r["synthese"]["sites_complets"], r["synthese"]["certification"]["sites_certifies"]), (3, 3))
 
     def test_0_moteur_cph_en_panne_pendant_l_audit(self):
         """L'audit reprend les jours vus par le calcul : il ne relit pas le moteur jour par jour, une panne n'y change rien."""

@@ -79,11 +79,23 @@ class SiteResolver:
         # Séparateur saisi « THS-2080 » au lieu de « THS_2080 » : identifiant brut conservé dans fuel_import_row.
         return self.by_upper.get(s.upper()) or self.by_upper.get(re.sub(r"[-.]", "_", s.upper()))
 
+    def resolve_enoc(self, *saisies) -> str | None:
+        """Site d'une demande ENOC : identifiant, sinon correspondance de nom confirmée (A8). Rien n'est deviné sur une ressemblance."""
+        for x in saisies:
+            s = self.resolve(x) or (self.by_upper.get(CORRESPONDANCES_ENOC.get(_name_key(x), "")) if x else None)
+            if s:
+                return s
+        return None
+
     def resolve_by_name(self, name) -> str | None:
         """Site retrouvé par son nom exact (casse, espaces et tirets ignorés) — seulement si le nom est unique."""
         if not name or self.empty:
             return None
         return self.by_name.get(_name_key(name))
+
+
+# Noms saisis dans ENOC à la place de l'identifiant du site (A8, demande de l'Energy Desk du 29/12/2026)
+CORRESPONDANCES_ENOC = {"MAKAGOUYEOUOLOF": "KLK_2732", "MAKAGOUYEOUOLOFBTS": "KLK_2732"}
 
 
 def _name_key(name) -> str:

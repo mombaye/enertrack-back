@@ -22,7 +22,7 @@ from fuel_tracking.services import stock_initial_sources as S
 from fuel_tracking.services.closing_kpis import analyse_synthese, table_kpis
 from fuel_tracking.services.vue_ensemble import vue_ensemble
 from fuel_tracking.tests_chaine_comptable import admin, demarrage
-from fuel_tracking.tests_corrections_decembre import Base as _Base, D, dt, ticket
+from fuel_tracking.tests_corrections_decembre import Base as _Base, D, dt, heures_simulees, ticket
 
 D1, D31 = D(2026, 12, 1), D(2026, 12, 31)
 
@@ -38,9 +38,10 @@ class Base(_Base):
     def setUp(self):
         super().setUp()
         self.rythme = {}
-        p = mock.patch.object(CC, "_th", side_effect=lambda s, a, b: {k: _jours(self.rythme.get(k, 20.0)) for k in s})
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.object(CC, "_th", side_effect=lambda s, a, b: {k: _jours(self.rythme.get(k, 20.0)) for k in s}),
+                  *heures_simulees()):
+            p.start()
+            self.addCleanup(p.stop)
 
     def base_ge(self, *sites):
         b = FuelImportBatch.objects.create(source_type="BASE_GE", file_name="Base GE.xlsx", file_hash="ge", status="ACCEPTED",
@@ -65,6 +66,10 @@ class C1BaseDeProjection(Base):
             demarrage(s, ce=ce, ck=ck, cm=cm)
             self.rythme[s] = t
         x = self.mois()
+        # RANEROU : 1 360 L en cuve et 0 L/j : ce n'est pas une conso nulle (C6, version 5), sauf si la conso de novembre donne un taux
+        self.assertEqual((x["ORG_1856"]["conso_declaree_l"], x["ORG_1856"]["libelle_statut"]), (None, "NON CALCULABLE — conso non estimable"))
+        self.assertIn("la cuve contient", x["ORG_1856"]["phrase"])
+        x = {s: y for s, y in x.items() if s != "ORG_1856"}
         # BOUNKILING : stock au 1er 0 L, aucune entrée → 0 L au 31/12, conso ≥ 0
         self.assertEqual((x["KLD_0203"]["stock_fin_l"], x["KLD_0203"]["conso_declaree_l"]), (0, 0))
         # FATICK01 : 1 184,7 − théorique de décembre ; conso déclarée = théorique, estimée
@@ -274,18 +279,21 @@ class C6JamaisZero(Base):
         demarrage("DIANE", cm=100)
         self.rythme["DIANE"] = 0
         ticket("PONC", "DIANE", "PONCTION", reel_le=D(2026, 12, 9), reel=200, approuve=200, typ="Ponction ajout")
-        demarrage("ARRET", cm=100)              # GE à l'arrêt, rien reçu : 0 L est une vraie valeur
+        demarrage("ARRET", cm=100)              # rien reçu, mais 100 L en cuve et 0 L/j sans preuve d'arrêt : pas une conso nulle (version 5)
         self.rythme["ARRET"] = 0
+        demarrage("VIDE", cm=0, ck=0)           # rien en cuve, rien reçu : 0 L est une vraie valeur
+        self.rythme["VIDE"] = 0
         x = self.mois()
         for s in ("AROUNDOU", "BOUSRAH", "FARARE", "NDIARAO", "SARE_SARA", "DIANE"):
             self.assertEqual((x[s]["conso_declaree_l"], x[s]["libelle_statut"]), (None, "NON CALCULABLE — conso non estimable"), s)
             self.assertIn("relevé à faire", x[s]["phrase"])
             self.assertIsNone(x[s]["conso_theorique_mois_l"])
-        self.assertEqual((x["ARRET"]["conso_declaree_l"], x["ARRET"]["stock_fin_l"]), (0, 100))
+        self.assertEqual((x["ARRET"]["conso_declaree_l"], x["ARRET"]["stock_fin_l"]), (None, None))
+        self.assertEqual((x["VIDE"]["conso_declaree_l"], x["VIDE"]["stock_fin_l"]), (0, 0))
         r = CC.resume("2026-12")
-        self.assertEqual((r["releves_a_faire"], r["controles"]["conso_nulle"]["ok"]), (6, True))
+        self.assertEqual((r["releves_a_faire"], r["controles"]["conso_nulle"]["ok"]), (7, True))
         with mock.patch.object(timezone, "localdate", return_value=D(2027, 1, 5)):
-            self.assertEqual(K.liste("2026-12", K.RELEVE)["total"], 6)
+            self.assertEqual(K.liste("2026-12", K.RELEVE)["total"], 7)
         # même règle sur une période d'analyse
         a = {y["site_id"]: y for y in PC.analyse(D1, D(2026, 12, 15), au=D(2026, 12, 28))["lignes"]}
         self.assertIsNone(a["DIANE"]["conso_l"])
@@ -305,13 +313,14 @@ class AlignementTests(Base):
         self.gardien("A", D31, 380)
         self.mois()
         rows, _kp, an, v = self.ecran(D1, D31)
-        rows.append({"site_id": "NOUVEAU", "stock": {}, "periode": {"debut": "2026-12-01", "fin": "2026-12-31"}, "analyse_variation": {}})
+        rows.append({"site_id": "NOUVEAU", "stock": {}, "periode": {"debut": "2026-12-01", "fin": "2026-12-31"}, "analyse_variation": {}, "moteur": {"hors_chaine": True}})
         kp = CC.aligner_lignes_finance(table_kpis(rows, D1, D31), D1, D31)
         v = vue_ensemble(rows, kp, analyse_synthese(rows), D1, D31, enregistrer=True)
-        self.assertEqual((v["certification"]["sites"], v["perimetre"]["sites"]), (3, 3))
-        self.assertIn("/ 3 sites", v["cloture"][0]["detail"])
+        # version 5 : périmètre de la chaîne comptable ; le site hors clôture de novembre est dit à part, jamais ajouté au dénominateur
+        self.assertEqual((v["certification"]["sites"], v["perimetre"]["sites"], v["perimetre"]["hors_chaine"]["sites"]), (2, 2, 1))
+        self.assertIn("/ 2 sites", v["cloture"][0]["detail"])
         c = v["certification"]
-        self.assertEqual((c["certifies"] or 0) + c["non_certifies"]["total"] + c["non_calculables"]["total"], 3)
+        self.assertEqual((c["certifies"] or 0) + c["non_certifies"]["total"] + c["non_calculables"]["total"], 2)
 
     def test_a2_borne_estimee_non_certifiable_hors_compteurs(self):
         demarrage("BACCO", ce=D(2026, 11, 30), ck=600, cm=600)
@@ -323,11 +332,11 @@ class AlignementTests(Base):
             b = PC.analyse(D1, D(2026, 12, 15), au=D(2026, 12, 20))
             rows, _kp, an, v = self.ecran(D1, D(2026, 12, 15))
         ls = {x["site_id"]: x for x in b["lignes"]}
-        self.assertIn("non certifiable", ls["BACCO"]["ecart_libelle"])
+        self.assertEqual(ls["BACCO"]["ecart_libelle"], "n.d. — borne estimée")       # C8.4 : fin projetée depuis le ticket du 14/12
         self.assertNotIn("seuil", ls["DIANE"]["ecart_libelle"])
         self.assertEqual((b["totaux"]["sites_dans_seuil"] + b["totaux"]["sites_hors_seuil"], b["totaux"]["sites_ecart"]), (1, 1))
         a = v["certification"]["analyse"]
-        self.assertEqual((a["mesurables"], a["dans_seuil"], a["hors_seuil"], a["non_certifiables"]), (1, 1, 0, 1))
+        self.assertEqual((a["mesurables"], a["dans_seuil"], a["hors_seuil"], a["non_certifiables"]), (1, 1, 0, 0))
         self.assertIsNone(next(r for r in rows if r["site_id"] == "BACCO")["analyse_variation"]["alerte"])
         self.assertEqual({g["cle"]: g["sites"] for g in an["groupes"]}["alerte"], 0)
 

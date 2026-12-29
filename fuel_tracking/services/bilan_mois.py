@@ -59,8 +59,12 @@ def ligne_site(r: dict) -> dict:
                     "motif": av.get("variation_motif") or f"{', '.join(manque)} n.d."})
         return out
     sorties = round(out["stock_debut_l"] + out["livre_l"] + out["transferts_l"] - out["stock_fin_l"], 3)
-    theo = out["conso_theorique_l"]
     mu = r.get("moteur")
+    if mu is not None and mu.get("mesurable"):       # C8 : la théorique de l'écart, ramenée à tous les jours de la période
+        from fuel_tracking.services.moteur_unique import theo_comparee
+
+        out["conso_theorique_l"] = _f(theo_comparee(mu))
+    theo = out["conso_theorique_l"]
     if mu is not None:   # moteur unique : régularisations et écart d'inventaire du mois dans la ventilation
         g = lambda k: _f(mu.get(k)) or 0  # noqa: E731
         out["transferts_l"] = round(out["transferts_l"] + g("regularisation_livraisons_l"), 3)

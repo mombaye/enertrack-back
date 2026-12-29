@@ -30,7 +30,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from fuel_tracking.services import cph_power_v2 as _PW2
 from fuel_tracking.services.regle_certification import CERTIFIE, certifier
 
-RULE_VERSION = "CPH-PRP-50HZ-2026-10-02"  # chaîne de repli puissance tracée
+RULE_VERSION = "CPH-PRP-50HZ-2026-12-29"  # C9 : le redresseur n'est plus un temps de marche du GE quand Day DG On existe
 
 # Sources puissance issues de la cascade de médianes (cph_power_v2)
 PW_MEDIANE_JOUR = _PW2.SRC_JOUR
@@ -329,6 +329,14 @@ def source_value(source: str, fact: dict | None, ctx: SiteContext) -> tuple[Deci
     raise ValueError(source)
 
 
+REDRESSEUR_CONTROLE_DEPUIS = date(2026, 12, 1)     # C9 (version 5 du 29/12/2026) ; novembre 2026, clôturé, garde l'ancienne règle
+
+
+def redresseur_controle(day: date, fact: dict | None) -> bool:
+    """C9.2 : le redresseur fonctionne sur secteur comme sur GE ; dès que Day DG On existe ce jour-là, il n'est plus qu'un contrôle."""
+    return day >= REDRESSEUR_CONTROLE_DEPUIS and fact is not None and fact.get("dg_on_runtime_h") is not None
+
+
 def evaluate_runtime_sources(ctx: SiteContext, facts: dict, days: list[date], data_until: date | None = None) -> dict:
     """
     Disponibilité de chaque source sur la période = jours avec une valeur
@@ -343,15 +351,19 @@ def evaluate_runtime_sources(ctx: SiteContext, facts: dict, days: list[date], da
     n = len(published)
     out = {}
     for src in RUNTIME_PRIORITY:
-        vals = {d: source_value(src, facts.get(d), ctx)[0] for d in days}
+        controle = {d for d in days if src == RT_REDRESSEUR and redresseur_controle(d, facts.get(d))}
+        vals = {d: None if d in controle else source_value(src, facts.get(d), ctx)[0] for d in days}
         valid = sum(1 for d in published if vals[d] is not None)
-        availability = Decimal(valid) / Decimal(n) if n else D0
+        n_src = n - sum(1 for d in published if d in controle)      # un jour où elle n'est qu'un contrôle ne baisse pas sa disponibilité
+        availability = Decimal(valid) / Decimal(n_src) if n_src else D0
         rejection = None
         if src == RT_REDRESSEUR and ctx.off_grid is not True:
             rejection = (
                 "site non off-grid : redresseur non éligible" if ctx.off_grid is False
                 else "statut réseau inconnu (GRID_SUPPLY_MODIFIED) : redresseur non éligible"
             )
+        elif controle and not n_src:
+            rejection = "contrôle seulement : Day DG On existe chaque jour de la période"
         elif availability < MIN_AVAILABILITY:
             rejection = f"disponibilité {availability * 100:.0f} % < 50 %"
         elif src == RT_DAY_DG_ON:
@@ -361,10 +373,14 @@ def evaluate_runtime_sources(ctx: SiteContext, facts: dict, days: list[date], da
             for d in days:
                 v = vals[d]
                 if v is not None and v == D0:
-                    others = [source_value(o, facts.get(d), ctx)[0] for o in (RT_DSE, RT_REDRESSEUR, RT_COMPTEUR)]
+                    others = [source_value(o, facts.get(d), ctx)[0] for o in (RT_DSE, RT_REDRESSEUR, RT_COMPTEUR)
+                              if o != RT_REDRESSEUR or not redresseur_controle(d, facts.get(d))]
                     if any(o is not None and o > D0 for o in others):
                         suspect.append(d)
-            if suspect:
+            avant = [d for d in days if d < REDRESSEUR_CONTROLE_DEPUIS]
+            if suspect and avant and len(avant) < len(days) and max(suspect) < REDRESSEUR_CONTROLE_DEPUIS:
+                vals.update(dict.fromkeys(avant))       # période à cheval sur les deux règles : seuls les jours d'avant sont écartés
+            elif suspect:
                 rejection = (
                     f"COALESCENCE_ZERO_SUSPECTE : Day DG On = 0 alors qu'une autre source "
                     f"mesure une marche ({len(suspect)} jour(s), ex. {suspect[0].isoformat()})"

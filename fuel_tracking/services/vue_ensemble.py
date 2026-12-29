@@ -134,7 +134,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
                 for x in sts.values():
                     par_st[x["libelle"]] = par_st.get(x["libelle"], 0) + 1
                 # A1 : même périmètre que le reste de la vue ; un site sans bilan terrain sur le mois est dit, jamais retiré en silence
-                n_s = max(n, len(sts))
+                n_s = max(sum(1 for r in ge if not (r.get("moteur") or {}).get("hors_chaine")), len(sts))
                 if n_s > len(sts):
                     par_st["Sans bilan terrain sur le mois"] = n_s - len(sts)
                 certification.update(certifies=n_c, sites=n_s, sites_bilans_terrain=len(sts),
@@ -154,14 +154,14 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
         perimetre = MU.perimetre(rows, d_from, d_to)
         mots: dict = {}
         for r in ge:
-            if av(r).get("variation_l") is None:
+            if av(r).get("variation_l") is None and not (r.get("moteur") or {}).get("hors_chaine"):      # A1 : hors chaîne, dit à part
                 k_ = MU.motif_court((r.get("moteur") or {}).get("motif"))
                 mots[k_] = mots.get(k_, 0) + 1
         mu_ = lambda r: r.get("moteur") or {}  # noqa: E731
         neg = [r for r in ge if mu_(r).get("conso_negative_l") is not None]      # conso n.d. avec son motif : dit aussi dans la qualité des données
         ncf = [r for r in ge if mu_(r).get("mesurable") and mu_(r).get("non_certifiable")]     # A2
         mes = [r for r in ge if mu_(r).get("mesurable") and not mu_(r).get("non_certifiable")]
-        dans = sum(1 for r in mes if abs(av(r).get("delta_l") or 0) <= max(50.0, 0.05 * abs(av(r).get("conso_theorique_retenue_l") or 0)))
+        dans = sum(1 for r in mes if abs(av(r).get("delta_l") or 0) <= max(50.0, 0.05 * abs(MU.theo_comparee(mu_(r)) or 0)))
         certification.update(
             type=mu, motifs_nd=[{"motif": k, "sites": x} for k, x in sorted(mots.items(), key=lambda x: -x[1])],
             regle="|écart| ≤ max(50 L ; 5 %), entre deux relevés réels (§ 15.3)", regle_version="v1.2.1", ancien_statut=None,
@@ -237,7 +237,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
         nd = " ; ".join(f"{x['sites']} site(s) : {x['motif']}" for x in certification["motifs_nd"][:4]) or None
         mois_ = mu != "ANALYSE"
         textes = {
-            "conso_theorique_l": "Σ heures GE × CPH, jour par jour sur la période (chaînes de stock).",
+            "conso_theorique_l": "Σ heures GE retenues × CPH, du premier au dernier jour reçu de la période.",
             "conso_variation_l": "Σ (stock de départ + entrées − pertes qualifiées − stock de fin), site par site : même calcul que le bloc "
                                  f"« Chaînes de stock ». Dont {a_['non_mesurables']} site(s) estimés faute de relevé de fin (conso estimée).",
             "mesure_theorique_pct": "Conso mesurée ÷ conso théorique, sur les seuls sites dont un relevé réel ferme la période. "
@@ -342,8 +342,9 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     # moteur unique : une fin estimée n'est pas un relevé (P1-14)
     releves = sum(1 for r in ge if (r.get("stock_final_sources") or {}).get("retenue_l") is not None
                   and not (r.get("moteur") or {}).get("conso_estimee"))
+    n_p = perimetre["sites"] if perimetre else n       # A1 : même dénominateur partout
     cloture = [
-        {"cle": "releves", "libelle": "J+1 · Relevés de stock", "detail": f"{releves} / {n} sites relevés", "etat": "fait" if n and releves == n else "en_cours"},
+        {"cle": "releves", "libelle": "J+1 · Relevés de stock", "detail": f"{releves} / {n_p} sites relevés", "etat": "fait" if n_p and releves == n_p else "en_cours"},
         {"cle": "validation", "libelle": "Validation Energy Desk",
          "detail": ("période intermédiaire : pas de certification" if certification["certifies"] is None else
                     f"{certification['certifies']} certifiés · {certification['non_certifies']['total']} non certifiés"), "etat": "en_cours"},

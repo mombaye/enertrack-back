@@ -113,7 +113,9 @@ class ChaineComptableView(APIView):
 
 
     FILTRES = {
-        "mouvements": lambda x: bool(x.get("mouvements")),
+        # A8 : au moins un mouvement retenu dans le mois, ou une régularisation du mois précédent
+        "mouvements": lambda x: _avec_mouvement(x),
+        "hors_ge": lambda x: bool(x.get("hors_ge")),
         "depart": lambda x: abs((x.get("demarrage") or {}).get("ecart_chaines_l") or 0) > 0.5,
         "alertes": lambda x: bool(x.get("alertes")),
         "non_confirmees": lambda x: bool(x.get("livraison_non_confirmee")),
@@ -129,6 +131,12 @@ class ChaineComptableView(APIView):
         page, limite = _page(p, 25)
         return {"lignes": sel[(page - 1) * limite:page * limite], "total": len(sel), "page": page, "limite": limite,
                 "filtres": {k: sum(1 for x in lignes if g(x)) for k, g in cls.FILTRES.items()}}
+
+
+def _avec_mouvement(x: dict) -> bool:
+    from fuel_tracking.services.chaine_comptable import mouvements_du_mois
+
+    return bool(mouvements_du_mois(x)) or any(str(m["statut"]).startswith("régularisée") for m in x.get("mouvements") or [])
 
 
 class ChaineComptableRecalculerView(APIView):

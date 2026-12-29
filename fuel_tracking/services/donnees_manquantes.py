@@ -267,7 +267,7 @@ class _Audit:
                          "ENOC : vérifier les livraisons du mois et le relevé de fin", ED_LOCAL, valeur=f"calcul : {cs._fmt(neg).replace('-', '−')}",
                          litres=neg, detail=(x.get("phrase") or "").split(". ")[0])
         for cle, donnee, ou, qui in (
-                ("conso_nulle", "Heures de marche ou relevé (conso à 0 L sur un site ravitaillé)", OU_RELEVE, ED_LOCAL),
+                ("conso_nulle", "Heures de marche ou relevé (projection à 0 L/j sur un site qui a du carburant)", OU_RELEVE, ED_LOCAL),
                 ("commentaires_manquants", "Commentaire de régularisation (plus de 50 L)", "Suivi Conso → Chaîne comptable, ligne du site", FM),
                 ("bouclage_ligne", "Ligne Finance qui ne boucle pas", "relancer le calcul du mois", ADMIN),
                 ("continuite", "Stock au 1er différent du stock figé", "relancer le calcul du mois", ADMIN)):
@@ -574,8 +574,8 @@ class _Audit:
             jours = (h.get(s) or {}).get("jours", 0)
             if v is None and "voit le GE tourner" in meth:
                 cas[s] = ("contredit", "Heures de marche ou CPH fiables (GE vu en marche, mais 0 L calculé)")
-            elif v is None and "alors que le site a reçu" in meth:
-                cas[s] = ("zero", "Heures de marche ou CPH (site ravitaillé, mais 0 L calculé)")
+            elif v is None and ("alors que le site a reçu" in meth or "alors que la cuve contient" in meth):
+                cas[s] = ("zero", "Heures de marche ou CPH (carburant en cuve ou livré, mais 0 L calculé)")
             elif v is None and not jours:
                 cas[s] = ("sans_heures", "Heures de marche du GE (aucune source ce mois-ci)")
             elif v is None:
@@ -630,6 +630,8 @@ class _Audit:
                     p, cons = 2, "conso du mois non calculable : ni relevé de fin, ni conso théorique"
                 else:
                     p, cons = 2, f"conso du mois non calculable : {(x.get('phrase') or 'motif non précisé').split('. ')[0]}"
+            elif x.get("conso_theorique_mois_l") is None and x.get("taux_projection_source") and not self.fin_lue(s):
+                p, cons = 3, f"conso projetée avec le {x['taux_projection_source']}, en attendant un relevé ; écart avec la théorique non mesurable"
             elif x.get("conso_theorique_mois_l") is None:
                 p, cons = 3, ("conso théorique du mois n.d. ; celle du bilan est complétée par le calcul" if s in self.completes
                               else "écart avec la théorique non mesurable : la conso ne peut pas être certifiée")

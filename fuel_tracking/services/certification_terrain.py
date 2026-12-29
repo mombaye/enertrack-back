@@ -204,6 +204,7 @@ def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
     par: dict[str, list[str]] = {}
     ecarts: dict[tuple[str, str], dict] = {}
     motifs: dict[tuple[str, str], str] = {}
+    mesures: dict[str, list] = {}
     qs = bilans_du_mois(mois)
     if sites is not None:
         qs = qs.filter(site_id__in=[str(s).upper() for s in sites])
@@ -212,6 +213,8 @@ def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
         par.setdefault(b.site_id, []).append(st)
         if b.fin_jour and b.motif:
             motifs.setdefault((b.site_id, st), b.motif)
+        if b.fin_jour and b.variation_retenue_l is not None and (b.motif or "") != BORNE_ESTIMEE:
+            mesures.setdefault(b.site_id, []).append(b)
         if b.fin_jour and b.ecart_l is not None and b.seuil_l is not None:
             x = {"debut": b.debut_jour.isoformat(), "fin": b.fin_jour.isoformat(), "ecart_l": float(b.ecart_l), "seuil_l": float(b.seuil_l)}
             v = ecarts.get((b.site_id, st))
@@ -225,8 +228,22 @@ def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
         else:
             st = next(g for g in GRAVITE + tuple(sts) if g in sts)
         out[sid] = {"statut": st, "libelle": LIBELLES.get(st, st), "certifie": st in CERTIFIES, "bilans": len(sts), "bilan": ecarts.get((sid, st)),
-                    "motif": motifs.get((sid, st))}
+                    "motif": motifs.get((sid, st)), "mesure": _mesure(mesures.get(sid))}
     return out
+
+
+BORNE_ESTIMEE = "borne estimée"      # Borne.motif_non_certifiable d'un relevé estimé
+
+
+def _mesure(bs: list | None) -> dict | None:
+    """C8.2 : variation de stock mesurée entre deux relevés réels (bilans fermés du mois, à leurs dates), avec la théorique des mêmes dates.
+    Un bilan dont une borne est estimée n'en fait pas partie."""
+    if not bs:
+        return None
+    theo = None if any(b.conso_theorique_l is None for b in bs) else round(sum(float(b.conso_theorique_l) for b in bs), 3)
+    var = round(sum(float(b.variation_retenue_l) for b in bs), 3)
+    return {"variation_l": var, "conso_theorique_l": theo, "debut": min(b.debut_jour for b in bs).isoformat(), "fin": max(b.fin_jour for b in bs).isoformat(),
+            "bilans": len(bs), "non_confirmee": any((b.motif or "") == "livraison non confirmée" for b in bs)}
 
 
 def compteur_du_mois(debut, fin, sites=None) -> dict | None:

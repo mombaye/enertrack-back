@@ -650,6 +650,10 @@ def analyse_synthese(rows: list[dict]) -> dict:
     Σ conso théorique, Σ variation de stock, Σ DELTA (seulement les sites qui ont la valeur ; aucune valeur → null, jamais 0)."""
     mu_type = next((r["moteur"]["type"] for r in rows if r.get("moteur")), None)
 
+    def th(a: dict):
+        """Théorique de l'écart (C8) : heures × CPH ramenées à tous les jours de la période, comme la conso comparée."""
+        return a["theorique_comparee_l"] if a.get("theorique_comparee_l") is not None else a.get("conso_theorique_retenue_l")
+
     def groupe(a: dict) -> str:
         if mu_type:      # § 15.3 : la seule règle qui compte pour la clôture ; analyse : dans / hors seuil, jamais certifié
             st = (a.get("certification") or {}).get("statut")
@@ -659,7 +663,7 @@ def analyse_synthese(rows: list[dict]) -> dict:
             elif a.get("delta_l") is not None:
                 if a.get("non_certifiable"):      # A2 : ni dans le seuil, ni hors seuil
                     return "non_calculables"
-                dans = abs(a["delta_l"]) <= max(50.0, 0.05 * abs(a.get("conso_theorique_retenue_l") or 0))
+                dans = abs(a["delta_l"]) <= max(50.0, 0.05 * abs(th(a) or 0))
                 return "certifies" if dans else "alerte"
             return "sans_theorique" if a.get("conso_theorique_retenue_l") is None else "non_calculables"
         if a.get("alerte") == "Conforme":
@@ -677,8 +681,8 @@ def analyse_synthese(rows: list[dict]) -> dict:
     def bloc(items):
         (t, nt), (v, nv), (d, nd) = somme(items, "conso_theorique_retenue_l"), somme(items, "variation_l"), somme(items, "delta_l")
         # régularisations d'un mois déjà envoyé : dans la variation, jamais dans l'écart ; données à part pour que la ligne se relise
-        reg = sum(float(a["variation_l"]) - (float(a["conso_theorique_retenue_l"]) - float(a["delta_l"])) for a in items
-                  if all(a.get(k) is not None for k in ("variation_l", "conso_theorique_retenue_l", "delta_l"))) if mu_type else 0.0
+        reg = sum(float(a["variation_l"]) - (float(th(a)) - float(a["delta_l"])) for a in items
+                  if th(a) is not None and all(a.get(k) is not None for k in ("variation_l", "delta_l"))) if mu_type else 0.0
         return {"sites": len(items), "conso_theorique_l": t, "sites_theorique": nt, "variation_l": v, "sites_variation": nv,
                 "delta_l": d, "sites_delta": nd, "regularisation_l": round(reg, 1)}
 
@@ -736,7 +740,8 @@ def analyse_synthese(rows: list[dict]) -> dict:
     deux = [a for a in tous if a.get("conso_theorique_retenue_l") is not None and a.get("variation_l") is not None]
     lib_meme = "Même périmètre : sites avec conso théorique ET variation de stock"
     if mu_type:          # P1-14 : une fin estimée ne mesure rien (conso = théorique), le site n'entre dans aucun ratio ni écart
-        deux, lib_meme = [a for a in deux if a.get("delta_l") is not None], "Même périmètre : sites dont l'écart est mesurable (relevé réel de fin)"
+        deux, lib_meme = [{**a, "conso_theorique_retenue_l": th(a)} for a in tous if th(a) is not None and a.get("variation_l") is not None
+                          and a.get("delta_l") is not None], "Même périmètre : sites dont l'écart est mesurable (relevé réel de fin)"
     meme = {"libelle": lib_meme, **bloc(deux)}
     if mu_type and deux:     # conso du mois hors régularisations d'un mois déjà envoyé, la même base que l'écart
         meme["variation_l"] = round(meme["conso_theorique_l"] - meme["delta_l"], 1)

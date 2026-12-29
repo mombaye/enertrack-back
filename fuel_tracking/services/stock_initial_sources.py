@@ -263,6 +263,37 @@ def panel_freshness(pairs) -> dict:
     return out
 
 
+def derniers_index(fenetres: dict) -> dict:
+    """{SITE: (d0, d1)} → {SITE: {"index_h", "jour", "index_dernier_ts"} ou {"motif"}} (C9.1) : dernier index compteur du panel GE reçu dans
+    ]d0 ; d1], pour un mois en cours ou un jour de fin sans mesure. Valeurs contradictoires le même jour : jour ignoré. Index recopié par une
+    carte muette : ramené au jour de sa dernière vraie mesure ; antérieure à d0, il ne dit rien de la période."""
+    from fuel_tracking.models import FuelSiteDailyFacts as F
+
+    if not fenetres:
+        return {}
+    lus: dict[str, dict] = {}
+    for sid, d, h in (F.objects.filter(site_id__in=list(fenetres), date__gt=min(a for a, _ in fenetres.values()),
+                                       date__lte=max(b for _, b in fenetres.values()), dg_total_running_h__isnull=False)
+                      .values_list("site_id", "date", "dg_total_running_h")):
+        a, b = fenetres[sid.upper()]
+        if a < d <= b:
+            lus.setdefault(sid.upper(), {}).setdefault(d, set()).add(round(float(h), 2))
+    der = {}
+    for s, js in lus.items():
+        surs = [d for d, v in js.items() if len(v) == 1]
+        if surs:
+            d = max(surs)
+            der[s] = (d, next(iter(js[d])))
+    frais = panel_freshness({(s, d) for s, (d, _) in der.items()})
+    out = {s: {"motif": f"aucun index du panel GE reçu après le {a:%d/%m/%Y}"} for s, (a, _b) in fenetres.items()}
+    for s, (d, h) in der.items():
+        x = frais.get((s, d)) or {}
+        jour = date.fromisoformat(x["index_dernier_ts"][:10]) if x.get("index_fige") else d
+        if jour > fenetres[s][0]:
+            out[s] = {"index_h": h, "jour": jour, "index_dernier_ts": x.get("index_dernier_ts")}
+    return out
+
+
 def _fetch_snowflake(pairs) -> tuple[dict, str | None]:
     """(site, jour) → {"niveau_l", "index_h"} lus dans NOTRE base : faits journaliers copiés depuis Snowflake par la synchro
     horaire (VW_FUEL_REPORT, GENSET_REPORT). Aucun appel Snowflake ici : réponse en quelques millisecondes.
@@ -1389,15 +1420,31 @@ def _file_line_context(ini: dict | None, fin: dict | None) -> dict | None:
     return None
 
 
-def mark_custom_period(rows: list[dict], d_from: date, d_to: date) -> None:
+def mark_custom_period(rows: list[dict], d_from: date, d_to: date, debut: date | None = None) -> None:
     """Période sans aucun bilan : chaque ligne reçoit les dates de relevé de la période personnalisée (veille de la date de
-    début → date de fin), utilisées par tout le tableau à la place de la ligne du fichier de clôture."""
-    d0, d1 = d_from - timedelta(days=1), d_to
+    début → date de fin), utilisées par tout le tableau à la place de la ligne du fichier de clôture. `debut` (C9) : date du stock de
+    départ d'une période d'analyse, pour que les heures de marche couvrent la même fenêtre ]D1 ; D2] que les stocks."""
+    d0, d1 = debut or d_from - timedelta(days=1), d_to
     for r in rows:
         if r["stock"].get("bilan_id"):
             continue
         r["periode_personnalisee"] = {"releve_initial": d0.isoformat(), "releve_final": d1.isoformat()}
         r["stock"]["date_initial"], r["stock"]["date_final"] = d0.isoformat(), d1.isoformat()
+
+
+def fenetre_des_chaines(rows: list[dict]) -> None:
+    """C8, C9 : une seule fenêtre pour les stocks, les heures et les puissances d'une ligne. Mois entier : du 1er au dernier jour. Autre
+    période : à partir du stock de départ, le soir de D1 (moteur unique) ; ses heures commencent donc le lendemain."""
+    from fuel_tracking.services.periode_chaines import ANALYSE, type_periode
+
+    for r in rows:
+        p = r.get("periode") or {}
+        a, b = _day(p.get("debut")), _day(p.get("fin"))
+        if a is None or b is None or r.get("boost") or r.get("fenetre_exacte"):
+            continue
+        d0 = a if type_periode(a, b)[0] == ANALYSE and a < b else a - timedelta(days=1)
+        r["periode_personnalisee"] = {"releve_initial": d0.isoformat(), "releve_final": b.isoformat()}
+        r.setdefault("stock", {}).update(date_initial=d0.isoformat(), date_final=b.isoformat())
 
 
 def _custom(r: dict) -> dict | None:
@@ -2033,6 +2080,11 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
     tol_formule = f"{formule} = {_l0(tol)}" if tol is not None else None
     alerte, alerte_motif, alerte_detail = target_alert(delta, est, t_m, month_label(m), var,
                                                        tol if tol is not None else SEUIL_ALERTE_MENSUELLE_L, formule)
+    from fuel_tracking.services import moteur_unique as MU
+
+    nm = MU.non_mesuree(r.get("moteur"))     # C10
+    if nm:
+        alerte, alerte_motif, alerte_detail = None, nm, nm
     # Typologie / Puissance facturées : onglet « Akt Inv. Senegal » du fichier Fuel & Grid Targets en vigueur pour le mois
     # (affichées même sans target : redevance 0, non calculable) ; aucun fichier ou site absent : n.d. avec la raison.
     if calc is None:
@@ -2051,7 +2103,7 @@ def target_analysis(r: dict, lines: dict, sf: dict | None, sf_err: str | None = 
             "mois_n_libelle": month_label(m), "estimation_mois_l": est, "delta_l": delta, "delta_motif": delta_motif,
             "seuil_alerte_l": tol, "tolerance_l": tol, "tolerance_formule": tol_formule, "seuil_code": s_code,
             "tolerance_motif": None if tol is not None else f"target n.d. ({motif})" if motif else "target n.d.",
-            "alerte": alerte, "alerte_motif": alerte_motif or delta_motif,
+            "alerte": alerte, "alerte_nd": MU.ND_NON_MESUREE if nm else None, "alerte_motif": alerte_motif or delta_motif,
             "alerte_detail": alerte_detail or (f"Calcul impossible : {delta_motif}." if delta_motif else None)}
 
 
@@ -2210,6 +2262,8 @@ def _fms_runtimes(rows, lines) -> dict:
     (nombre de jours renseignés conservé) ; aucun jour : n.d., jamais 0. Sur un site raccordé au réseau, ces heures couvrent
     réseau + GE : affichées, mais jamais retenues comme temps de marche GE."""
     from fuel_tracking.models import FuelSiteDailyFacts as F, FuelSiteInventory as INV
+    from django.db.models import Max
+
     from fuel_tracking.services.cph_engine import RUNTIME_MAX_H, SLOT_H, is_off_grid
 
     span = {}
@@ -2223,6 +2277,7 @@ def _fms_runtimes(rows, lines) -> dict:
         return {}
     grid = {s.upper(): g for s, g in INV.objects.filter(site_id__in=list(span)).values_list("site_id", "grid_supply")}
     lo, hi = min(a for a, _ in span.values()), max(b for _, b in span.values())
+    vus = F.objects.aggregate(d=Max("date"))["d"]
     acc = {s: {"dg_on": 0.0, "dg_on_jours": 0, "rect": 0.0, "rect_jours": 0, "rect_slots": 0, "ctrl": 0.0, "ctrl_jours": 0,
                "kwh": []} for s in span}
     for sid, d, dg_on, slots, active, dse, kwh in (
@@ -2251,6 +2306,7 @@ def _fms_runtimes(rows, lines) -> dict:
     for s, a in acc.items():
         off = is_off_grid(grid.get(s))
         out[s] = {"jours": (span[s][1] - span[s][0]).days, "_span": span[s],
+                  "jours_recus": max((min(span[s][1], vus or span[s][1]) - span[s][0]).days, 0),
                   "dg_on": round(a["dg_on"], 2) if a["dg_on_jours"] else None, "dg_on_jours": a["dg_on_jours"],
                   "rect": round(a["rect"], 2) if a["rect_jours"] else None, "rect_jours": a["rect_jours"],
                   "rect_dispo_pct": round(100 * a["rect_slots"] / (288 * (span[s][1] - span[s][0]).days), 1),
@@ -2494,6 +2550,8 @@ def _power_medians(rows, lines, kinds: dict, kva: dict) -> dict:
         if not ge_days:
             if en_marche:
                 ge_motif = f"{hors_plafond} jour(s) de marche au-delà de 105 % × kVA × 0,8 ({cap:.1f} kW) : écartés"
+            elif any((f["dg_on_runtime_h"] or 0) > 0 for f in fx.values()):
+                ge_motif = "GE en marche mais production (DG_PRODUCTION_KWH) non reçue sur la période"
             elif any(f["dg_on_runtime_h"] is not None for f in fx.values()):
                 ge_motif = "GE à l'arrêt sur la période (Day DG On = 0 h)"
             else:
@@ -2718,7 +2776,9 @@ def theoretical_conso(e: dict) -> dict:
     avec les kWh produits et les autres sources — correctif 2) → conso théorique 0 L, même si puissance / PRP / courbe sont
     n.d. (CPH × 0 h = 0 quel que soit le CPH) ; les étapes intermédiaires gardent leur valeur ou leur raison."""
     out = _theoretical_conso_cph(e)
-    if e.get("tm_retenu_h") == 0:
+    if e.get("tm_non_fiable"):
+        out["conso_theorique_l"], out["conso_theorique_motif"] = None, e.get("tm_non_fiable_motif")
+    elif e.get("tm_retenu_h") == 0:
         out["conso_theorique_l"] = 0.0
         out["conso_theorique_motif"] = "GE à l'arrêt sur la période (temps de marche retenu 0 h) : 0 L"
     out.update(_conso_ponderee(e, out))
@@ -2894,14 +2954,11 @@ def seuil_alerte(code: str | None) -> tuple[str, float, float]:
     return code, float(mini), float(pct) / 100
 
 
-SEUIL_TARGET_DEFAUT = "200_0"
-SEUILS_TARGET = {"200_0": "200 L fixe — consigne du fichier Output App Fuel",
-                 **{k: v.replace(" — règle du process", "").replace("de la conso théorique", "du target")
-                    for k, v in SEUILS_ALERTE.items()}}
-SEUIL_MENSUEL_DEFAUT = "200_0"
-SEUILS_MENSUELS = {"200_0": "200 L fixe — consigne du fichier Output App Fuel",
-                   **{k: v.replace(" — règle du process", "").replace("de la conso théorique", "de l'équivalent N-1")
-                      for k, v in SEUILS_ALERTE.items()}}
+# C10 (version 5 du 29/12/2026) : même seuil par défaut que la certification, max(50 L ; 5 %) ; les autres restent au choix
+SEUIL_TARGET_DEFAUT = SEUIL_MENSUEL_DEFAUT = "50_5"
+_seuils_sur = lambda base: {**{k: v.replace("de la conso théorique", base) for k, v in SEUILS_ALERTE.items()},  # noqa: E731
+                            "200_0": "200 L fixe — ancienne consigne du fichier Output App Fuel"}
+SEUILS_TARGET, SEUILS_MENSUELS = _seuils_sur("du target"), _seuils_sur("de l'équivalent N-1")
 
 
 def seuils_alerte_options(code: str | None) -> dict:
@@ -2947,8 +3004,13 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     nj = _interval_days(r)
     jmin, jmax = interval_bounds()
     mu = r.get("moteur")
+    theo_c = theo        # théorique qui sert à l'écart et au seuil
     if mu is not None:   # moteur unique (P1-11) : conso du bilan, jamais recalculée ici
-        cmp_ = f(mu.get("conso_comparee_l"))
+        from fuel_tracking.services.moteur_unique import theo_comparee
+
+        cmp_, theo_c = f(mu.get("conso_comparee_l")), f(theo_comparee(mu))
+        if e.get("tm_non_fiable"):       # C9.2 : 0 h lue alors que la cuve a baissé, aucun écart à lire
+            theo_c = None
         var, var_motif = f(mu.get("conso_l")), None if mu.get("conso_l") is not None else (mu.get("motif") or "conso non calculable")
     elif ini is None or fin is None:
         var, var_motif = None, " et ".join(m for m, v in (("stock initial retenu n.d.", ini), ("stock final retenu n.d.", fin)) if v is None)
@@ -2965,33 +3027,37 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
             - sum(f(rv.get(k)) or 0 for k in ("retrait_l", *RAV_PERTES_CALCUL)) - fin
         var, var_motif = round(var, 3), None
     seuil, mini, pct = seuil_alerte(seuil)
-    tol = round(max(mini, pct * abs(theo)), 3) if theo is not None else None
-    tol_formule = f"{_seuil_formule(mini, pct, theo)} = {_l0(tol)}" if tol is not None else None
+    tol = round(max(mini, pct * abs(theo_c)), 3) if theo_c is not None else None
+    tol_formule = f"{_seuil_formule(mini, pct, theo_c)} = {_l0(tol)}" if tol is not None else None
     alerte = alerte_motif = alerte_detail = None
-    if theo is None or var is None:
+    borne_est = bool(mu and mu.get("borne_estimee"))
+    if borne_est and var is not None:      # C8.4 : ni écart, ni verdict sur une borne estimée
+        delta, grand, motif = None, None, f"{BORNE_ESTIMEE_ND} : {mu.get('borne_estimee_motif') or 'aucun relevé réel de fin'}"
+        alerte_detail = f"Écart non mesurable, borne estimée ({mu.get('borne_estimee_motif') or 'aucun relevé réel de fin'}). Relevé réel à faire."
+    elif theo_c is None or var is None:
         delta, grand = None, None
         motif = " ; ".join(m for m in (theo_motif and f"Conso théorique : {theo_motif}", var_motif and f"Variation de stock : {var_motif}") if m)
     elif mu is not None and not mu.get("mesurable"):   # P1-14 : fin estimée → rien n'est mesuré
         delta, grand, motif = None, None, "écart non mesurable : " + (mu.get("motif") or "fin de période estimée")
     else:
         base = cmp_ if mu is not None and cmp_ is not None else var
-        delta = round(theo - base, 3)
+        delta = round(theo_c - base, 3)
         grand, motif = ("Oui" if abs(delta) > SEUIL_GRANDE_DIFFERENCE_L else "Non"), None
         ok = abs(delta) <= tol
         alerte = ALERTE_CONFORME if ok else ALERTE_ECART
-        alerte_motif = (f"écart {abs(delta):.0f} L {'≤' if ok else '>'} tolérance {tol:.0f} L ({_seuil_formule(mini, pct, theo)})"
+        alerte_motif = (f"écart {abs(delta):.0f} L {'≤' if ok else '>'} tolérance {tol:.0f} L ({_seuil_formule(mini, pct, theo_c)})"
                         + ("" if ok else " : à instruire (vol, stock terrain incorrect ou mouvement mal tracé)"))
         # Détail en langage clair (décision du 26/11/2026) : ce qui s'est passé, la tolérance, quoi vérifier
         tol_txt = f"tolérance {_l0(tol)}" + ("" if not pct or tol == mini else f" = {pct * 100:g} % de la conso théorique")
         if ok:
             alerte_detail = (f"Écart de {_l0(abs(delta))} entre le stock consommé ({_l0(base)}) et la conso théorique du GE "
-                             f"({_l0(theo)}) : dans la {tol_txt}. Rien à faire.")
+                             f"({_l0(theo_c)}) : dans la {tol_txt}. Rien à faire.")
         elif delta < 0:
-            alerte_detail = (f"Le stock a baissé de {_l0(base)} alors que le GE aurait dû consommer {_l0(theo)} : "
+            alerte_detail = (f"Le stock a baissé de {_l0(base)} alors que le GE aurait dû consommer {_l0(theo_c)} : "
                              f"{_l0(abs(delta))} de trop ({tol_txt}). À vérifier sur site : vol, stock relevé faux "
                              "ou mouvement mal saisi dans ENOC.")
         else:
-            alerte_detail = (f"Le stock a baissé de {_l0(base)} alors que le GE aurait dû consommer {_l0(theo)} : "
+            alerte_detail = (f"Le stock a baissé de {_l0(base)} alors que le GE aurait dû consommer {_l0(theo_c)} : "
                              f"{_l0(abs(delta))} de moins que prévu ({tol_txt}). À vérifier sur site : stock relevé faux, "
                              "mouvement mal saisi dans ENOC, ou site qui fonctionne anormalement.")
         if mu is not None and mu.get("type") in ("MOIS", "MOIS_MULTIPLES"):
@@ -3014,7 +3080,7 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     if non_cert and delta is not None:     # A2 : écart donné pour information, ni « dans le seuil » ni « hors seuil »
         alerte, alerte_motif = None, f"non certifiable : {non_cert}"
         alerte_detail = f"Écart de {_l0(abs(delta))} donné pour information : {non_cert}. À revoir quand un relevé réel ou la clôture du ticket sera là."
-    if var is not None and var < 0 and (mu is None or mu.get("mesurable")):
+    if var is not None and var < 0 and not borne_est and (mu is None or mu.get("mesurable")):
         alerte = ALERTE_VAR_NEGATIVE
         alerte_motif = f"variation de stock négative ({_l0(var)}) : stock ou mouvement à corriger avant comparaison"
         alerte_detail = (f"Le stock a augmenté de {_l0(abs(var))} de plus que les livraisons enregistrées : c'est impossible. "
@@ -3032,10 +3098,33 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
         cert = certifier(theo, var, jour=(r.get("periode") or {}).get("fin"))
     if mu is None and cert["statut"] == "NON_CALCULABLE" and (theo is None or var is None):
         cert["motif"] = motif or cert["motif"]
-    return {"conso_theorique_retenue_l": theo, "conso_theorique_motif": theo_motif, "variation_l": var, "variation_motif": var_motif,
+    return {**_mesure_affichee(mu, e, var, var_motif), "conso_theorique_retenue_l": theo, "conso_theorique_motif": theo_motif, "variation_l": var, "variation_motif": var_motif,
             "certification": cert, "non_certifiable": non_cert, "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": SEUIL_GRANDE_DIFFERENCE_L,
             "tolerance_l": tol, "tolerance_formule": tol_formule, "seuil_code": seuil, "alerte": alerte, "alerte_motif": alerte_motif or (motif if alerte is None else None),
             "alerte_detail": alerte_detail or (f"Calcul impossible : {motif}." if motif else None)}
+
+
+BORNE_ESTIMEE_ND = "n.d. — borne estimée"
+
+
+def _mesure_affichee(mu: dict | None, e: dict, var: float | None, var_motif: str | None) -> dict:
+    """C8.2, C8.3 : la conso déclarée (chaîne comptable), la variation mesurée entre deux relevés réels (chaîne terrain, à ses dates) et leur
+    écart, chacun sous son nom. Avant décembre 2026, une seule chaîne existe : la variation du tableau est la variation mesurée."""
+    if mu is None:
+        return {"conso_declaree_l": None, "variation_mesuree_l": var, "variation_mesuree_motif": var_motif}
+    m = mu.get("mesure") or {}
+    v, t = m.get("variation_l"), None if e.get("tm_non_fiable") else m.get("conso_theorique_l")
+    j = lambda x: f"{x[8:10]}/{x[5:7]}/{x[:4]}"  # noqa: E731
+    motif = None
+    if v is None:
+        motif = (f"{BORNE_ESTIMEE_ND} : {mu.get('borne_estimee_motif') or 'aucun relevé réel de fin'}" if mu.get("borne_estimee")
+                 else mu.get("motif") or "aucun bilan mesuré entre deux relevés réels")
+    note = None if v is None else (f"entre les relevés du {j(m['debut'])} et du {j(m['fin'])}" + (f", {m['bilans']} bilans" if m.get("bilans", 1) > 1 else "")
+                                   + (" ; livraison non confirmée" if m.get("non_confirmee") else ""))
+    return {"conso_declaree_l": var, "variation_mesuree_l": v, "variation_mesuree_motif": motif, "variation_mesuree_note": note,
+            "theorique_mesuree_l": t, "delta_mesure_l": None if v is None or t is None else round(t - v, 3),
+            "theorique_comparee_l": mu.get("theorique_comparee_l"), "conso_comparee_l": mu.get("conso_comparee_l"),
+            "taux_projection_l_j": mu.get("taux_projection_l_j"), "taux_projection_source": mu.get("taux_projection_source")}
 
 
 def _l0(v: float) -> str:
@@ -3206,6 +3295,12 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         "site_id", "zone", "site_type", "installed_site_type", "ordered_typology", "billing_typology")}
     zones = dict(Site.ZONE_CHOICES)
     grid = {sid.upper(): g for sid, g in INV.objects.filter(site_id__in=ids).values_list("site_id", "grid_supply")}
+    from fuel_tracking.services import moteur_unique as MU
+
+    # C9 (version 5 du 29/12/2026) : règles du temps de marche pour les périodes des chaînes de stock ; novembre 2026 et avant inchangés
+    v5 = MU.concerne(max((d for d in (_day((r.get("periode") or {}).get("fin")) for r in rows) if d), default=None))
+    if v5:
+        fenetre_des_chaines(rows)
     lines = _file_line_values(rows)
     pairs = row_pairs(rows, lines)
     guards, gerr = _guard_readings(pairs, fetch)
@@ -3223,6 +3318,14 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     counted = ravitaillement(rows)
     ravitaillement_closing(rows, lines)   # qtés volée / vidangée du fichier de clôture (affichage, hors calcul de variation)
     runtimes = _fms_runtimes(rows, lines)
+    fen = {}
+    if v5:
+        for r in rows:
+            a, b = file_dates(r, lines)
+            x = sf.get((r["site_id"], b)) or {}
+            if a and b and b > a and (x.get("index_h") is None or x.get("index_fige")):
+                fen[r["site_id"].upper()] = (a, b)
+    der_index = derniers_index(fen)
     rerr = _rect_report_fill(runtimes, fetch)   # correctif 3 : RECTIFIER_REPORT des sites hors réseau sans RECTIFIER_EFFICIENCY_STATUS
     _closing_ge = closing_genset_types(lines)   # type de GE lu sur la ligne du fichier de clôture du mois (2ᵉ source)
     _ge_now = __import__("fuel_tracking.services.ge_info", fromlist=["x"]).sites_info((r["site_id"] for r in rows), _closing_ge)
@@ -3375,6 +3478,9 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         gf = enoc_reading(guards.get((r["site_id"], df)), refuels.get((r["site_id"], df)),
                           gfiles.get((r["site_id"], df)) if app_m else None) if df else {}
         pf = sf.get((r["site_id"], df), {}) if df else {}
+        di = der_index.get(r["site_id"].upper()) or {}
+        if di.get("index_h") is not None:      # C9.1 : dernier index reçu avant la fin de la période, avec sa date
+            pf = {**pf, "index_h": di["index_h"], "index_dernier_ts": di["index_dernier_ts"], "index_fige": False, "index_fige_motif": None}
         # quantité de terrain : colonne du fichier (Output App Fuel « relevé de terrain », Closing « Qtité laissée à la date du relevé »)
         terrain_f = _f(line.get("stock_terrain_final_l") if line.get("stock_terrain_final_l") is not None
                        else (line.get("stock_final_l") if "stock_initial_l" in line else None))   # ancien contexte Closing
@@ -3400,6 +3506,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             "date": df.isoformat() if df else None, "terrain_l": terrain_f, "gardiennage_l": gf.get("litres"), "fms_l": pf.get("niveau_l"),
             "retenue_l": ret_f, "source": src_f, "compteur_terrain_h": cpt_terrain_f, "compteur_gardiennage_h": gf.get("compteur"),
             "compteur_fms_h": pf.get("index_h"), "compteur_retenu_h": cpt_f, "source_compteur": csrc_f,
+            "compteur_fms_date": (di["jour"] if di.get("jour") else df).isoformat() if df and pf.get("index_h") is not None else None,
+            "compteur_fms_report_j": (df - di["jour"]).days if df and di.get("jour") else 0 if pf.get("index_h") is not None else None,
             "compteur_fms_dernier_ts": pf.get("index_dernier_ts"), "compteur_fms_fige": pf.get("index_fige"),
             "compteur_fms_motif": pf.get("index_fige_motif"),
             "releve_enoc": _releve_detail(gf), "fms_ecarte_motif": ecart_f,
@@ -3438,6 +3546,19 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
                        tm_controleur_motif=f"index compteur panel GE final ({ff:g} h) inférieur à l'initial ({fi:g} h) : n.d.")
         else:
             _et.update(tm_controleur_h=round(ff - fi, 2), tm_controleur_jours=_et.get("tm_jours_periode"), tm_controleur_motif=None)
+        if di.get("motif") and ff is None and fi is not None:
+            _et.update(tm_index_fms_motif=di["motif"], tm_controleur_motif=di["motif"])
+        if v5:
+            a, b = file_dates(r, lines)
+            n_rec = rt.get("jours_recus")
+            _et.update(_regle_v5=True, tm_jours_recus=n_rec, tm_fenetre_debut=(a + timedelta(days=1)).isoformat() if a else None,
+                       tm_fenetre_fin=min(b, a + timedelta(days=n_rec)).isoformat() if a and b and n_rec else None)
+            if di.get("jour") and a:
+                _et["tm_index_fms_jours"] = (di["jour"] - a).days
+                if _et.get("tm_controleur_h") is not None:
+                    _et["tm_controleur_jours"] = _et["tm_index_fms_jours"]
+            elif _et.get("tm_index_fms_h") is not None:
+                _et["tm_index_fms_jours"] = _et.get("tm_jours_periode")
         # Temps de marche GE (relevé de terrain), décision du 04/12/2026 : les relevés d'index compteur faits SUR SITE passent avant
         # l'alarme day_dg_on. Fichier de clôture d'abord ; à défaut, relevé visuel du compteur saisi dans ENOC (gardien / refueling).
         h_t, m_t, src_t = terrain_runtime(
@@ -3461,6 +3582,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         e["load_ac_closing_w"] = _f(next((x.get("load_ac_closing_w") for x in (li, lf, _fx) if x.get("load_ac_closing_w") is not None), None))
         e.update(retained_runtime(e))
         e.pop("_kwh_jours", None)   # valeurs journalières de contrôle, hors API
+        e.pop("_regle_v5", None)
         e.update(theoretical_conso(e))
         e.update(retained_estimation(e))
         refuel_double_count(r, counted or {})   # niveau après refueling retenu : refueling aligné sur le relevé
@@ -3490,19 +3612,51 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
         r["estimation_stock"] = stock_estimate(r, lines)
     # P1-11 (28/12/2026) : période qui finit après novembre 2026 → un seul moteur ; l'ancienne règle ci-dessus ne sert plus qu'aux
     # colonnes d'information (compteurs, puissances). Stocks, flux, conso et certification viennent des chaînes de stock.
-    from fuel_tracking.services import moteur_unique as MU
-
     if MU.appliquer(rows, *MU.periode_des_lignes(rows)):
+        fuel_sensor_des_bornes(rows)
         for r in rows:
             if not r.get("moteur"):
                 continue
             pm = period_month(r)
             mk = pm.strftime("%Y-%m") if pm else None
+            ge_a_l_arret(r["estimation_theorique"])
             r["analyse_variation"] = stock_vs_theoretical(r, seuil)
             r["analyse_mensuelle"] = MU.analyse_mensuelle(r, monthly_analysis(r, lines, seuil=seuil_mensuel))
             r["analyse_target"] = target_analysis(r, lines, *tsf[mk], seuil=seuil_target)
             r["estimation_stock"] = MU.estimation_stock(r, stock_estimate(r, lines))
+        coherence_inventaire(rows)
     return err
+
+
+SANS_GE_FACTURES = ("SITE FACTURE SANS GE", "SITE HORS SCOPE ESCO")
+
+
+def coherence_inventaire(rows: list[dict]) -> None:
+    """A9 : « À vérifier » quand un site facturé sans GE, ou hors scope ESCO, a un GE dans la Base GE ou du carburant au 1er. Affichage seul."""
+    import unicodedata
+
+    from fuel_tracking.services.chaine_comptable import sites_base_ge
+
+    plat = lambda x: " ".join(unicodedata.normalize("NFD", str(x or "")).encode("ascii", "ignore").decode().upper().split())  # noqa: E731
+    try:
+        ge = sites_base_ge()
+    except Exception:  # noqa: BLE001 — Base GE illisible : colonne n.d., avec son motif
+        ge = None
+    for r in rows:
+        inv = r.setdefault("inventaire", {}) or {}
+        st, stock = inv.get("statut_facture_ge"), (r.get("estimation_stock") or {}).get("stock_debut_mois_l")
+        v = m = None
+        if not st:
+            m = "statut de facturation absent de la Base GE"
+        elif ge is None:
+            m = "Base GE illisible"
+        else:
+            faits = [x for x in ("GE présent dans la Base GE" if str(r.get("site_id") or "").upper() in ge else None,
+                                 f"stock au 1er de {_l0(stock)}" if (stock or 0) > 0 else None) if x] if plat(st) in SANS_GE_FACTURES else []
+            v = "À vérifier" if faits else "Cohérent"
+            m = f"{' et '.join(faits)}, alors que le statut est « {st} »" if faits else None
+        inv.update(coherence_inventaire=v, coherence_motif=m)
+        r["inventaire"] = inv
 
 
 # Visibilité de chaque source de temps de marche GE sur la période d'observation (décision du 26/11/2026) : seule une
@@ -3619,6 +3773,50 @@ def _kwh_ge(e: dict) -> float | None:
     return round(sum(days), 2) if days else None
 
 
+def _temps_v5(e: dict, out: dict, vis: dict, bad: dict, jours: float, redresseur: bool, retenu: bool) -> dict:
+    """C9.3 et C9.4 : fenêtre et plafond du temps de marche ; source avec réserve quand aucune n'est retenue. Une valeur avec réserve s'affiche,
+    mais ne sert jamais à projeter le stock."""
+    fmt = lambda h: f"{h:g}".replace(".", ",")  # noqa: E731
+    plafond = TM_JOUR_H * jours
+    r = {"tm_fenetre_h": plafond or None, "tm_retenu_reserve": False, "tm_retenu_reserve_motif": None, "tm_plafonne": False, "tm_alerte_plafond": None,
+         "tm_non_fiable": False, "tm_non_fiable_motif": None, "tm_rectifier_controle": None}
+    if e.get("tm_dg_on_h") is not None and e.get("tm_rectifier_h") is not None:
+        r["tm_rectifier_controle"] = (f"contrôle seulement : le redresseur a fonctionné {fmt(e['tm_rectifier_h'])} h, sur secteur comme sur GE ; "
+                                      f"day_dg_on : {fmt(e['tm_dg_on_h'])} h")
+    toutes = [(k, label, src, float(e[f"{k}_h"])) for k, label, src in TM_SOURCES
+              if e.get(f"{k}_h") is not None and (k != "tm_rectifier" or redresseur)]
+    trop = [x for x in toutes if plafond and x[3] > plafond + 1e-6]
+    if trop:
+        d = lambda s: f"{s[8:10]}/{s[5:7]}" if s else "?"  # noqa: E731
+        r["tm_alerte_plafond"] = (f"{trop[0][1]} : {fmt(trop[0][3])} h lues pour {fmt(plafond)} h possibles, du {d(e.get('tm_fenetre_debut'))} 0 h "
+                                  f"au {d(e.get('tm_fenetre_fin'))} 24 h")
+    if retenu or not toutes:
+        return r
+    possibles = [x for x in toutes if x not in trop]
+    if possibles:
+        k, label, src, h = max(possibles, key=lambda x: (not bad.get(x[0]), vis.get(x[0]) or 0, x[3]))
+        r.update(tm_retenu_h=h, tm_source=src, tm_retenu_reserve=True,
+                 tm_retenu_reserve_motif=bad.get(k) or f"{label} : vue sur {vis.get(k) or 0:g} % des jours reçus seulement, heures à confirmer")
+        if h == 0:
+            r.update(tm_non_fiable=True, tm_non_fiable_motif=f"temps de marche non fiable : {r['tm_retenu_reserve_motif']}")
+    else:
+        r.update(tm_retenu_h=plafond, tm_source=trop[0][2], tm_retenu_reserve=True, tm_plafonne=True,
+                 tm_retenu_reserve_motif=f"plafonné à la durée de la période : {r['tm_alerte_plafond']}")
+    return r
+
+
+P5_VALEURS = ("p5_ge_kw", "p5_ge_min_kw", "p5_ge_max_kw", "p5_ge_pct_bas", "p5_ge_pct_milieu", "p5_ge_pct_haut")
+
+
+def ge_a_l_arret(e: dict) -> None:
+    """C9.5 : GE à 0 h sur la période → aucune puissance « méthode 5 min » (elle vient de quelques mesures isolées), motif à la place."""
+    if e.get("tm_retenu_h") != 0 or e.get("p5_ge_kw") is None:
+        return
+    e["p5_ge_motif"] = f"GE à l'arrêt : 0 h de marche ({e.get('tm_source') or 'source n.d.'}) ; {e['p5_ge_kw']:g} kW lus par le panel, non retenus"
+    e["p5_ge_arret"] = True
+    e.update({k: None for k in P5_VALEURS if k in e})
+
+
 def retained_runtime(e: dict) -> dict:
     """Visibilité (%) de chaque source de temps de marche GE et temps de marche retenu.
       - Alarme day_dg_on FMS : jours renseignés (GENSET_REPORT) ÷ jours de la période ;
@@ -3632,15 +3830,19 @@ def retained_runtime(e: dict) -> dict:
     aussi (la suivante est retenue, la ligne porte « compteur à vérifier ») : énergie produite par le GE (correctif 2, compteur
     figé), plus de 24 h par jour de la période, compteur contrôleur dépassé au-delà de la tolérance par le relevé de terrain
     ou par les deux alarmes concordantes. Un 0 h confirmé par le relevé de terrain reste cohérent.
-    Si toutes les sources visibles sont incohérentes : n.d. (jamais un chiffre faux), raison au survol."""
-    jours = e.get("tm_jours_periode") or 0
+    Si toutes les sources visibles sont incohérentes : n.d. (jamais un chiffre faux), raison au survol.
+    C9 (à partir de décembre 2026) : visibilité comptée sur les jours reçus de Snowflake ; day_rectifier_on n'est qu'un contrôle dès que
+    day_dg_on existe ; aucune source retenue mais une existe : la mieux vue est donnée avec réserve, plafonnée à la durée de la période."""
+    v5 = bool(e.get("_regle_v5"))
+    jours = (e.get("tm_jours_recus") if v5 else None) or e.get("tm_jours_periode") or 0
+    redresseur = e.get("tm_rectifier_off_grid") is True and not (v5 and e.get("tm_dg_on_h") is not None)
     pct = lambda n: round(100 * n / jours, 1) if jours > 0 and n is not None else None  # noqa: E731
     vis = {
-        "tm_index_fms": 100.0 if e.get("tm_index_fms_h") is not None else None,
-        "tm_controleur": 100.0 if e.get("tm_controleur_h") is not None else None,
+        "tm_index_fms": (pct(e["tm_index_fms_jours"]) if v5 and e.get("tm_index_fms_jours") else 100.0) if e.get("tm_index_fms_h") is not None else None,
+        "tm_controleur": (pct(e["tm_controleur_jours"]) if v5 and e.get("tm_controleur_jours") else 100.0) if e.get("tm_controleur_h") is not None else None,
         "tm_terrain": 100.0 if e.get("tm_terrain_h") is not None else None,
         "tm_dg_on": pct(e.get("tm_dg_on_jours")) if e.get("tm_dg_on_h") is not None else None,
-        "tm_rectifier": (e.get("tm_rectifier_dispo_pct") if e.get("tm_rectifier_h") is not None else None),
+        "tm_rectifier": ((pct(e.get("tm_rectifier_jours")) if v5 else e.get("tm_rectifier_dispo_pct")) if e.get("tm_rectifier_h") is not None else None),
     }
     vis = {k: (min(float(v), 100.0) if v is not None else None) for k, v in vis.items()}
     ok = lambda k: vis[k] is not None and vis[k] > TM_VISIBILITE_MIN_PCT  # noqa: E731
@@ -3650,9 +3852,11 @@ def retained_runtime(e: dict) -> dict:
     kwh = _kwh_ge(e)
     # sources retenables : visibles, et redresseur seulement hors réseau (sinon heures réseau + GE)
     cands = [(k, label, src, float(e[f"{k}_h"])) for k, label, src in TM_SOURCES
-             if ok(k) and e.get(f"{k}_h") is not None and (k != "tm_rectifier" or e.get("tm_rectifier_off_grid") is True)]
+             if ok(k) and e.get(f"{k}_h") is not None and (k != "tm_rectifier" or redresseur)]
 
     h_of = {k: h for k, _, _, h in cands}
+    if e.get("tm_rectifier_off_grid") is True and ok("tm_rectifier"):
+        h_of["tm_rectifier"] = float(e["tm_rectifier_h"])     # contrôle du compteur contrôleur, même quand il ne peut pas être retenu
     terrain = h_of.get("tm_terrain")
     if terrain is not None and jours > 0 and terrain > TM_JOUR_H * jours + 1e-6:
         terrain = None   # relevé impossible : ne sert pas de référence aux autres sources
@@ -3707,11 +3911,15 @@ def retained_runtime(e: dict) -> dict:
             out[f"{k}_ecart_motif"] = None
     keep = [(h, src) for k, _, src, h in cands if not bad.get(k)]
     out["tm_retenu_h"], out["tm_source"] = keep[0] if keep else (None, None)
+    if v5:
+        out.update(_temps_v5(e, out, vis, bad, jours, redresseur, bool(keep)))
     flagged = [label for k, label, _, _ in cands if bad.get(k)]
     out["tm_compteur_a_verifier"] = bool(flagged)
     out["tm_compteur_motif"] = (None if not flagged else
                                 f"{', '.join(flagged)} écarté(s) : {bad[next(k for k, *_ in cands if bad.get(k))]}"
-                                + ("" if keep else " ; aucune autre source cohérente : temps de marche n.d."))
+                                + ("" if keep else " ; aucune autre source cohérente : temps de marche n.d." if not v5 else
+                                   f" ; aucune autre source cohérente : {out['tm_retenu_h']:g} h données avec réserve"
+                                   if out["tm_retenu_h"] is not None else " ; aucune autre source cohérente"))
     out["tm_kwh_ge"] = kwh
     out["tm_sources_ecartees"] = ecartees or None
     out.update(terrain_check(e, vis))
@@ -3847,7 +4055,9 @@ TOTAL_FIELDS = {
                              "tm_retenu_h",
                              "p_rect_kw", "p_ge_kw", "p_grid_kw", "p_load_dc_kw", "p_batt_kw", "p_retenue_kw", "p5_ge_kw", "tm_ge_status1_h",
                              "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l"),
-    "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l", "conso_boost_l"),
+    "stock_initial_terrain": ("terrain_l", "gardiennage_l", "fms_l", "retenue_l"),
+    "stock_final_terrain": ("terrain_l", "gardiennage_l", "fms_l", "retenue_l"),
+    "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l", "conso_boost_l", "conso_declaree_l", "variation_mesuree_l", "delta_mesure_l"),
     "analyse_mensuelle": ("conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l"),
     "analyse_target": ("target_l_j", "target_mois_l", "estimation_mois_l", "delta_l"),
     "estimation_stock": ("stock_debut_mois_l", "stock_fin_mois_l"),
@@ -3861,6 +4071,14 @@ TOTAL_OUI = {"estimation_theorique": {"tm_terrain_controle": ("En écart", "Coh�
                                    "alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)},
              "analyse_mensuelle": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)},
              "analyse_target": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)}}
+
+
+def fuel_sensor_des_bornes(rows: list[dict]) -> None:
+    """C7 : niveau du Fuel Sensor le jour de chaque borne terrain, pour information seulement (jamais retenu)."""
+    blocs = [(r["site_id"], _day(b["date"]), b) for r in rows for b in (r.get("stock_initial_terrain"), r.get("stock_final_terrain")) if b and b.get("date")]
+    pts = _snowflake_points({(s, d) for s, d, _ in blocs}) [0] if blocs else {}
+    for s, d, b in blocs:
+        b["fms_l"] = (pts.get((s, d)) or {}).get("niveau_l")
 
 
 def enriched_copy(rows: list[dict], seuil: str | None = None, seuil_target: str | None = None,

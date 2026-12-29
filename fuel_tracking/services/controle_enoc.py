@@ -277,7 +277,7 @@ def anomalies(mois: str, au: date | None = None) -> dict:
                     valeur=x.get("libelle_statut"))
         if x.get("hors_ge"):
             for y in x.get("mouvements") or []:
-                if (y["litres"] or 0) > 0:
+                if (y["litres"] or 0) > 0 and str(y["jour"])[:7] == mois and y["statut"] != "déclarée en novembre":
                     ajouter(HORS_GE, x["site_id"], f"{CC.MOTIF_HORS_GE} : hors conso déclarée, GE mobile ou classement à vérifier",
                             jour=date.fromisoformat(y["jour"]), ref=y["ref"], q=y["litres"], nature="Livraison" if y["nature"] == cs.LIVRAISON else "Ponction, ajout",
                             compte=False)

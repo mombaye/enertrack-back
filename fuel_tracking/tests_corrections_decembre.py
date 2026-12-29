@@ -1,7 +1,7 @@
 """Corrections demandées le 28/12/2026 pour la clôture de décembre (P1-1 à P1-15), en base : tickets ENOC réels, transition site par
 site, un seul moteur, contrôle ENOC, vols et écarts de novembre, envoi à la Finance. Les tests T31 à T39 du moteur pur et le jeu
 de données SIM sont dans tests_sim_cloture."""
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from io import BytesIO
 from unittest import mock
@@ -46,6 +46,27 @@ def ticket(ref, site, fam="TRUCK", valide=None, reel_le=None, approuve=None, ree
         tank_level_before_l=f(av), tank_level_after_l=f(ap), integration_status="INTEGRE" if integre else "NON_INTEGRABLE",
         integrated_quantity_l=f(reel) if integre else None, accounting_at=dt(reel_le) if integre else None, technician_name=tech,
         ponction_source_site_resolved=source, generator_hourmeter_after_h=f(h), business_classification="X", execution_state="TERMINEE")
+
+
+def heures_simulees():
+    """Heures × CPH de l'écran, à partir des litres par jour fixés pour le test (CPH de 1 L/h) : remplacements à démarrer."""
+    def hcph(fenetres):
+        out = {}
+        for s, (a, b) in fenetres.items():
+            n = (b - a).days + 1
+            vals = [v for j, v in (CC._th({s}, a, b).get(s) or {}).items() if a <= j <= b and v is not None]
+            if n > 0:
+                x = round(sum(vals), 6) if vals else None
+                out[s] = {"litres": x, "heures": x, "source": "FMS" if vals else None, "cph_l_h": 1.0, "jours": n, "jours_vus": len(vals),
+                          "du": a.isoformat(), "au": b.isoformat(), "motif": None if vals else "temps de marche n.d.",
+                          "reserve": "heures vues moins de la moitié du temps" if vals and 2 * len(vals) <= n else None, "alerte": None, "arret_confirme": False}
+        return out
+
+    def mois(a, m, sites, au):
+        return hcph({s: (D(a, m, 1), min(cs.dernier_jour(a, m), au - timedelta(days=1))) for s in sites})
+
+    return (mock.patch.object(CC, "dernier_jour_recu", return_value=D(2027, 12, 31)), mock.patch.object(CC, "theorique_hcph", side_effect=hcph),
+            mock.patch.object(CC, "theorique_mois", side_effect=mois))
 
 
 class Base(TestCase):
@@ -163,6 +184,9 @@ class MoteurUniqueTests(Base):
 
     def test_t15_meme_variation_partout_et_t37(self):
         self.prep()
+        for p in heures_simulees():
+            p.start()
+            self.addCleanup(p.stop)
         d1, d2 = D(2026, 12, 1), D(2026, 12, 9)
         with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
             rows = self.lignes(d1, d2)
@@ -179,10 +203,12 @@ class MoteurUniqueTests(Base):
         self.assertNotIn("nb_jours", kp)
         x = {r["site_id"]: r["analyse_variation"] for r in rows}
         self.assertEqual((x["SIM_02"]["variation_l"], x["SIM_02"]["delta_l"]), (100, None))     # T37 : estimée, non mesurable
-        self.assertIn("non mesurable", x["SIM_02"]["motif"])
+        self.assertIn("n.d. — borne estimée", x["SIM_02"]["motif"])                            # C8.4
+        self.assertIn("non mesurable", x["SIM_02"]["alerte_detail"])
         self.assertIn("absent de la clôture", x["SIM_03"]["variation_motif"])
         self.assertIsNone(v["certification"]["certifies"])                                    # analyse : jamais certifiée
-        self.assertEqual((v["perimetre"]["sites"], v["perimetre"]["calcules"], v["perimetre"]["exclus"][0]["sites"]), (3, 2, 1))
+        # A1 (version 5) : SIM_03, absent de la clôture, est hors de la chaîne comptable : dit à part
+        self.assertEqual((v["perimetre"]["sites"], v["perimetre"]["calcules"], v["perimetre"]["exclus"], v["perimetre"]["hors_chaine"]["sites"]), (2, 2, [], 1))
         self.assertEqual({g["cle"]: g["sites"] for g in an["groupes"]}, {"certifies": 1 if abs(220 - 160) <= 50 else 0, "alerte": 1, "sans_theorique": 1,
                                                                         "non_calculables": 1})
         # chaque site qui a une borne de départ a sa variation (01/12 → 09/12)
@@ -488,7 +514,8 @@ class TheoriqueEcranTests(TestCase):
         self.assertIn("CPH", x["SIM_01"]["conso_theorique_methode"])
         self.assertEqual(x["SIM_02"]["statut_stock"], cs.NON_CALCULABLE)
         v = MU.calcul(D(2026, 12, 1), D(2026, 12, 20), D(2026, 12, 28))["sites"]         # pas de boucle écran ↔ moteur
-        self.assertAlmostEqual(v["SIM_01"]["conso_theorique_l"], 114.0, delta=0.5)       # du stock du 01/12 au 20/12 : 19 jours
+        self.assertAlmostEqual(v["SIM_01"]["conso_theorique_l"], 108.0, delta=0.5)       # C8 : 18 jours d'heures × CPH entre le 01/12 et le 20/12
+        self.assertAlmostEqual(v["SIM_01"]["theorique_comparee_l"], 114.0, delta=0.5)    # ramenée aux 19 jours, comme la conso
         self.assertTrue(v["SIM_01"]["conso_estimee"])
 
     def test_jour_par_jour_prioritaire(self):
@@ -557,7 +584,8 @@ class TheoriqueEcranTests(TestCase):
         with mock.patch.object(G, "sites_info", side_effect=lambda ids, c=None: {str(s).upper(): dict(ge) if str(s).upper() == "AVEC_CPH" else {} for s in ids}):
             x = {y["site_id"]: y for y in CC.calculer_mois("2026-12", au=D(2026, 12, 28))["lignes"]}
             v = MU.calcul(D(2026, 12, 1), D(2026, 12, 20), D(2026, 12, 28))["sites"]
-        self.assertEqual((x["ARRET"]["conso_theorique_mois_l"], x["ARRET"]["stock_fin_l"]), (0, 500))          # vraiment à l'arrêt : 0 L
+        self.assertEqual((x["ARRET"]["conso_theorique_mois_l"], x["ARRET"]["stock_fin_l"]), (0, None))         # 0 h lue, mais 500 L en cuve : relevé à faire
+        self.assertTrue(x["ARRET"]["releve_a_faire"])
         self.assertGreater(x["AVEC_CPH"]["conso_theorique_mois_l"], 0)                                          # CPH connu : calculé
         r = x["REPRIS"]
         self.assertEqual((r["statut_stock"], r["conso_theorique_mois_l"], r["conso_declaree_l"], r["stock_fin_l"]), (cs.NON_CALCULABLE, None, None, None))
@@ -680,11 +708,10 @@ class TheoriqueEcranTests(TestCase):
 
         self.heures("CONFIRME", 0, 5)
         self.heures("PETIT", 0, 5)          # à 0 L aussi, mais pas de conso en novembre : contrôlé quand même
-        dec = (2026, 12)
         c = Command(stdout=io.StringIO())
         c.n = {"OK": 0, "KO": 0, "INFO": 0}
         with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)), \
-                mock.patch.object(CC, "_theo_ecran", return_value={"CONFIRME": {dec: CC.ArretConfirme(0)}, "PETIT": {dec: 0.0}}):
+                mock.patch.object(CC, "theorique_mois", return_value={"CONFIRME": {"litres": 0, "arret_confirme": True}, "PETIT": {"litres": 0, "arret_confirme": False}}):
             c.ge_arret({"mois": "2026-12"}, ["CONFIRME"], {"CONFIRME": 100.0}, {s: {"conso_theorique_mois_l": 0} for s in ("CONFIRME", "PETIT")})
         t = c.stdout.getvalue()
         self.assertEqual(c.n, {"OK": 0, "KO": 1, "INFO": 1})
