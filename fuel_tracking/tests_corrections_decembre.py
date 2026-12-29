@@ -398,7 +398,19 @@ class EnvoiTests(TestCase):
             r = c.get("/api/fuel-tracking/consommations/periodes/").json()
         self.assertEqual([(x["debut"], x["fin"]) for x in r["periodes"] if x["en_cours"]], [("2026-12-01", "2026-12-31")])
         self.assertEqual(r["periodes"][0]["debut"], "2026-12-01")
-        self.assertEqual(r["defaut"]["debut"], "2026-11-01")        # l'ouverture de la page ne change pas
+        self.assertEqual(r["defaut"], {"debut": "2026-12-01", "fin": "2026-12-31"})        # 29/12/2026 : les pages s'ouvrent sur le mois en cours
+
+    def test_ouverture_sur_le_mois_precedent_si_le_mois_en_cours_n_est_pas_calculable(self):
+        from fuel_tracking.views_comparison import _period, periode_defaut
+
+        nov, dec = (D(2026, 11, 1), D(2026, 11, 30)), (D(2026, 12, 1), D(2026, 12, 31))
+        self.assertEqual(periode_defaut(D(2026, 12, 28)), nov)          # chaîne pas encore démarrée
+        demarrage()
+        self.assertEqual(periode_defaut(D(2026, 12, 28)), dec)
+        self.assertEqual(periode_defaut(D(2027, 1, 2)), dec)            # décembre pas encore envoyé à la Finance : janvier non calculable
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 28)):
+            self.assertEqual(_period({}), (*dec, True))
+            self.assertEqual(_period({"date_debut": "2026-11-01", "date_fin": "2026-11-30"}), (*nov, False))      # un mois choisi reste choisi
 
 
 class CommandesTests(Base):

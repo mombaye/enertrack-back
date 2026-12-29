@@ -31,7 +31,7 @@ def _period(p):
         if (d_to - d_from).days + 1 > E.MAX_PERIOD_DAYS_CONSO:   # 23/12/2026 : simulation sur toute période, 12 mois au plus
             raise ValueError(f"Période limitée à {E.MAX_PERIOD_DAYS_CONSO} jours.")
         return d_from, d_to, False
-    dflt = previous_month_period()   # mois N-1 (16/12/2026)
+    dflt = periode_defaut()   # mois en cours (29/12/2026)
     if dflt is None:
         return None, None, True
     return dflt[0], dflt[1], True
@@ -133,11 +133,22 @@ def mois_en_cours(auj):
     return (auj.replace(day=1), dernier_jour(auj.year, auj.month)) if CC.mois_calculable(f"{auj:%Y-%m}")[0] else None
 
 
+def periode_defaut(auj=None):
+    """Période d'ouverture des pages Fuel (demande du 29/12/2026, remplace le mois N-1 du 16/12) : le mois en cours. Tant qu'il ne peut pas être
+    calculé (mois précédent pas encore envoyé à la Finance), le mois précédent, plutôt qu'une page vide."""
+    auj = auj or timezone.localdate()
+    try:
+        cur = mois_en_cours(auj)
+    except Exception:  # noqa: BLE001 — chaîne absente : mois précédent, comme avant
+        cur = None
+    return cur or previous_month_period(auj)
+
+
 class ConsommationsPeriodesView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        dflt = previous_month_period()   # mois N-1 (16/12/2026)
+        dflt = periode_defaut()   # mois en cours (29/12/2026)
         periodes = available_periods(50)
         # P1-7 : les mois de la chaîne comptable sont toujours proposés en mois entier, même sans ancien bilan ; le mois en cours
         # l'est aussi (28/12/2026), marqué « en_cours » (stock de fin projeté), dès que la chaîne peut le calculer
@@ -259,7 +270,7 @@ def warm_cache(months: int = 2) -> list[dict]:
     from fuel_tracking.services import stock_initial_sources as S
 
     periods = []
-    dflt = previous_month_period()   # mois N-1 (16/12/2026)
+    dflt = periode_defaut()   # mois en cours (29/12/2026)
     if dflt:
         periods.append((dflt[0], dflt[1]))
     first = timezone.localdate().replace(day=1)

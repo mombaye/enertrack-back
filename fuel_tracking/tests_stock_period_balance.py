@@ -954,7 +954,7 @@ class ConsoComparisonTests(BalanceBase):
             j = c.get("/api/fuel-tracking/consommations/").json()
             from fuel_tracking.services.period_utils import previous_month_period
 
-            # sans période : mois calendaire N-1 (décision du 16/12/2026), plus la dernière période calculée
+            # sans période, chaîne comptable non démarrée : mois calendaire N-1, plus la dernière période calculée
             self.assertEqual((j["periode"]["debut"], j["periode"]["par_defaut"]), (previous_month_period()[0].isoformat(), True))
             for kind in ("controle_complet", "anomalies_fuel", "priorites_donnees", "rapport_imports"):
                 resp = c.get(f"/api/fuel-tracking/consommations/export/{kind}/", {"date_debut": d1, "date_fin": d2})

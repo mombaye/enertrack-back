@@ -88,8 +88,8 @@ def available_periods(limit: int = 60) -> list[dict]:
 
 
 def previous_month_period(today: date | None = None) -> tuple[date, date]:
-    """Période par défaut de Suivis Consommations (décision du 16/12/2026) : le mois calendaire N-1 du mois en cours, du 1er au
-    dernier jour (le 16/12/2026 → novembre 2026), même si une période plus ancienne a plus de sites calculables."""
+    """Le mois calendaire N-1 du mois en cours, du 1er au dernier jour (le 16/12/2026 → novembre 2026), même si une période plus ancienne a
+    plus de sites calculables. Période d'ouverture des pages Fuel quand le mois en cours ne peut pas être calculé (`periode_defaut`)."""
     today = today or timezone.localdate()
     fin = today.replace(day=1) - timedelta(days=1)
     return fin.replace(day=1), fin

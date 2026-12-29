@@ -33,8 +33,9 @@ class TargetImportTests(TmpRootMixin, BalanceBase):
         self.assertIsNone(t.confirmed_year)
 
     def test_reimport_same_file_never_duplicates_and_bad_rows_are_rejected(self):
-        P.process_bytes(target_file(), "a.xlsx", "TARGET_FUEL", origin="UPLOAD")
-        again = P.process_bytes(target_file(), "a.xlsx", "TARGET_FUEL", origin="UPLOAD")
+        fichier = target_file()   # le même fichier deux fois : refabriqué, il contiendrait une autre heure (à la seconde) et ne serait plus identique
+        P.process_bytes(fichier, "a.xlsx", "TARGET_FUEL", origin="UPLOAD")
+        again = P.process_bytes(fichier, "a.xlsx", "TARGET_FUEL", origin="UPLOAD")
         self.assertEqual(again.status, FuelImportBatch.Status.REJECTED)
         self.assertEqual(FuelSiteTarget.objects.count(), 2)
         rows = [["DKR_0001", "A", "DKR", "GE", None, 0, 0], ["DKR_0002", "B", "DKR", "GE", -5, 0, 0], ["DKR_0001", "A bis", "DKR", "GE", 900, 0, 0], ["ZZZ_9", "X", "DKR", "GE", 100, 0, 0]]
