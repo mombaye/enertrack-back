@@ -8,7 +8,7 @@ from rest_framework.test import APIClient
 
 from core.models import GridTargetRule, Site
 from estimation.models import EstimationBatch, EstimationResult
-from estimation.services.cibles import cibles
+from estimation.services.cibles import cibles, sources_lot
 from estimation.tasks import estimer_site, preparer_batch
 from estimation.tests import JUILLET, Base
 from financial.models import FinancialEvaluation, FinancialFeeRule, SiteMonthlyLoad
@@ -71,6 +71,17 @@ class CiblesTests(Base):
             estimer_site(r)
         self.assertEqual((r.source_utilisee, r.conso_estimee_kwh, r.target_conso_kwh), ("NC", None, D("930")))
         self.assertEqual(r.diagnostic["cible"]["origine"], "DERNIER_CONNU")
+
+    def test_lot_d_avant_la_v1_complete_par_les_compteurs_relus(self):
+        """Janvier à juin 2026 : seule la source utilisée était enregistrée (ACM 0 en janvier, Grid 1 en mars)."""
+        b = EstimationBatch.objects.create(year=2026, month=3, status="DONE")
+        def v12(grid, acm, facture):
+            return {"v12": {"compteurs": {"grid": {"mesure": grid}, "acm": {"mesure": acm}}, "facture": facture}}
+        for i, (x, d) in enumerate([({"acm_disponible": True}, v12(900.5, None, {"nb": 3})), ({"grid_disponible": True}, v12(None, 800, None)),
+                                    ({}, v12(0, None, {"nb": 1})), ({}, {}), ({}, {"v12": None})]):
+            EstimationResult.objects.create(batch=b, site=Site.objects.create(site_id=f"DKR_9{i}", name="x"), source_utilisee="NC", diagnostic=d, **x)
+        d = sources_lot(b)
+        self.assertEqual([d[k]["donnees"] for k in ("acm", "grid", "historique", "theorique")], [2, 3, 2, None])
 
     def test_estimation_et_cartes(self):
         GridTargetRule.objects.create(configuration="T2", site_type="OUTDOOR", load_band="", target_kwh_per_day=D("999"))   # ancienne grille : plus lue

@@ -1,4 +1,4 @@
-# Estimation GRID : nouveau calcul (v1.2), à côté du calcul en vigueur
+# Estimation GRID : nouveau calcul (v1.2.1), à côté du calcul en vigueur
 
 Ajouté le 30/12/2026, **pour comparaison seulement**. La consommation retenue, le montant, le score et la validation de la
 provision restent ceux de l'algorithme v1.1.1. La bascule attend l'accord de l'Energy Desk.
@@ -10,22 +10,38 @@ provision restent ceux de l'algorithme v1.1.1. La bascule attend l'accord de l'E
 | M2 | compteurs Grid et AC réguliers face aux factures, et d'accord à 10 % | moyenne des deux |
 | M1 | un seul compteur régulier (ou deux en désaccord : le plus régulier) | mesure × rapport du site |
 | MF | compteur moins régulier (±10 %), à 15 % au plus de la dernière facture | moyenne compteur / facture |
-| F | pas de compteur utilisable | dernière facture, ramenée aux jours du mois |
+| F | pas de compteur utilisable | dernière facture, ramenée aux jours du mois ; moyenne des 3 dernières en cas de rattrapage |
 | — | aucune facture passée | n.d. |
 
 Rapport du site = médiane de facture ÷ mesure sur les 3 dernières périodes (20 jours de mesure au moins) ; régulier = 2 périodes au
 moins, chaque rapport à ±5 % de la médiane. Une mesure corrigée hors de 0,5 à 2 fois la dernière facture est écartée. Un index du
 compteur AC revenu en arrière dans le mois écarte ce compteur. Paramètres `V12_*`, modifiables par `GridParameter`.
 
+**Rattrapage** (`V12_RATTRAPAGE`, 10 %) : les deux dernières factures s'écartent de la précédente en sens opposés. Vu en décembre 2025
+et janvier 2026 sur environ 700 sites (+17 % puis −25 %, compteur AC inchangé).
+
 La **justesse attendue** est la part des sites de même situation tombés à ±10 % de leur facture (août à octobre 2026).
 
 ## Résultat mesuré (sites à ±10 % de la facture Senelec)
 
-| Mois | Calcul en vigueur | Nouveau calcul |
+Sortie de prod du 30/12/2026, factures certifiées, version 1.2 (avant la règle de rattrapage). De janvier à juin, le calcul en vigueur est
+celui d'avant l'algorithme v1.
+
+| Mois 2026 | Calcul en vigueur | Nouveau calcul |
 |---|---|---|
-| Août 2026 | 73 % | 82 % |
-| Septembre 2026 | 75 % | 82 % |
-| Octobre 2026 | 79 % | 87 % |
+| Janvier | 42 % | 48 % |
+| Février | 76 % | 58 % |
+| Mars | 65 % | 84 % |
+| Avril | 66 % | 89 % |
+| Mai | 67 % | 89 % |
+| Juin | 62 % | 90 % |
+| Juillet | 86 % | 91 % |
+| Août | 84 % | 90 % |
+| Septembre | 84 % | 89 % |
+| Octobre | 83 % | 90 % |
+
+Règle de rattrapage, rejeu local sur toutes les factures (janvier 2025 à février 2026) : février 2026 53 → 79 %, les autres mois
+entre −1,1 et +1,6 point ; octobre 2026 87,1 → 86,8 %.
 
 ## Sources Snowflake (lecture seule)
 
@@ -42,6 +58,8 @@ La **justesse attendue** est la part des sites de même situation tombés à ±1
   Ce dernier cas est montré et signalé, mais ne sert pas à estimer tant que la règle n'est pas validée.
 - `GET /api/estimation/batches/{id}/sources/` donne, par source, les sites qui ont la donnée et les sites estimés avec. La cible y est
   relue dans le catalogue : elle est donc juste aussi pour les lots calculés avant la correction.
+- Lots d'avant l'algorithme v1 (janvier à juin 2026) : seule la source utilisée était enregistrée. Les compteurs et la facture relus par
+  `comparer_nouveau_calcul --enregistrer` complètent leurs comptes ; le calcul théorique, jamais fait, reste « n.d. ».
 
 ## Où le voir
 

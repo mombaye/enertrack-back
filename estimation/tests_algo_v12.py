@@ -50,6 +50,20 @@ class RegleTests(SimpleTestCase):
         s = calc(mesure=2200, pm=[(3000, 2000), (3000, 3000), (3000, 1500)], fac=(3100, 3000, 3000))
         self.assertEqual((s["etape"], round(s["kwh"], 6), s["score"]), ("F", D("3100"), 81))     # la dernière, pas la moyenne
 
+    def test_rattrapage_entre_deux_factures_moyenne_des_trois(self):
+        """Décembre 2025 facturé trop haut, janvier trop bas : février ne reprend pas janvier."""
+        s = calc(fac=(2250, 3510, 3000))                                               # −25 % puis +17 %
+        self.assertEqual((s["etape"], round(s["kwh"], 6), s["facture"]["rattrapage"]), ("F", D("2920"), True))
+        self.assertEqual(round(s["facture"]["kwh"], 6), D("2250"))                     # la dernière facture reste montrée
+        self.assertEqual(round(calc(fac=(3600, 2400, 3000))["kwh"], 6), D("3000"))     # sens inverse
+        for fac, attendu in (((2400, 2500, 3000), 2400), ((2400, 3000, 3000), 2400), ((2750, 3400, 3000), 2750), ((2250, 3510), 2250)):
+            s = calc(fac=fac)                                                          # vraie baisse, un seul écart, ≤ 10 %, 2 factures
+            self.assertEqual((round(s["kwh"], 6), s["facture"]["rattrapage"], s["facture"]["moyenne"]), (D(attendu), False, None))
+
+    def test_rattrapage_sans_effet_si_un_compteur_est_stable(self):
+        s = calc(mesure=2200, pm=self.STABLE, fac=(2250, 3510, 3000))
+        self.assertEqual((s["etape"], s["kwh"]), ("M1", D("3300")))
+
     def test_compteur_moyennement_stable_et_proche_de_la_facture(self):
         s = calc(mesure=2100, pm=[(3000, 2000), (3240, 2000), (2790, 2000)])           # rapports à ±8 %
         self.assertEqual((s["etape"], s["score"], s["kwh"]), ("MF", 83, D("3075")))    # (3 150 + 3 000) / 2

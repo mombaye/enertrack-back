@@ -100,6 +100,8 @@ def sources_lot(batch) -> dict:
     """
     Pour chaque source : sites du périmètre qui ont la donnée, et sites estimés avec. La cible est relue dans le catalogue, donc
     exacte aussi pour les lots calculés avant la correction ; les autres comptes viennent des résultats enregistrés.
+    Les lots d'avant l'algorithme v1 (janvier à juin 2026) n'ont gardé que la source utilisée : les compteurs et la facture relus par
+    comparer_nouveau_calcul complètent leurs comptes, et le théorique, jamais calculé, vaut None (« n.d. »), pas 0.
     """
     from django.db.models import Count, Q
 
@@ -107,8 +109,10 @@ def sources_lot(batch) -> dict:
 
     perimetre = batch.results.exclude(source_utilisee="HORS_SCOPE").exclude(etape="0")
     oui = lambda **k: Count("id", filter=Q(**k))  # noqa: E731
+    relu = lambda champ, cle: Count("id", filter=Q(**{champ: True}) | Q(**{f"diagnostic__v12__{cle}__gte": 0}))  # noqa: E731
     n = perimetre.aggregate(
-        sites=Count("id"), acm=oui(acm_disponible=True), grid=oui(grid_disponible=True), histo=oui(histo_disponible=True),
+        sites=Count("id"), acm=relu("acm_disponible", "compteurs__acm__mesure"), grid=relu("grid_disponible", "compteurs__grid__mesure"),
+        histo=relu("histo_disponible", "facture__nb"), avec_etape=oui(etape__isnull=False),
         theorique=Count("id", filter=Q(theorique_conso_kwh__gt=0) & ~Q(load_source="TARGET")), acm_utilise=oui(source_utilisee="ACM"), acm_confirme=oui(etape="3"),
         acm_theorique=oui(etape="4", load_source="ACM"), grid_utilise=oui(source_utilisee="GRID"),
         histo_utilise=oui(source_utilisee="HISTO"), theorique_utilise=oui(source_utilisee="THEORIQUE"),
@@ -119,7 +123,7 @@ def sources_lot(batch) -> dict:
         "acm": {"donnees": n["acm"], "utilises": n["acm_utilise"], "confirme": n["acm_confirme"], "theorique": n["acm_theorique"]},
         "grid": {"donnees": n["grid"], "utilises": n["grid_utilise"]},
         "historique": {"donnees": n["histo"], "utilises": n["histo_utilise"]},
-        "theorique": {"donnees": n["theorique"], "utilises": n["theorique_utilise"]},
+        "theorique": {"donnees": n["theorique"] if n["avec_etape"] or not n["sites"] else None, "utilises": n["theorique_utilise"]},
         "cible": {"donnees": sum(c["kwh"] is not None for c in lues), "utilises": n["cible_utilise"],
                   "origines": dict(Counter(c["origine"] for c in lues if c["kwh"] is not None)),
                   "motifs": dict(Counter(c["motif"] for c in lues if c["motif"]))},

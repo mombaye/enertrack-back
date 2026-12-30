@@ -62,7 +62,8 @@ def en_json(s: dict, montant=None, acm_reculs=None) -> dict:
                             "corrigee": _f(c["corrigee"])} for nom, c in s["compteurs"].items()},
         "acm_reculs": acm_reculs,
         "facture": None if fac is None else {"kwh": _f(fac["kwh"]), "numero": fac["numero"], "fin": str(fac["fin"]) if fac["fin"] else None,
-                                             "nb": fac["nb"], "ecart": _f(fac["ecart"], 4), "recente": fac["recente"]},
+                                             "nb": fac["nb"], "ecart": _f(fac["ecart"], 4), "recente": fac["recente"],
+                                             "rattrapage": fac["rattrapage"], "moyenne": _f(fac["moyenne"])},
     }
 
 
