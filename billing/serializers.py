@@ -44,6 +44,9 @@ class ImportBatchSerializer(serializers.ModelSerializer):
 class MonthlySynthesisSerializer(serializers.ModelSerializer):
     site_id   = serializers.CharField(source="source.site.site_id", read_only=True)
     site_name = serializers.CharField(source="source.site.name",    read_only=True)
+    # Pour expliquer la part d'un mois : la facture entière et son statut (seules les payées et impayées sont comptées)
+    conso_facture  = serializers.DecimalField(source="source.conso_facturee", max_digits=None, decimal_places=3, read_only=True)
+    payment_status = serializers.CharField(source="source.payment_status", read_only=True)
 
     class Meta:
         model  = MonthlySynthesis

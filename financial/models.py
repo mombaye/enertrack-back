@@ -256,8 +256,8 @@ class FinancialEvaluation(models.Model):
 
 class FinancialConsoMonthly(models.Model):
     """
-    Conso FMS/ACM/Solaire mensuelle synchronisée depuis Snowflake (GRID_REPORT,
-    AC_METER) et SQL Server (fact_solar_mth) — cf. sync_financial_conso.
+    Conso FMS/ACM/Solaire et état du réseau, par mois, synchronisés depuis Snowflake
+    (GRID_REPORT, AC_METER, table solaire) — cf. sync_financial_conso.
 
     Remplace les appels live à Snowflake/SQL Server faits auparavant à chaque
     requête HTTP (financial/services/conso_service.py) : le site web ne lit
@@ -280,6 +280,13 @@ class FinancialConsoMonthly(models.Model):
 
     solar_kwh      = models.DecimalField(**DEC)
     unavail_hours  = models.DecimalField(**DEC)
+
+    # Réseau électrique (30/12/2026, GRID_REPORT). Ne comptent que les jours mesurés : un 0 h de disponibilité quand le compteur est
+    # muet, ou alors que le site a consommé, est une mesure absente et non une panne. Moins de 3 jours mesurés : valeurs vides (n.d.).
+    grid_jours_mesures = models.PositiveSmallIntegerField(null=True, blank=True)
+    grid_dispo_h_jour  = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    grid_coupures      = models.PositiveIntegerField(null=True, blank=True)
+    grid_coupures_min  = models.PositiveIntegerField(null=True, blank=True)
 
     synced_at  = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

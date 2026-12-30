@@ -34,6 +34,10 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
+# État du réseau stocké dans FinancialConsoMonthly (affiché dans Conso & estimation)
+CHAMPS_RESEAU = ("grid_jours_mesures", "grid_dispo_h_jour", "grid_coupures", "grid_coupures_min")
+COMPTEUR_MUET_H = 23   # heures sans mesure AC dans la journée à partir desquelles le jour est considéré comme non mesuré
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DATA CLASSES
@@ -151,6 +155,7 @@ class FinancialConsoService:
                 "fms_acm_kwh":   Decimal|None,
                 "solar_kwh":     float|None,
                 "unavail_hours": float|None,
+                "grid_jours_mesures", "grid_dispo_h_jour", "grid_coupures", "grid_coupures_min": état du réseau, None si non mesuré
             }}
         """
         from financial.models import FinancialConsoMonthly
@@ -164,7 +169,7 @@ class FinancialConsoService:
             _period_filter(year_start, month_start, year_end, month_end)
         ).values(
             "site__site_id", "year", "month",
-            "fms_grid_kwh", "fms_acm_kwh", "solar_kwh", "unavail_hours",
+            "fms_grid_kwh", "fms_acm_kwh", "solar_kwh", "unavail_hours", *CHAMPS_RESEAU,
         )
 
         result: dict[tuple, dict] = {}
@@ -175,6 +180,7 @@ class FinancialConsoService:
                 "fms_acm_kwh":   row["fms_acm_kwh"],
                 "solar_kwh":     float(row["solar_kwh"]) if row["solar_kwh"] is not None else None,
                 "unavail_hours": float(row["unavail_hours"]) if row["unavail_hours"] is not None else None,
+                **{c: row[c] for c in CHAMPS_RESEAU},
             }
         return result
 
@@ -204,8 +210,9 @@ class FinancialConsoService:
                 "solar_kwh":    float|None,
                 "unavail_hours": float|None,
                 "grid_mode":    "exact"|"extrapol"|"none",
+                + état du réseau (CHAMPS_RESEAU), si GRID_REPORT a des jours pour ce mois
             }}
-            errors : {"snowflake": str|None, "solar": str|None} — message
+            errors : {"snowflake": str|None, "solar": str|None, "reseau": str|None} — message
             d'erreur si la requête correspondante a échoué, None si elle a
             répondu (même sans donnée pour la période demandée). Les 2 clés
             restent distinctes bien que sur la même connexion Snowflake : la
@@ -219,7 +226,7 @@ class FinancialConsoService:
         from certification.services.snowflake_service import SnowflakeService
 
         if not site_ids:
-            return {}, {"snowflake": None, "solar": None}
+            return {}, {"snowflake": None, "solar": None, "reseau": None}
 
         CHUNK_SIZE = 400
         MIN_PTS    = 3
@@ -229,7 +236,7 @@ class FinancialConsoService:
         d_end   = _date(year_end, month_end, _cal.monthrange(year_end, month_end)[1])
 
         result: dict[tuple, dict] = {}
-        errors: dict[str, str | None] = {"snowflake": None, "solar": None}
+        errors: dict[str, str | None] = {"snowflake": None, "solar": None, "reseau": None}
 
         # ── Grid + ACM + Solaire — Snowflake ─────────────────────────────────
         conn1 = None
@@ -314,9 +321,16 @@ class FinancialConsoService:
                                 d / Decimal(str(max(1, span))) * days_m
                             ).quantize(Decimal("0.001"))
 
+            # État du réseau : à part, pour qu'une colonne absente n'empêche jamais la conso Grid / ACM d'être lue.
+            try:
+                FinancialConsoService._lire_reseau(cursor, db_schema, site_ids, d_start, d_end, result, CHUNK_SIZE, MIN_PTS)
+            except Exception as e:
+                logger.warning("[ConsoService sync] Erreur Snowflake état du réseau : %s", e)
+                errors["reseau"] = str(e)
+
         except Exception as e:
             logger.warning("[ConsoService sync] Erreur Snowflake Grid/ACM : %s", e)
-            errors["snowflake"] = str(e)
+            errors["snowflake"] = errors["reseau"] = str(e)
         finally:
             if conn1:
                 try:
@@ -378,6 +392,44 @@ class FinancialConsoService:
                     pass
 
         return result, errors
+
+    @staticmethod
+    def _lire_reseau(cursor, db_schema, site_ids, d_start, d_end, result, taille, min_jours) -> None:
+        """
+        Disponibilité et coupures du réseau par site et par mois (GRID_REPORT). Un jour compte s'il est vraiment mesuré : le contrôle
+        du 30/12/2026 a montré que 62 % des jours à 0 h de réseau (sites raccordés, décembre) ont un compteur muet, et que 391 autres
+        ont une consommation. Ces jours sont écartés, jamais comptés comme une panne.
+        """
+        for i in range(0, len(site_ids), taille):
+            lot = site_ids[i: i + taille]
+            ph = ",".join(["%s"] * len(lot))
+            cursor.execute(f"""
+                SELECT SITE_ID, yr, mo,
+                       COUNT_IF(mesure)                  AS jours,
+                       AVG(IFF(mesure, dispo_h, NULL))   AS dispo_h_jour,
+                       SUM(IFF(mesure, coupures, NULL))  AS nb_coupures,
+                       SUM(IFF(mesure, duree_min, NULL)) AS duree_coupures_min
+                FROM (
+                    SELECT SITE_ID, YEAR(DATE) AS yr, MONTH(DATE) AS mo,
+                           GRID_AVAILABILITY_H_DAY            AS dispo_h,
+                           NUMBER_OF_GRID_OUTAGE_PER_DAY      AS coupures,
+                           TOTAL_GRID_OUTAGE_DURATION_PER_DAY AS duree_min,
+                           GRID_AVAILABILITY_H_DAY IS NOT NULL
+                             AND COALESCE(METERING_AC_UNAVAILABILITY_H, 0) < {COMPTEUR_MUET_H}
+                             AND NOT (GRID_AVAILABILITY_H_DAY = 0 AND COALESCE(GRID_ENERGY_CONSO_PER_DAY, 0) > 0.1) AS mesure
+                    FROM {db_schema}.GRID_REPORT
+                    WHERE SITE_ID IN ({ph}) AND DATE >= %s AND DATE <= %s
+                ) j
+                GROUP BY SITE_ID, yr, mo
+            """, tuple(lot) + (d_start, d_end))
+            for sid, yr, mo, jours, dispo, coupures, minutes in cursor.fetchall():
+                jours, assez = int(jours or 0), int(jours or 0) >= min_jours
+                ligne = result.setdefault((sid, int(yr), int(mo)), {
+                    "fms_grid_kwh": None, "fms_acm_kwh": None, "solar_kwh": None, "unavail_hours": None, "grid_mode": "none"})
+                ligne["grid_jours_mesures"] = jours
+                ligne["grid_dispo_h_jour"] = Decimal(str(dispo)).quantize(Decimal("0.01")) if assez and dispo is not None else None
+                ligne["grid_coupures"] = int(coupures) if assez and coupures is not None else None
+                ligne["grid_coupures_min"] = int(round(float(minutes))) if assez and minutes is not None else None
 
     # ── ÉTAPE 1 : local ──────────────────────────────────────────────────────
 

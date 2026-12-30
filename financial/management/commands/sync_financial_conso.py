@@ -23,7 +23,7 @@ from django.utils import timezone
 from billing.models import ContractSiteLink
 from core.models import Site
 from financial.models import FinancialConsoMonthly, FinancialConsoSyncRun
-from financial.services.conso_service import FinancialConsoService
+from financial.services.conso_service import CHAMPS_RESEAU, FinancialConsoService
 from financial.services.site_scope_snowflake import fetch_aktivco_site_scope
 
 
@@ -178,6 +178,10 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.WARNING(f"  Snowflake (Grid/ACM) injoignable : {source_errors['snowflake']}"))
             if source_errors.get("solar"):
                 self.stdout.write(self.style.WARNING(f"  Snowflake (Solaire) injoignable : {source_errors['solar']}"))
+            if source_errors.get("reseau") and not source_errors.get("snowflake"):
+                # la conso est lue, seul l'état du réseau manque : noté sur l'exécution sans la mettre en échec
+                sync_run.error_message = f"Coupures et disponibilité du réseau non lues : {source_errors['reseau']}"
+                self.stdout.write(self.style.WARNING(f"  {sync_run.error_message}"))
 
             raw_count = len(remote)
             self.stdout.write(f"  Lignes (site, année, mois) récupérées : {raw_count}")
@@ -231,9 +235,18 @@ class Command(BaseCommand):
                         fms_acm_kwh=vals.get("fms_acm_kwh"),
                         solar_kwh=vals.get("solar_kwh"),
                         unavail_hours=vals.get("unavail_hours"),
+                        **{c: vals.get(c) for c in CHAMPS_RESEAU},
                         synced_at=now,
                     )
                 )
+
+            # Une source non lue ne remplace rien : sans cela, une panne de Snowflake sur le Grid effaçait la conso déjà enregistrée
+            # des sites dont le solaire, lui, avait répondu (corrigé le 30/12/2026).
+            a_jour = ["synced_at"]
+            for source, champs in (("snowflake", ("fms_grid_kwh", "grid_mode", "fms_acm_kwh")),
+                                   ("solar", ("solar_kwh", "unavail_hours")), ("reseau", CHAMPS_RESEAU)):
+                if not source_errors.get(source):
+                    a_jour += champs
 
             with transaction.atomic():
                 FinancialConsoMonthly.objects.bulk_create(
@@ -241,10 +254,7 @@ class Command(BaseCommand):
                     batch_size=1000,
                     update_conflicts=True,
                     unique_fields=["site", "year", "month"],
-                    update_fields=[
-                        "fms_grid_kwh", "grid_mode", "fms_acm_kwh",
-                        "solar_kwh", "unavail_hours", "synced_at",
-                    ],
+                    update_fields=a_jour,
                 )
 
             sync_run.status = FinancialConsoSyncRun.Status.SUCCESS

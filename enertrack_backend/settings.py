@@ -395,6 +395,12 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'financial.sync_financial_conso_auto',
         'schedule': crontab(minute='*/30'),
     },
+    # Relecture de 13 mois : corrections faites sur Snowflake sur des mois anciens (deux passages, l'un peut trouver la synchro occupée)
+    'financial-conso-resync-nightly': {
+        'task': 'financial.sync_financial_conso_auto',
+        'schedule': crontab(hour='1,4', minute=47),
+        'kwargs': {'mois': 13},
+    },
     # Vérifie toutes les 15 min si un nouveau fichier Stan a été déposé dans
     # data_imports/stan/ et l'importe automatiquement. Idempotent : pas de
     # ré-import si le fichier n'a pas changé et tous les mois sont couverts.
@@ -421,6 +427,7 @@ _BEAT_EXPIRES_S = {
     'stan-auto-import-15min': 14 * 60,
     'fuel-stock-registry-incoming-15min': 14 * 60,
     'financial-conso-sync-30min': 28 * 60,
+    'financial-conso-resync-nightly': 2 * 3600,
     'fuel-daily-facts-sync-hourly': 55 * 60,
     'fuel-daily-facts-resync-nightly': 6 * 3600,
     'fuel-balances-nightly': 6 * 3600,

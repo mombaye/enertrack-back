@@ -24,10 +24,12 @@ from fuel_tracking.tasks import _exclusive  # noqa: E402 — même verrou anti-c
 # Désormais : une seule exécution à la fois (les suivantes sont ignorées) et arrêt forcé au bout de 45 min.
 @shared_task(bind=True, name="financial.sync_financial_conso_auto", soft_time_limit=40 * 60, time_limit=45 * 60)
 @_exclusive("financial_conso_sync", 50 * 60)
-def sync_financial_conso_auto(self):
+def sync_financial_conso_auto(self, mois: int = 4):
+    # Toutes les 30 min : les 4 derniers mois. La nuit : 13 mois (settings), pour reprendre une correction faite sur Snowflake sur un
+    # mois plus ancien. Chaque passage relit tout et remplace : une valeur modifiée à la source est donc reprise.
     from django.core.management import call_command
 
     try:
-        call_command("sync_financial_conso_auto")
+        call_command("sync_financial_conso_auto", rolling_months=mois)
     except Exception:
         logger.exception("[financial] Échec sync_financial_conso_auto planifiée")

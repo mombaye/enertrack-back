@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import calendar
+import re
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 
@@ -2141,6 +2142,22 @@ class SiteMargeDetailView(APIView):
 # Supporte year_start / year_end + month_start / month_end
 # ─────────────────────────────────────────────────────────────────────────────
 
+def etat_reseau(mesure: dict, raccordement: str | None) -> dict:
+    """État du réseau d'un site sur un mois : valeurs mesurées, « hors réseau » ou n.d. avec son motif (jamais 0 à la place d'une absence)."""
+    jours, dispo = mesure.get("grid_jours_mesures"), mesure.get("grid_dispo_h_jour")
+    hors_reseau = re.sub(r"[^a-z]", "", (raccordement or "").lower()) == "offgrid"
+    vide = {"grid_dispo_h_jour": None, "grid_coupures": None, "grid_coupures_min": None, "grid_jours_mesures": jours}
+    if hors_reseau and not dispo:
+        return {**vide, "grid_etat": "HORS_RESEAU", "grid_motif": "Site non raccordé au réseau."}
+    if dispo is None:
+        motif = ("Aucun relevé du réseau sur Snowflake pour ce mois." if jours is None
+                 else "Aucun jour mesuré : compteur muet." if jours == 0
+                 else f"Seulement {jours} jour{'s' if jours > 1 else ''} mesuré{'s' if jours > 1 else ''} : il en faut au moins 3.")
+        return {**vide, "grid_etat": "ND", "grid_motif": motif}
+    return {"grid_dispo_h_jour": float(dispo), "grid_coupures": mesure.get("grid_coupures"), "grid_coupures_min": mesure.get("grid_coupures_min"),
+            "grid_jours_mesures": jours, "grid_etat": "MESURE", "grid_motif": None}
+
+
 class SuiviConsoView(APIView):
     """
     GET /financial/suivi-conso/
@@ -2224,7 +2241,7 @@ class SuiviConsoView(APIView):
         statut = request.query_params.get("statut")
         export = request.query_params.get("export")
 
-        # Statut des sources (Snowflake Grid/ACM, SQL Server Solaire) — dernière
+        # Statut des sources (Snowflake Grid/ACM et solaire) — dernière
         # exécution de sync_financial_conso, pour le badge de connexion affiché
         # en haut de la page (même principe que fuel-tracking/consommation).
         last_run = FinancialConsoSyncRun.objects.exclude(
@@ -2429,6 +2446,10 @@ class SuiviConsoView(APIView):
                 | Q(site__ordered_typology__icontains=typo)
             )
 
+        if request.query_params.get("avec_sites_sans_donnees", "1") in ("0", "false"):
+            # l'état du réseau seul n'est pas une consommation : ces site×mois ne comptent pas dans les totaux
+            fcm_qs = fcm_qs.exclude(fms_grid_kwh=None, fms_acm_kwh=None, solar_kwh=None, unavail_hours=None)
+
         for r in fcm_qs.values("site__site_id", "site__name", "site__zone", "year", "month"):
             sid = r["site__site_id"]
             key = (sid, r["year"], r["month"])
@@ -2527,6 +2548,7 @@ class SuiviConsoView(APIView):
         # 5) Construction des lignes : union Billing + Estimation
         # ─────────────────────────────────────────────────────────────
         result_rows = []
+        raccordements = dict(Site.objects.exclude(raccordement_grid="").values_list("site_id", "raccordement_grid"))
 
         for sid, year, month in sorted(all_keys, key=lambda x: (x[1], x[2], x[0])):
             key = (sid, year, month)
@@ -2633,6 +2655,9 @@ class SuiviConsoView(APIView):
                 "solar_target": fmt(solar_target),
                 "unavail_hours": efms.get("unavail_hours"),
 
+                # Réseau électrique (Snowflake GRID_REPORT)
+                **etat_reseau(efms, raccordements.get(sid)),
+
                 # Cible catalogue / marge
                 "conso_target": conso_target,
                 "typology": ev.get("typology"),
@@ -2683,6 +2708,11 @@ class SuiviConsoView(APIView):
                 ("solar_kwh", "Solar kWh"),
                 ("solar_target", "Solar Target kWh"),
                 ("unavail_hours", "Heures indisponibilité"),
+                ("grid_dispo_h_jour", "Disponibilité réseau (h/jour)"),
+                ("grid_coupures", "Nombre de coupures réseau"),
+                ("grid_coupures_min", "Durée des coupures réseau (min)"),
+                ("grid_jours_mesures", "Jours mesurés (réseau)"),
+                ("grid_motif", "Réseau : motif si vide"),
                 ("conso_target", "Conso Target kWh"),
                 ("redevance", "Redevance"),
                 ("marge", "Marge"),
