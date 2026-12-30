@@ -51,7 +51,7 @@ from .models import RegleCertification  # noqa: E402
 class RegleCertificationAdmin(admin.ModelAdmin):
     """Règle unique de certification Fuel (lot R1). Une modification = une NOUVELLE version (date d'effet, auteur) : les
     versions passées ne se modifient pas, pour garder la trace de la règle appliquée à chaque mois."""
-    list_display = ("version", "en_vigueur_du", "seuil_fixe_l", "seuil_pct", "garde_fou_actif", "garde_fou_theo_max_l", "ratio_min",
+    list_display = ("version", "en_vigueur_du", "seuil_fixe_l", "seuil_pct", "seuil_additif", "garde_fou_actif", "garde_fou_theo_max_l", "ratio_min",
                     "ratio_max", "auteur", "valide_par", "created_by", "created_at")
     readonly_fields = ("created_at", "created_by")
 

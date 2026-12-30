@@ -663,8 +663,7 @@ def analyse_synthese(rows: list[dict]) -> dict:
             elif a.get("delta_l") is not None:
                 if a.get("non_certifiable"):      # A2 : ni dans le seuil, ni hors seuil
                     return "non_calculables"
-                dans = abs(a["delta_l"]) <= max(50.0, 0.05 * abs(th(a) or 0))
-                return "certifies" if dans else "alerte"
+                return "certifies" if a.get("dans_seuil") else "alerte"
             return "sans_theorique" if a.get("conso_theorique_retenue_l") is None else "non_calculables"
         if a.get("alerte") == "Conforme":
             return "certifies"

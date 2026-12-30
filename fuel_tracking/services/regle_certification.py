@@ -18,11 +18,11 @@ from datetime import date
 
 CERTIFIE, NON_CERTIFIE, NON_CALCULABLE = "CERTIFIE", "NON_CERTIFIE", "NON_CALCULABLE"
 LIBELLES = {CERTIFIE: "Certifié", NON_CERTIFIE: "Non certifié", NON_CALCULABLE: "Non calculable"}
-DEFAUT = {"version": "R1-2026-12-17", "seuil_fixe_l": 50.0, "seuil_pct": 5.0, "garde_fou_actif": True, "garde_fou_theo_max_l": 100.0,
+DEFAUT = {"version": "R1-2026-12-17", "seuil_fixe_l": 50.0, "seuil_pct": 5.0, "seuil_additif": False, "garde_fou_actif": True, "garde_fou_theo_max_l": 100.0,
           "ratio_min": 0.5, "ratio_max": 1.5, "seuil_m1_l": 200.0, "seuil_target_l": 200.0, "en_vigueur_du": "2026-10-01",
           "auteur": "Steve (Energy Desk régional)"}
-CACHE_KEY = "fuel-regle-certification-v1"
-CHAMPS = ("version", "seuil_fixe_l", "seuil_pct", "garde_fou_actif", "garde_fou_theo_max_l", "ratio_min", "ratio_max",
+CACHE_KEY = "fuel-regle-certification-v2"
+CHAMPS = ("version", "seuil_fixe_l", "seuil_pct", "seuil_additif", "garde_fou_actif", "garde_fou_theo_max_l", "ratio_min", "ratio_max",
           "seuil_m1_l", "seuil_target_l", "en_vigueur_du", "auteur", "valide_par")
 
 
@@ -40,7 +40,7 @@ def _versions() -> list[dict]:
 
     v = []
     for x in R.objects.order_by("-en_vigueur_du", "-created_at").values(*CHAMPS):
-        x = {k: (float(x[k]) if k not in ("version", "garde_fou_actif", "en_vigueur_du", "auteur", "valide_par") else x[k]) for k in CHAMPS}
+        x = {k: (float(x[k]) if k not in ("version", "seuil_additif", "garde_fou_actif", "en_vigueur_du", "auteur", "valide_par") else x[k]) for k in CHAMPS}
         x["en_vigueur_du"] = x["en_vigueur_du"].isoformat()
         v.append(x)
     try:
@@ -73,10 +73,35 @@ def regle(jour: date | str | None = None) -> dict:
     return vs[-1] if vs else dict(DEFAUT)
 
 
+def regle_du_mois(annee: int, mois: int) -> dict:
+    """D11 (30/12/2026) : une seule règle pour tout le mois, celle en vigueur le 1er. Une version datée en cours de mois vaut à partir du mois suivant."""
+    return regle(date(annee, mois, 1))
+
+
+def lecteur():
+    """`regle_du_mois` lue une fois par mois, pour un calcul de tout le parc."""
+    lues: dict = {}
+    return lambda m: lues.get(m) or lues.setdefault(m, regle_du_mois(*m))
+
+
+def resume(r: dict) -> dict:
+    """Ce qu'une ligne calculée garde de la règle qui l'a certifiée (trace) ; relu par `cs.seuil_litres`."""
+    return {"version": r["version"], "fixe_l": r["seuil_fixe_l"], "pct": r["seuil_pct"], "additif": bool(r.get("seuil_additif"))}
+
+
+def formule_seuil(r: dict | None) -> str:
+    """« max(50 L ; 5 %) », ou « 50 L + 10 % » pour une règle additive ; `r` = règle, ou son `resume`."""
+    r = r or resume(DEFAUT)
+    r = r if "fixe_l" in r else resume(r)
+    return f"{r['fixe_l']:g} L + {r['pct']:g} %" if r["additif"] else f"max({r['fixe_l']:g} L ; {r['pct']:g} %)"
+
+
 def formule(r: dict) -> str:
     gf = (f" ; garde-fou sous {r['garde_fou_theo_max_l']:g} L de théorique : ratio {r['ratio_min']:g}–{r['ratio_max']:g}"
           if r.get("garde_fou_actif") else "")
-    return f"|théorique − retenue| ≤ max({r['seuil_fixe_l']:g} L ; {r['seuil_pct']:g} % de la théorique){gf}"
+    s = (f"{r['seuil_fixe_l']:g} L + {r['seuil_pct']:g} % de la théorique" if r.get("seuil_additif")
+         else f"max({r['seuil_fixe_l']:g} L ; {r['seuil_pct']:g} % de la théorique)")
+    return f"|théorique − retenue| ≤ {s}{gf}"
 
 
 def _l(v: float) -> str:
@@ -92,7 +117,9 @@ def certifier(theo, retenue, r: dict | None = None, jour=None) -> dict:
         return {**base, "statut": NON_CALCULABLE, "libelle": LIBELLES[NON_CALCULABLE], "motif": f"{manque} absente"}
     theo, retenue = float(theo), float(retenue)
     ecart = round(theo - retenue, 3)
-    seuil = round(max(r["seuil_fixe_l"], r["seuil_pct"] / 100 * abs(theo)), 3)
+    from fuel_tracking.services.chaines_stock import seuil_litres
+
+    seuil = round(seuil_litres(theo, resume(r)), 3)
     out = {**base, "ecart_l": ecart, "seuil_l": seuil}
     if retenue < 0:
         return {**out, "statut": NON_CERTIFIE, "libelle": LIBELLES[NON_CERTIFIE],

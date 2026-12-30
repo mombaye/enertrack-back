@@ -314,6 +314,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'fuel_tracking.sync_declarations_pertes_enoc',
         'schedule': crontab(minute='7-59/15'),
     },
+    # Tickets ENOC arrivés ou clôturés depuis le calcul de la nuit : seuls leurs sites sont recalculés (30/12/2026)
+    'fuel-reprise-tickets-enoc-15min': {
+        'task': 'fuel_tracking.reprendre_tickets_enoc',
+        'schedule': crontab(minute='13-59/15'),
+    },
     'fuel-daily-facts-sync-hourly': {
         'task': 'fuel_tracking.sync_fuel_daily_facts_recent',
         'schedule': crontab(minute=17),
@@ -425,6 +430,7 @@ _BEAT_EXPIRES_S = {
     'fuel-enoc-sync-5min': 4 * 60,
     'fuel-stock-sync-5min': 4 * 60,
     'stan-auto-import-15min': 14 * 60,
+    'fuel-reprise-tickets-enoc-15min': 14 * 60,
     'fuel-stock-registry-incoming-15min': 14 * 60,
     'financial-conso-sync-30min': 28 * 60,
     'financial-conso-resync-nightly': 2 * 3600,

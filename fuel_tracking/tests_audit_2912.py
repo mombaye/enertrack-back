@@ -209,7 +209,7 @@ class T17DeuxMoisPleins(TestCase):
         # le cumul est la somme des deux exports mensuels, compris une seule fois dans la conso déclarée
         self.assertAlmostEqual(t["regularisation_cloture_l"], sum(par_mois.values()), places=1)
         self.assertAlmostEqual(t["conso_courante_l"] + t["regularisation_cloture_l"], 1340, places=1)
-        self.assertEqual(k["compteurs"], {"certifies": 1, "a_qualifier": 1, "ouverts": 0, "autres": 0})
+        self.assertEqual(k["compteurs"], {"certifies": 1, "a_qualifier": 1, "variation_negative": 0, "ouverts": 0, "autres": 0})
         self.assertEqual({(b["debut"]["jour"], b["fin"]["jour"]): b["statut"] for b in k["bilans"]},
                          {("2026-11-25", "2026-12-18"): cs.CERTIFIE, ("2026-12-18", "2027-01-30"): cs.A_QUALIFIER})
 
@@ -224,7 +224,7 @@ class T19CertifieEtEstime(TestCase):
             x = {y["site_id"]: y for y in CC.calculer_mois("2026-12", au=D(2027, 1, 5))["lignes"]}
         self.assertEqual({s: (y["stock_fin_l"], y["conso_declaree_l"]) for s, y in x.items()}, {"SIM_01": (380, 620), "SIM_02": (470, 630)})
         t = PC.terrain(D1, D31)
-        self.assertEqual(t["compteurs"], {"certifies": 1, "a_qualifier": 0, "ouverts": 1, "autres": 0})
+        self.assertEqual(t["compteurs"], {"certifies": 1, "a_qualifier": 0, "variation_negative": 0, "ouverts": 1, "autres": 0})
         self.assertEqual(t["variations_certifiees_l"], 630)
         r = CC.resume("2026-12")
         c = r["controles"]["cumul"]

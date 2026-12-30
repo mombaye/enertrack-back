@@ -677,13 +677,15 @@ class RegleCertification(models.Model):
     version = models.CharField(max_length=32, unique=True)
     seuil_fixe_l = models.DecimalField(max_digits=8, decimal_places=2, default=50)
     seuil_pct = models.DecimalField(max_digits=5, decimal_places=2, default=5)
+    seuil_additif = models.BooleanField(default=False, help_text="Coché : seuil = fixe + pourcentage (ex. 50 L + 10 %), au lieu du plus grand des deux. "
+                                                                 "Prêt depuis le 30/12/2026 ; ne pas activer sans décision de l'Energy Desk.")
     garde_fou_actif = models.BooleanField(default=True)
     garde_fou_theo_max_l = models.DecimalField(max_digits=8, decimal_places=2, default=100)
     ratio_min = models.DecimalField(max_digits=5, decimal_places=3, default=0.5)
     ratio_max = models.DecimalField(max_digits=5, decimal_places=3, default=1.5)
     seuil_m1_l = models.DecimalField(max_digits=8, decimal_places=2, default=200)
     seuil_target_l = models.DecimalField(max_digits=8, decimal_places=2, default=200)
-    en_vigueur_du = models.DateField()
+    en_vigueur_du = models.DateField(help_text="Règle du mois : celle en vigueur le 1er. Une date en cours de mois vaut à partir du mois suivant.")
     auteur = models.CharField(max_length=128, help_text="Qui a décidé la règle (ex. « Steve, Energy Desk »).")
     valide_par = models.CharField(max_length=128, blank=True, default="")
     commentaire = models.TextField(blank=True, default="")
@@ -696,7 +698,8 @@ class RegleCertification(models.Model):
         verbose_name_plural = "Règles de certification Fuel"
 
     def __str__(self):
-        return (f"{self.version} (du {self.en_vigueur_du:%d/%m/%Y}) : max({self.seuil_fixe_l:g} L ; {self.seuil_pct:g} %)"
+        s = f"{self.seuil_fixe_l:g} L + {self.seuil_pct:g} %" if self.seuil_additif else f"max({self.seuil_fixe_l:g} L ; {self.seuil_pct:g} %)"
+        return (f"{self.version} (du {self.en_vigueur_du:%d/%m/%Y}) : {s}"
                 + (f", garde-fou < {self.garde_fou_theo_max_l:g} L ratio {self.ratio_min:g}–{self.ratio_max:g}" if self.garde_fou_actif else ""))
 
 

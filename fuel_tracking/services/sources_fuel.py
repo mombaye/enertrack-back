@@ -165,11 +165,15 @@ def regles_en_vigueur() -> dict:
     from fuel_tracking.services import chaine_comptable as CC
     from fuel_tracking.services import chaines_stock as cs
 
-    dem = CC.mois_demarrage()
+    from fuel_tracking.services import regle_certification as RC
+
+    dem, auj = CC.mois_demarrage(), timezone.localdate()
+    rg = RC.regle_du_mois(auj.year, auj.month)      # D11 : le seuil appliqué, pas une constante
     return {"version": VERSION_REGLES, "mois_cloture_importe": dem, "moteur_depuis": CC.premier_mois(),
             "ordre_sources": [{"code": s, "libelle": cs.LIBELLE_SOURCE[s]} for s in cs.ordre_sources()],
             "fenetre_avant_j": cs.FENETRE_AVANT_J, "fenetre_apres_j": cs.FENETRE_APRES_J,
-            "seuil_fixe_l": cs.SEUIL_FIXE_L, "seuil_pct": cs.SEUIL_PCT, "ticket_valide_age_max_j": CC.age_max_ticket(),
+            "seuil_fixe_l": rg["seuil_fixe_l"], "seuil_pct": rg["seuil_pct"], "seuil_formule": RC.formule_seuil(rg), "regle_version": rg["version"],
+            "regle_du": rg["en_vigueur_du"], "ticket_valide_age_max_j": CC.age_max_ticket(),
             "ticket_tolerance_l": cs.TICKET_TOLERANCE_L, "ticket_tolerance_pct": cs.TICKET_TOLERANCE_PCT,
             "commentaire_regularisation_l": cs.SEUIL_COMMENTAIRE_REGUL_L, "alerte_periode_ouverte_j": cs.ALERTE_PERIODE_OUVERTE_J}
 

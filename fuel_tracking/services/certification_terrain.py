@@ -22,6 +22,7 @@ from fuel_tracking.services import chaines_stock as cs
 CERTIFIE_AVEC_RESERVE = "CERTIFIE_AVEC_RESERVE"
 NON_CERTIFIE = "NON_CERTIFIE"
 A_RECERTIFIER = "A_RECERTIFIER"
+VARIATION_NEGATIVE = "VARIATION_NEGATIVE"      # D3 (30/12/2026) : la cuve aurait gagné du carburant ; jamais « à qualifier », partout le même compteur
 REFUSE, CONTESTE, QUALIFIE = "REFUSE", "CONTESTE", "QUALIFIE"
 NATURES_ECART = {"VOL": "Vol", "VIDANGE": "Vidange", "FUITE": "Fuite", "ERREUR_RELEVE": "Erreur de relevé"}
 NATURES_PERTE = ("VOL", "VIDANGE", "FUITE")   # litres comptés en pertes qualifiées ; erreur de relevé : aucune perte
@@ -30,8 +31,12 @@ CERTIFIES = (cs.CERTIFIE, cs.CERTIFIE_ECART_QUALIFIE, CERTIFIE_AVEC_RESERVE)
 LIBELLES = {
     cs.CERTIFIE: "Certifié", cs.CERTIFIE_ECART_QUALIFIE: "Certifié, écart qualifié", CERTIFIE_AVEC_RESERVE: "Certifié avec réserve",
     cs.A_QUALIFIER: "À qualifier", cs.A_VALIDER_RESERVE: "Avec réserve, à valider", NON_CERTIFIE: "Non certifié",
-    A_RECERTIFIER: "À recertifier", cs.NON_CERTIFIABLE: "Non certifiable", cs.PERIODE_OUVERTE: "Période ouverte", cs.NON_CALCULABLE: "Non calculable",
+    VARIATION_NEGATIVE: "Non certifié · variation négative",
+    A_RECERTIFIER: "À recertifier", cs.NON_CERTIFIABLE: "Non certifiable", cs.PERIODE_OUVERTE: "Période ouverte",
+    cs.NON_CALCULABLE: "Bilan terrain non calculable",      # D4 : à ne pas confondre avec « Conso non calculable » (chaîne comptable)
 }
+NON_CERTIFIES = (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, NON_CERTIFIE, A_RECERTIFIER, VARIATION_NEGATIVE)      # bilan fermé ou conso impossible : à traiter
+A_TRAITER = (VARIATION_NEGATIVE, cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, A_RECERTIFIER)      # attendent une décision du validateur
 
 
 class DecisionRefusee(Exception):
@@ -58,6 +63,8 @@ def statut_effectif(b) -> str:
         if (b.decision_empreinte or {}) != empreinte(b):
             return A_RECERTIFIER
         return CERTIFIE_AVEC_RESERVE if b.decision == CERTIFIE_AVEC_RESERVE else NON_CERTIFIE
+    if b.statut == cs.A_QUALIFIER and b.variation_retenue_l is not None and float(b.variation_retenue_l) < -cs.EPS_L:
+        return VARIATION_NEGATIVE
     return b.statut
 
 
@@ -184,32 +191,41 @@ def bilans_du_mois(mois: str, site_id: str | None = None):
 
 def compteurs(mois: str, filtre=None) -> dict:
     """Le compteur unique (T21) : statuts effectifs des bilans qui touchent le mois, et sites certifiés."""
-    par: dict[str, int] = {}
-    sites: dict[str, bool] = {}
+    from collections import Counter
+
     qs = bilans_du_mois(mois)
     if filtre is not None:
         qs = qs.filter(site_id__in=[str(s).upper() for s in filtre])
-    for b in qs:
-        st = statut_effectif(b)
-        par[st] = par.get(st, 0) + 1
-        sites[b.site_id] = sites.get(b.site_id, True) and st in CERTIFIES   # certifié si TOUS ses bilans du mois le sont
+    qs = list(qs)
     # Un bilan dont la fin est estimée ne mesure rien (P1-14) : il compte dans le total des sites, jamais dans les certifiés.
-    return {"bilans": par, "sites": len(sites), "sites_certifies": sum(sites.values())}
+    sites = statuts_par_site(mois, bilans=qs)
+    # D4 : un site peut avoir deux bilans dans le mois ; les écrans affichent `statuts` (des sites), jamais `bilans`
+    return {"bilans": dict(Counter(statut_effectif(b) for b in qs)), "sites": len(sites), "sites_certifies": sum(x["certifie"] for x in sites.values()),
+            "statuts": dict(Counter(x["statut"] for x in sites.values())), "libelles": LIBELLES}
 
 
-GRAVITE = (A_RECERTIFIER, cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, NON_CERTIFIE, cs.NON_CERTIFIABLE, cs.NON_CALCULABLE, cs.PERIODE_OUVERTE)
+def sites_negatifs(mois: str) -> set[str]:
+    """Sites dont la conso déclarée du mois serait négative (elle est n.d.) : la cuve finit plus haut que tout ce qui y est entré."""
+    from fuel_tracking.models import LigneFinanceSite
+
+    return {str(s).upper() for s, v in LigneFinanceSite.objects.filter(mois=mois, detail__has_key="conso_negative_l").values_list("site_id", "detail__conso_negative_l")
+            if v is not None}
 
 
-def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
+GRAVITE = (A_RECERTIFIER, VARIATION_NEGATIVE, cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, NON_CERTIFIE, cs.NON_CERTIFIABLE, cs.NON_CALCULABLE, cs.PERIODE_OUVERTE)
+
+
+def statuts_par_site(mois: str, sites=None, bilans: list | None = None) -> dict[str, dict]:
     """Statut de certification de chaque site pour le mois (règle unique) : certifié si tous ses bilans le sont ; sinon le
     statut le plus à traiter. Sert à la page « Bilan de stock par site » (T21 : même compteur que Suivi Conso)."""
     par: dict[str, list[str]] = {}
     ecarts: dict[tuple[str, str], dict] = {}
     motifs: dict[tuple[str, str], str] = {}
     mesures: dict[str, list] = {}
-    qs = bilans_du_mois(mois)
-    if sites is not None:
+    qs = bilans_du_mois(mois) if bilans is None else bilans
+    if sites is not None and bilans is None:
         qs = qs.filter(site_id__in=[str(s).upper() for s in sites])
+    negatifs = sites_negatifs(mois)
     for b in qs:
         st = statut_effectif(b)
         par.setdefault(b.site_id, []).append(st)
@@ -229,8 +245,13 @@ def statuts_par_site(mois: str, sites=None) -> dict[str, dict]:
                 cs.CERTIFIE_ECART_QUALIFIE if cs.CERTIFIE_ECART_QUALIFIE in sts else cs.CERTIFIE)
         else:
             st = next(g for g in GRAVITE + tuple(sts) if g in sts)
-        out[sid] = {"statut": st, "libelle": LIBELLES.get(st, st), "certifie": st in CERTIFIES, "bilans": len(sts), "bilan": ecarts.get((sid, st)),
-                    "motif": motifs.get((sid, st)), "mesure": _mesure(mesures.get(sid))}
+        lu, m = st, _mesure(mesures.get(sid))
+        # D3 : une seule définition pour tous les écrans. Non certifié, avec une conso déclarée ou une variation mesurée négative.
+        if st not in CERTIFIES and (sid in negatifs or (m and m["variation_l"] < -cs.EPS_L)):
+            st = VARIATION_NEGATIVE
+        # `statut_bilan` : ce que disent les relevés (bilan fermé, ouvert…), avant la lecture du signe
+        out[sid] = {"statut": st, "statut_bilan": cs.A_QUALIFIER if lu == VARIATION_NEGATIVE else lu, "libelle": LIBELLES.get(st, st), "certifie": st in CERTIFIES, "bilans": len(sts), "bilan": ecarts.get((sid, lu)),
+                    "motif": motifs.get((sid, lu)), "mesure": m}
     return out
 
 
@@ -244,8 +265,10 @@ def _mesure(bs: list | None) -> dict | None:
         return None
     theo = None if any(b.conso_theorique_l is None for b in bs) else round(sum(float(b.conso_theorique_l) for b in bs), 3)
     var = round(sum(float(b.variation_retenue_l) for b in bs), 3)
-    return {"variation_l": var, "conso_theorique_l": theo, "debut": min(b.debut_jour for b in bs).isoformat(), "fin": max(b.fin_jour for b in bs).isoformat(),
-            "bilans": len(bs), "non_confirmee": any((b.motif or "") == "livraison non confirmée" for b in bs)}
+    # D1 : plusieurs bilans dans le mois, chacun a son seuil ; le site est dans le seuil si tous le sont
+    parts = [{"variation_l": float(b.variation_retenue_l), "conso_theorique_l": None if b.conso_theorique_l is None else float(b.conso_theorique_l)} for b in bs]
+    return {**({"parts": parts} if len(bs) > 1 else {}), "variation_l": var, "conso_theorique_l": theo, "debut": min(b.debut_jour for b in bs).isoformat(), "fin": max(b.fin_jour for b in bs).isoformat(),
+            "bilans": len(bs), "non_confirmee": any((b.motif or "") in (cs.NON_CONFIRMEE, cs.SANS_QUANTITE) for b in bs)}
 
 
 def compteur_du_mois(debut, fin, sites=None) -> dict | None:

@@ -332,9 +332,12 @@ def source_value(source: str, fact: dict | None, ctx: SiteContext) -> tuple[Deci
 REDRESSEUR_CONTROLE_DEPUIS = date(2026, 12, 1)     # C9 (version 5 du 29/12/2026) ; novembre 2026, clôturé, garde l'ancienne règle
 
 
-def redresseur_controle(day: date, fact: dict | None) -> bool:
-    """C9.2 : le redresseur fonctionne sur secteur comme sur GE ; dès que Day DG On existe ce jour-là, il n'est plus qu'un contrôle."""
-    return day >= REDRESSEUR_CONTROLE_DEPUIS and fact is not None and fact.get("dg_on_runtime_h") is not None
+def redresseur_controle(day: date, fact: dict | None, ctx: SiteContext | None = None) -> bool:
+    """C9.2 : le redresseur fonctionne sur secteur comme sur GE ; dès que Day DG On existe ce jour-là, il n'est plus qu'un contrôle.
+    D6 (30/12/2026) : jamais mieux qu'un contrôle sur un site que la Base GE dit raccordé au secteur, même si Snowflake le dit hors réseau."""
+    if day < REDRESSEUR_CONTROLE_DEPUIS or fact is None:
+        return False
+    return fact.get("dg_on_runtime_h") is not None or (ctx is not None and is_off_grid(ctx.site_type) is False)
 
 
 def evaluate_runtime_sources(ctx: SiteContext, facts: dict, days: list[date], data_until: date | None = None) -> dict:
@@ -351,7 +354,7 @@ def evaluate_runtime_sources(ctx: SiteContext, facts: dict, days: list[date], da
     n = len(published)
     out = {}
     for src in RUNTIME_PRIORITY:
-        controle = {d for d in days if src == RT_REDRESSEUR and redresseur_controle(d, facts.get(d))}
+        controle = {d for d in days if src == RT_REDRESSEUR and redresseur_controle(d, facts.get(d), ctx)}
         vals = {d: None if d in controle else source_value(src, facts.get(d), ctx)[0] for d in days}
         valid = sum(1 for d in published if vals[d] is not None)
         n_src = n - sum(1 for d in published if d in controle)      # un jour où elle n'est qu'un contrôle ne baisse pas sa disponibilité
@@ -363,7 +366,8 @@ def evaluate_runtime_sources(ctx: SiteContext, facts: dict, days: list[date], da
                 else "statut réseau inconnu (GRID_SUPPLY_MODIFIED) : redresseur non éligible"
             )
         elif controle and not n_src:
-            rejection = "contrôle seulement : Day DG On existe chaque jour de la période"
+            rejection = ("site avec secteur (Base GE) : redresseur non éligible" if is_off_grid(ctx.site_type) is False
+                         else "contrôle seulement : Day DG On existe chaque jour de la période")
         elif availability < MIN_AVAILABILITY:
             rejection = f"disponibilité {availability * 100:.0f} % < 50 %"
         elif src == RT_DAY_DG_ON:
@@ -374,7 +378,7 @@ def evaluate_runtime_sources(ctx: SiteContext, facts: dict, days: list[date], da
                 v = vals[d]
                 if v is not None and v == D0:
                     others = [source_value(o, facts.get(d), ctx)[0] for o in (RT_DSE, RT_REDRESSEUR, RT_COMPTEUR)
-                              if o != RT_REDRESSEUR or not redresseur_controle(d, facts.get(d))]
+                              if o != RT_REDRESSEUR or not redresseur_controle(d, facts.get(d), ctx)]
                     if any(o is not None and o > D0 for o in others):
                         suspect.append(d)
             avant = [d for d in days if d < REDRESSEUR_CONTROLE_DEPUIS]

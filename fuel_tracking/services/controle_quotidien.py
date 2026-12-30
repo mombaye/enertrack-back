@@ -115,7 +115,8 @@ def etat_calcul(mois: str | None, maintenant: datetime | None = None) -> dict:
     out = {"mois": mois, "statut": SANS_DEMARRAGE, "le": None, "motif": None, "reprise_le": None, "jamais_lance": False}
     if mois is None:
         return {**out, "motif": "clôture de départ pas encore importée"}
-    le = L.objects.filter(mois=mois).aggregate(q=Max("calcule_le"))["q"]
+    # une reprise de quelques sites (`partiel`) ne prouve pas que le calcul du parc a eu lieu
+    le = L.objects.filter(mois=mois).filter(detail__partiel__isnull=True).aggregate(q=Max("calcule_le"))["q"]
     der = _journal().filter(action=ACTION_CALCUL, objet=mois).order_by("-ts").first()
     x = (der.apres or {}) if der and (le is None or der.ts > le) else {}
     out["le"] = le

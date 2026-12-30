@@ -336,6 +336,17 @@ def _relire_gardiens(sites: set[str], au: date, depuis: date | None = None) -> s
     return {_motif_gardiens(err)} if err else set()
 
 
+def doublon_de(mv: cs.Mouvement, livrees) -> cs.Mouvement | None:
+    """Livraison clôturée dont ce ticket, validé mais pas clôturé, est probablement le doublon : même site, à ±N jours (réglage
+    FUEL_ENOC_VALIDEES_DOUBLON_JOURS ; 0 : aucun ticket n'est écarté). La plus proche."""
+    from fuel_tracking.services.stock_initial_sources import enoc_validees_doublon_jours
+
+    n = enoc_validees_doublon_jours()
+    if mv.confirmee or mv.nature != cs.LIVRAISON or not n:
+        return None
+    return min((x for x in livrees if x.ref != mv.ref and abs((mv.jour - x.jour).days) <= n), key=lambda x: (abs((mv.jour - x.jour).days), x.ref), default=None)
+
+
 def _mouvements(sites: set[str], d0: date, d1: date, gel: date | None = None) -> dict[str, list[tuple[cs.Mouvement, int | None, bool]]]:
     """site → [(mouvement, id du mouvement registre pour une perte, perte validée ?)]. `gel` : voir _donnees_terrain."""
     from fuel_tracking.models import FuelMovement as MV
@@ -343,9 +354,9 @@ def _mouvements(sites: set[str], d0: date, d1: date, gel: date | None = None) ->
     from fuel_tracking.services import stock_initial_sources as SI
 
     out: dict[str, list] = {s: [] for s in sites}
-    livrees: dict[str, list[date]] = {}
+    livrees: dict[str, list[cs.Mouvement]] = {}
     attente: dict[str, list] = {}
-    depuis, ndbl = SI.enoc_validees_depuis(), SI.enoc_validees_doublon_jours()
+    depuis = SI.enoc_validees_depuis()
     for sid, _m, t in tickets_enoc(sites):
         mv, _do, _motif = cs.lire_ticket(t, gel or d1, age_max_ticket())
         if mv is None or not t.ref or sid not in out or not (d0 <= mv.jour <= d1):
@@ -353,12 +364,12 @@ def _mouvements(sites: set[str], d0: date, d1: date, gel: date | None = None) ->
         if mv.confirmee:
             out[sid].append((mv, None, False))
             if mv.nature == cs.LIVRAISON:
-                livrees.setdefault(sid, []).append(mv.jour)
+                livrees.setdefault(sid, []).append(mv)
         elif depuis and mv.jour >= depuis:
             attente.setdefault(sid, []).append(mv)
     for sid, lst in attente.items():
         for mv in lst:
-            if ndbl and mv.nature == cs.LIVRAISON and any(abs((mv.jour - x).days) <= ndbl for x in livrees.get(sid, ())):
+            if doublon_de(mv, livrees.get(sid, ())) is not None:
                 continue     # probable doublon d'une livraison clôturée (option réglable)
             out[sid].append((mv, None, False))
     dem = mois_demarrage()
@@ -869,7 +880,8 @@ def sans_cuve(dem) -> bool:
 # ─── Calcul d'un mois ────────────────────────────────────────────────────────────────────────────────────────────────
 
 def _drapeaux(motif: str) -> dict:
-    return {"estimee": bool(motif) and "confirm" not in motif, "confirmee": "confirm" not in (motif or "")}
+    ouvert, cloture = "confirm" in (motif or ""), motif == cs.SANS_QUANTITE
+    return {"estimee": bool(motif) and not ouvert and not cloture, "confirmee": not ouvert and not cloture, "cloturee": cloture}
 
 
 def borne_depart(dem) -> cs.Borne:
@@ -922,8 +934,7 @@ def detail_mouvements(mvts, debut: date, fin: date) -> list[dict]:
         if debut < m.jour <= fin:
             out.append({"ref": m.ref or None, "jour": m.jour.isoformat(), "nature": m.nature,
                         "litres": cs._r(m.signe if m.signe else -m.litres),
-                        "statut": ("déclarée en novembre" if m.declaree_mois_precedent else "livraison non confirmée" if not m.confirmee
-                                   else "confirmé")})
+                        "statut": "déclarée en novembre" if m.declaree_mois_precedent else m.reserve or "confirmé"})
     return out
 
 
@@ -1044,6 +1055,9 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
     def chaine(sid: str, ctx: cs.Contexte, depart: cs.Borne) -> list:
         return cs.chaine_terrain(depart, donnees.get(sid, []), ctx, [(a, m)], au=au, historique=hist.get(sid, []))
 
+    from fuel_tracking.services.regle_certification import lecteur
+
+    regle = lecteur()      # D11 : règle de certification du mois de chaque bilan
     sites_prets = []
     for sid, dem in sorted(dems.items()):
         mv = []
@@ -1068,7 +1082,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
                 mo = marquer_declarees(mo, dem, jdem)
             mv.append(mo)
         ctx = cs.Contexte(mouvements=mv, th=th.get(sid), th_lu=th_lu.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}),
-                          attendus=attendus, taux_prec=taux_prec.get(sid))
+                          attendus=attendus, taux_prec=taux_prec.get(sid), regle=regle)
         livre = ctx.recu(j0, j)
         # A7 : site « sans GE et sans cuve » livré ; calculé seulement si la Base GE en vigueur confirme un GE
         ctx.sans_cuve = sans_cuve(dem) and not (livre > 0 and sid in base_ge)
@@ -1125,7 +1139,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         lignes.append(ligne)
         bilans_out[sid] = bilans
     if persister:
-        _persister(mois, lignes, bilans_out)
+        _persister(mois, lignes, bilans_out, entier)
         if entier or sources_bloquantes(non_lues):       # un site recalculé seul peut poser le motif, jamais le lever
             noter_sources(mois, non_lues)
         try:
@@ -1143,9 +1157,13 @@ DRAPEAUX = ("nature_regularisation", "cuve_vide", "zero_refuse", "conso_negative
             "taux_projection_l_j", "taux_projection_source", "taux_nul", "theorique_hcph", "terrain")
 
 
-def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
+def _persister(mois: str, lignes: list[dict], bilans: dict, parc: bool = True) -> None:
+    """`parc` : calcul de tout le parc ; sinon la ligne porte `partiel` (elle ne prouve pas que le calcul de la nuit a eu lieu)."""
     from fuel_tracking.models import BilanTerrain, LigneFinanceSite as L
 
+    from fuel_tracking.services import regle_certification as RC
+
+    quand, regle = timezone.now().isoformat(), RC.resume(RC.regle_du_mois(*_am(mois)))      # D11 : trace de la règle appliquée au mois
     champs = ("stock_debut_l", "livraisons_l", "rajouts_retraits_l", "pertes_l", "pertes_regularisees_l", "pertes_sites_solaires_l",
               "conso_courante_l", "regularisation_cloture_l", "reclassement_l", "regularisation_livraisons_l", "ecart_inventaire_l",
               "conso_declaree_l", "stock_fin_l", "bouclage_l")
@@ -1187,6 +1205,9 @@ def _persister(mois: str, lignes: list[dict], bilans: dict) -> None:
                                                  "certification", "pertes_ids", "passage", "entrees_comptees", "livraisons_non_confirmees",
                                                  "livraison_non_confirmee", "corrections_livraisons", "mouvements", "demarrage",
                                                  "conso_theorique_mois_l", "conso_theorique_methode", "theorique", *DRAPEAUX)}
+            obj.detail["calcule_a"], obj.detail["regle"] = quand, regle
+            if not parc:
+                obj.detail["partiel"] = True
             obj.save()
 
 
@@ -1235,12 +1256,22 @@ def journal_estimations(mois: str | None = None) -> dict:
                                                              for k, g in sorted(groupes.items())}}
 
 
+def date_du_calcul(lignes: list[dict]) -> str | None:
+    """« JJ/MM/AAAA HH:MM » du dernier calcul enregistré (heure de Dakar), jamais l'heure de l'export."""
+    from django.utils.dateparse import parse_datetime
+
+    quand = max((x["calcule_a"] for x in lignes if x.get("calcule_a")), default=None)
+    d = parse_datetime(quand) if quand else None
+    return timezone.localtime(d).strftime("%d/%m/%Y %H:%M") if d else None
+
+
 def _ligne_db(o) -> dict:
     d = {k: _f(getattr(o, k)) for k in ("stock_debut_l", "livraisons_l", "rajouts_retraits_l", "pertes_l", "pertes_regularisees_l",
                                         "pertes_sites_solaires_l", "conso_courante_l", "regularisation_cloture_l", "reclassement_l",
                                         "regularisation_livraisons_l", "ecart_inventaire_l", "conso_declaree_l", "stock_fin_l", "bouclage_l")}
     return {**d, **(o.detail or {}), "mois": o.mois, "site_id": o.site_id, "site_name": o.site_name, "region": o.region,
             "statut_stock": o.statut_stock, "libelle_statut": o.libelle_statut, "confiance": o.confiance or None, "fige": o.fige,
+            "calcule_a": (o.detail or {}).get("calcule_a") or (o.calcule_le.isoformat() if o.calcule_le else None),
             "commentaire_regularisation": o.commentaire_regularisation}
 
 
@@ -1343,7 +1374,7 @@ def resume(mois: str, lignes: list[dict] | None = None, limite: int | None = 50,
 
 def non_confirmees(lignes: list[dict]) -> list[tuple[str, dict]]:
     """A5 : demandes validées, pas encore clôturées, comptées dans le mois. Une seule règle pour la vue Direction et l'onglet Contrôle."""
-    return [(x["site_id"], m) for x in lignes for m in mouvements_du_mois(x) if m["statut"] == "livraison non confirmée"]
+    return [(x["site_id"], m) for x in lignes for m in mouvements_du_mois(x) if m["statut"] == cs.NON_CONFIRMEE]
 
 
 def mouvements_du_mois(x: dict) -> list[dict]:
@@ -1378,8 +1409,11 @@ def livraisons_hors_ge(mois: list[str], site_ids: set[str] | None = None) -> dic
 
 
 def synthese_non_confirmees(lignes: list[dict]) -> dict:
+    """D10 (30/12/2026) : « non confirmée » = pas encore clôturée dans ENOC. `sans_quantite` : clôturées sans quantité réalisée, comptées à part."""
     ms = non_confirmees(lignes)
-    return {"demandes": len(ms), "sites": len({s for s, _ in ms}), "litres": round(sum(abs(m["litres"] or 0) for _, m in ms), 1),
+    sq = [(x["site_id"], m) for x in lignes for m in mouvements_du_mois(x) if m["statut"] == cs.SANS_QUANTITE]
+    return {"sans_quantite": {"demandes": len(sq), "sites": len({s for s, _ in sq}), "litres": round(sum(abs(m["litres"] or 0) for _, m in sq), 1)},
+            "demandes": len(ms), "sites": len({s for s, _ in ms}), "litres": round(sum(abs(m["litres"] or 0) for _, m in ms), 1),
             "retraits_l": round(sum(-m["litres"] for _, m in ms if (m["litres"] or 0) < 0), 1),
             "livraisons_l": round(sum(m["litres"] or 0 for _, m in ms if m["nature"] == cs.LIVRAISON), 1),
             "rajouts_l": round(sum(m["litres"] or 0 for _, m in ms if m["nature"] == cs.RAJOUT), 1),
@@ -1389,7 +1423,8 @@ def synthese_non_confirmees(lignes: list[dict]) -> dict:
 def texte_non_confirmees(r: dict) -> str:
     """A1 : la même phrase dans la vue Direction et dans l'export."""
     return (f"{r['demandes']} demande(s) sur {r['sites']} site(s) : {r['livraisons_l']:g} L de livraisons, {r['rajouts_l']:g} L de rajouts, "
-            f"{r['retraits_l']:g} L de retraits, soit {r['net_l']:g} L net")
+            f"{r['retraits_l']:g} L de retraits, soit {r['net_l']:g} L net"
+            + (f" ; et {sq['demandes']} demande(s) clôturée(s) sans quantité réalisée ({sq['litres']:g} L)" if (sq := r.get("sans_quantite") or {}).get("demandes") else ""))
 
 
 def synthese_conso_estimee(lignes: list[dict]) -> dict:

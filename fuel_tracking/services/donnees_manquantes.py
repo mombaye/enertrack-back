@@ -422,7 +422,9 @@ class _Audit:
         self._impossibles(bilans)
         ou = "Suivi Conso, bilan du site : "
         for s, st in self.statuts.items():
-            d = {cs.A_QUALIFIER: ("Décision sur l'écart du bilan", f"{ou}qualifier l'écart (vol, vidange, fuite ou erreur de relevé)", "écart à qualifier"),
+            d = {CT.VARIATION_NEGATIVE: ("Livraison manquante dans ENOC, ou relevé à refaire", f"{ou}la cuve finit plus haut que tout ce qui y est entré",
+                                         "variation de stock négative"),
+                 cs.A_QUALIFIER: ("Décision sur l'écart du bilan", f"{ou}qualifier l'écart (vol, vidange, fuite ou erreur de relevé)", "écart à qualifier"),
                  cs.A_VALIDER_RESERVE: ("Validation du relevé converti en litres avec une cuve proposée",
                                         f"{ou}certifier avec réserve ou refuser ; ou valider la cuve dans Configuration", "conversion à valider (cuve proposée)"),
                  CT.A_RECERTIFIER: ("Nouvelle décision : les chiffres ont changé depuis", f"{ou}reprendre la décision", "bilan à recertifier")}.get(st["statut"])

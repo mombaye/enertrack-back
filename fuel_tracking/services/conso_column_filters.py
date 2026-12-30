@@ -37,9 +37,9 @@ FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor"
     + ("boost.sous_palier", "analyse_variation.conso_boost_l", "conso_estimee.conso_l", "conso_estimee.source", "conso_estimee.stock_final_l") \
     + tuple(f"{b}.{k}" for b in ("stock_initial_terrain", "stock_final_terrain") for k in ("date", "terrain_l", "gardiennage_l", "fms_l", "retenue_l", "source")) \
     + tuple(f"dernier_releve.{k}" for k in ("date", "quantite_l", "source", "remarque", "fms_date", "fms_l")) \
-    + ("tickets_refuses.libelle", "tickets_refuses.motifs", "analyse_variation.certification.statut") \
+    + ("tickets_refuses.libelle", "tickets_refuses.motifs", "analyse_variation.certification.statut", "analyse_variation.certification.libelle") \
     + tuple(f"estimation_theorique.{k}" for k in ("tm_ge_status1_h", "p5_ge_kw", "p5_ge_min_kw", "p5_ge_max_kw")) \
-    + tuple(f"analyse_variation.{k}" for k in ("conso_theorique_retenue_l", "variation_l", "grande_difference", "delta_l", "alerte", "tolerance_l",
+    + tuple(f"analyse_variation.{k}" for k in ("conso_theorique_retenue_l", "variation_l", "grande_difference", "delta_l", "alerte", "tolerance_l", "certifiable_avec_seuil",
                                                "conso_declaree_l", "variation_mesuree_l", "delta_mesure_l", "taux_projection_l_j", "taux_projection_source")) \
     + tuple(f"analyse_mensuelle.{k}" for k in ("nb_jours", "conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l", "tolerance_l", "alerte")) \
     + tuple(f"analyse_target.{k}" for k in ("typologie_facturee", "puissance_facturee", "target_l_j", "target_mois_l", "estimation_mois_l", "delta_l", "tolerance_l", "alerte")) \

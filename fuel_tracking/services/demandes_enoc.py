@@ -4,7 +4,7 @@ Le motif vient des mêmes fonctions que le calcul (chaines_stock.lire_ticket, va
 dit exactement ce que le calcul a fait. Lecture seule."""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 
 from django.utils import timezone
 
@@ -17,10 +17,40 @@ NATURES = {cs.LIVRAISON: "Livraison", cs.RAJOUT: "Ponction, ajout", cs.RETRAIT: 
            cs.ECART_INVENTAIRE: "Écart d'inventaire"}
 
 
+def _j(iso: str) -> str:
+    return f"{iso[8:10]}/{iso[5:7]}"
+
+
+def quand(ligne: dict | None) -> str:
+    """« du JJ/MM HH:MM » : heure du calcul qui a écrit la ligne du site ; « du mois » si elle n'est pas connue."""
+    v = (ligne or {}).get("calcule_a")
+    return f"du {timezone.localtime(datetime.fromisoformat(v)):%d/%m %H:%M}" if v else "du mois"
+
+
+def change(mv: cs.Mouvement, c: dict) -> bool:
+    """La demande lue maintenant dans ENOC n'est plus celle que le calcul a comptée (date, litres ou clôture)."""
+    return (mv.jour.isoformat(), round(mv.litres, 1), mv.reserve or "confirmé") != (c["jour"], round(abs(c["litres"]), 1), c["statut"])
+
+
+def pas_comptee(mv: cs.Mouvement, cloturees, ligne: dict | None, depuis: date | None) -> str:
+    """D9 (version 6) : pourquoi une demande valable n'est pas dans le calcul. Un seul motif par demande."""
+    from fuel_tracking.services.chaine_comptable import doublon_de
+
+    if not mv.confirmee and (depuis is None or mv.jour < depuis):
+        return "validée, pas clôturée dans ENOC : non comptée"
+    d = doublon_de(mv, cloturees)
+    if d is not None:
+        return f"doublon de {d.ref} (livraison clôturée du {d.jour:%d/%m})"
+    if (ligne or {}).get("fige"):
+        return "arrivé après l'envoi du mois à la Finance : régularisé le mois suivant"
+    return f"arrivé après le calcul {quand(ligne)}, repris au prochain calcul"
+
+
 def liste(mois: str, lignes: list[dict] | None = None, au: date | None = None) -> list[dict]:
     """Une ligne par demande datée du mois (réalisation, sinon validation, sinon demande). `lignes` : lignes Finance du mois."""
     from fuel_tracking.models import DemarrageChaineStock as Dem, FuelEnocQualifiedMovement as EQ
     from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services.stock_initial_sources import enoc_validees_depuis
 
     a, m = CC._am(mois)
     d0, j = date(a, m, 1), cs.dernier_jour(a, m)
@@ -30,14 +60,20 @@ def liste(mois: str, lignes: list[dict] | None = None, au: date | None = None) -
         lignes = CC.resume(mois)["lignes"]
     par = {x["site_id"]: x for x in lignes}
     comptees = {(s, m_["ref"]): m_ for s, x in par.items() for m_ in (x.get("mouvements") or []) if m_.get("ref") and d0.isoformat() <= m_["jour"] <= j.isoformat()}
+    depuis = enoc_validees_depuis()
     dems = {d.site_id: d for d in Dem.objects.all()}
     caps = CC._capacites(set(dems))
     out, vues = [], set()
+    lues, cloturees = [], {}
     for q in EQ.objects.order_by("site_id_resolved", "pk").values(*dict.fromkeys((*CC.CHAMPS_TICKET, "execution_state", "site_id"))):
         t = CC.ticket_de(q)
         site = (q["site_id_resolved"] or "").upper()
-        mv, do, motif = cs.lire_ticket(t, gel, CC.age_max_ticket())
+        lu = cs.lire_ticket(t, gel, CC.age_max_ticket())
         rejetee = q["execution_state"] == "REJETEE"
+        lues.append((q, t, site, *lu, rejetee))
+        if not rejetee and site and t.ref and lu[0] is not None and lu[0].confirmee and lu[0].nature == cs.LIVRAISON:
+            cloturees.setdefault(site, []).append(lu[0])
+    for q, t, site, mv, do, motif, rejetee in lues:
         jour = (mv.jour if mv else None) or t.realise_le or t.valide_le or t.demande_le
         if jour is None:
             continue
@@ -69,12 +105,14 @@ def liste(mois: str, lignes: list[dict] | None = None, au: date | None = None) -
             x["motif"] = motif
         elif c is not None and c["statut"] == "déclarée en novembre":
             x["motif"] = "déjà comprise dans la clôture de novembre (avant ou à la date du relevé de clôture)"
-        elif c is None:
-            x["motif"] = "doublon probable d'une livraison clôturée, ou demande arrivée après le calcul du mois"
         elif ligne is not None and ligne.get("statut_stock") == cs.PAS_DE_BILAN:
             x["motif"] = f"{CC.MOTIF_HORS_GE} : hors bilan et hors conso" if ligne.get("hors_ge") else "site sans cuve : hors bilan"
+        elif c is None:
+            x["motif"] = pas_comptee(mv, cloturees.get(site, ()), ligne, depuis)
         else:
-            x.update(compte_l=c["litres"], decision="Retenue", motif="quantité approuvée, livraison non confirmée" if not mv.confirmee else "quantité réalisée, à sa date")
+            x.update(compte_l=c["litres"], decision="Retenue", motif="quantité réalisée, à sa date" if mv.confirmee else f"quantité approuvée, {mv.reserve}")
+            if change(mv, c):
+                x["motif"] += (f" ; modifiée dans ENOC après le calcul {quand(ligne)} (comptée au {_j(c['jour'])}, {c['statut']}), reprise au prochain calcul")
             if ligne.get("conso_declaree_l") is None:
                 x["motif"] += f" ; {CC.MOTIF_HORS_GE} : hors conso, compté à part" if ligne.get("hors_ge") else " ; site non calculable, compté à part"
         if do is not None and not rejetee and site in dems:

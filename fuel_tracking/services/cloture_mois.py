@@ -40,6 +40,7 @@ LIGNES_CHAINE = [
     ("livraisons_sans_cuve_l", "Livraisons sur sites sans GE ni cuve (hors conso ESCO)"),
     ("livraisons_sans_cuve_comptees_l", "dont déjà comprises dans les livraisons du mois (sites qui portent un stock)"),
     ("rajouts_retraits_l", "Rajouts et retraits du mois"),
+    ("rajouts_a_part_l", "dont rajouts et retraits des sites non calculables, hors bilan"),
     ("regularisation_livraisons_l", "Régularisation des livraisons du mois précédent"),
     ("pertes_l", "Vols et vidanges qualifiés du mois"),
     ("pertes_regularisees_l", "Pertes régularisées du mois précédent"),
@@ -420,7 +421,9 @@ def _chiffres_chaine(chiffres: dict, r: dict) -> None:
                       ("livraisons_a_part_l", ap["livraisons_l"], "sites non calculables"),
                       ("livraisons_sans_cuve_l", r["sites_hors_ge"]["litres"], f"{r['sites_hors_ge']['sites']} site(s), hors bilan et hors conso"),
                       ("livraisons_sans_cuve_comptees_l", r["sites_hors_ge"]["litres_avec_stock"], f"{r['sites_hors_ge']['avec_stock']} site(s), non calculables"),
-                      ("rajouts_retraits_l", t["rajouts_retraits_l"], "ponctions datées du mois (R2)"),
+                      # D5 (30/12/2026) : tout le parc, comme le tableau détaillé ; la part hors bilan est dite à la ligne suivante
+                      ("rajouts_retraits_l", tp["rajouts_retraits_l"], "ponctions datées du mois (R2), tout le parc"),
+                      ("rajouts_a_part_l", ap["rajouts_retraits_l"], "sites non calculables"),
                       ("regularisation_livraisons_l", t["regularisation_livraisons_l"], "régularisation (R6)"),
                       ("pertes_l", t["pertes_l"], "pertes validées, datées du mois"),
                       ("pertes_regularisees_l", t["pertes_regularisees_l"], "pertes du mois précédent validées après son gel (R6)"),
@@ -593,6 +596,17 @@ def _sur(v):
     return "'" + v if isinstance(v, str) and v[:1] in "=+-@" else v
 
 
+def _lignes_certification(cer: dict, sites: int) -> list[list]:
+    """D4 : les statuts de l'écran, avec les mêmes libellés et les mêmes nombres que la vue Direction et le filtre « Statut du bilan »."""
+    from fuel_tracking.services import certification_terrain as CT
+    from fuel_tracking.services import moteur_unique as MU
+
+    st = cer.get("statuts") or {}
+    return [["Certification", None, f"{cer.get('sites_certifies', 0)} site(s) certifié(s) sur {sites}"],
+            *([f"Certification : {lib}", None, f"{st[c]} site(s)"] for c, lib in CT.LIBELLES.items() if st.get(c)),
+            *([[f"Certification : {MU.AUTRES_STATUTS[MU.SANS_BILAN]}", None, f"{sites - cer['sites']} site(s)"]] if sites > (cer.get("sites") or sites) else [])]
+
+
 def _feuilles_chaine(wb, entete, mois: str) -> None:
     """Export Finance par site (§ 8.1), tableau de passage (§ 8.2) et mouvements ENOC (C5), si le mois est dans la chaîne comptable."""
     from openpyxl.styles import Font
@@ -621,8 +635,10 @@ def _feuilles_chaine(wb, entete, mois: str) -> None:
                 ["dont reclassement de pertes N−1", None, r["totaux"]["reclassement_l"]], [None, None, None],
                 [f"À part : stock au 1er de {r['non_calculables']['sites']} sites non calculables", None, r["non_calculables"]["stock_debut_l"]],
                 ["À part : livraisons des sites non calculables", None, r["non_calculables"]["livraisons_l"]],
+                ["À part : rajouts − retraits des sites non calculables", None, r["non_calculables"]["rajouts_retraits_l"]],
                 ["Stock au 1er, tout le parc", None, r["totaux_parc"]["stock_debut_l"]],
-                ["Livraisons, tout le parc", None, r["totaux_parc"]["livraisons_l"]]])
+                ["Livraisons, tout le parc", None, r["totaux_parc"]["livraisons_l"]],
+                ["Rajouts − retraits, tout le parc", None, r["totaux_parc"]["rajouts_retraits_l"]]])
     _feuille(wb.create_sheet("Tableau de passage"), entete,
              ["Site", "Part mesurée (bilans, R5) (L)", "Part estimée (projection, reprise N−1) (L)", "Régularisation N−1 (L)",
               "Reclassement (L)", "Régularisation des livraisons N−1 (L)", "Conso déclarée (L)", "Bilans mesurés concernés"],
@@ -654,14 +670,14 @@ def _feuilles_chaine(wb, entete, mois: str) -> None:
         ["Bilan matière : somme des postes = conso déclarée", "OK" if k["bilan"]["ok"] else "KO", f"écart {k['bilan']['ecart_l']} L"],
         ["Commentaires de régularisation (> 50 L)", "OK" if k["commentaires_manquants"]["ok"] else "KO",
          f"{k['commentaires_manquants']['nb']} manquant(s)"],
-        ["Sites non calculables", None, f"{k['non_calculables']['nb']} site(s)"],
+        ["Conso non calculable (chaîne comptable)", None, f"{k['non_calculables']['nb']} site(s)"],
         ["Conso estimée du mois", None, f"{ce['litres']} L sur {ce['sites']} site(s), dont {ce['dont_periode_ouverte_l']} L sur des sites en période ouverte ; "
          f"mesurée {ce['mesuree_l']} L, régularisations {ce['regularisations_l']} L"],
         ["Périodes ouvertes (pas de relevé de fin, non certifié)", None, f"{r['periodes_ouvertes']['sites']} site(s)"],
         ["Livraisons non confirmées", None, CC.texte_non_confirmees(r["livraisons_non_confirmees"])],
         ["Livraisons sur sites sans GE ni cuve (hors conso ESCO)", None, f"{h['sites']} site(s), {h['litres']} L, dont {h['avec_stock']} avec un stock "
          f"({h['litres_avec_stock']} L), déjà parmi les non calculables"],
-        ["Certification", None, f"{cer.get('certifies', 0)} site(s) certifié(s) sur {sum(1 for x in lignes if x.get('statut_stock') != 'PAS_DE_BILAN')}"],
+        *_lignes_certification(cer, sum(1 for x in lignes if x.get("statut_stock") != "PAS_DE_BILAN")),
     ])
     # § 3.4 : liste résiduelle à J + 5 jointe à la clôture, avec la conso projetée non certifiée
     from fuel_tracking.services import relances_periodes_ouvertes as R
@@ -696,7 +712,8 @@ def fichier_mois(mois: str) -> tuple[str, bytes]:
              [[lib, (chiffres.get(k) or {}).get("valeur"), (chiffres.get(k) or {}).get("source")] for k, lib in lignes_du_mois(mois)])
     ws.append([])
     ws.append(["PROVISOIRE : mois pas encore envoyé à la Finance", None, None])
-    ws.append(["Calculé le", timezone.localtime().strftime("%d/%m/%Y %H:%M")])
+    ws.append(["Calculé le", CC.date_du_calcul(r["lignes"]) or "n.d."])
+    ws.append(["Exporté le", timezone.localtime().strftime("%d/%m/%Y %H:%M")])
     for x in motifs:
         ws.append(["Envoi bloqué", x])
     _feuilles_chaine(wb, entete, mois)

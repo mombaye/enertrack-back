@@ -13,6 +13,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from fuel_tracking.services import chaines_stock as cs
+from fuel_tracking.services import regle_certification as RC
 
 MOIS, MOIS_MULTIPLES, ANALYSE = "MOIS", "MOIS_MULTIPLES", "ANALYSE"
 CERTIFIE_REPORTE, ESTIME = "CERTIFIE_REPORTE", "ESTIME"
@@ -96,7 +97,7 @@ def terrain(d1: date, d2: date, site_ids: set[str] | None = None, limite: int = 
           .filter(Q(fin_jour__gte=d1) | Q(fin_jour__isnull=True)).order_by("site_id", "debut_jour"))
     if site_ids is not None:
         qs = qs.filter(site_id__in=site_ids)
-    n = {"certifies": 0, "a_qualifier": 0, "ouverts": 0, "autres": 0}
+    n = {"certifies": 0, "a_qualifier": 0, "variation_negative": 0, "ouverts": 0, "autres": 0}
     var_cert, ecarts = 0.0, 0.0
     liste = []
     for b in qs:
@@ -104,8 +105,8 @@ def terrain(d1: date, d2: date, site_ids: set[str] | None = None, limite: int = 
         if st in CT.CERTIFIES:
             n["certifies"] += 1
             var_cert += float(b.variation_retenue_l or 0)
-        elif st == cs.A_QUALIFIER:
-            n["a_qualifier"] += 1
+        elif st in (cs.A_QUALIFIER, CT.VARIATION_NEGATIVE):
+            n["a_qualifier" if st == cs.A_QUALIFIER else "variation_negative"] += 1
             ecarts += float(b.ecart_l or 0)
         elif st == cs.PERIODE_OUVERTE:
             n["ouverts"] += 1
@@ -206,7 +207,7 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
     negative = conso if conso is not None and conso < -cs.EPS_L else None
     if negative is not None:     # C2 : une conso n'est pas négative ; n.d. avec son motif. Le stock relevé reste affiché, hors totaux (C3)
         conso = None
-    nc = sorted({m.ref for m in ctx.mouvements if not m.confirmee and d0 < m.jour <= d2})
+    nc = sorted({m.ref for m in ctx.mouvements if m.reserve == cs.NON_CONFIRMEE and d0 < m.jour <= d2})
     # C8.4 : une borne estimée est calculée à partir de la théorique ; la comparer à la théorique ne mesure rien
     borne_est = ("aucun relevé réel de fin" if fin_b is None else "cuve vide probable" if deb.get("cuve_vide") or fin.get("cuve_vide")
                  else f"fin projetée depuis le relevé du {fin_b.jour:%d/%m}" if st_fin == cs.ESTIME_PROJETE
@@ -223,8 +224,8 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
     # A2 : même règle que le mois entier ; un écart qui repose sur une borne ou une livraison estimée n'est ni dans ni hors seuil
     non_cert = None
     if mesurable:
-        non_cert = dep.motif_non_certifiable or fin_b.motif_non_certifiable or ("livraison non confirmée" if nc else None)
-    seuil = None if theo_l is None else max(ctx.seuil_fixe_l, ctx.seuil_pct / 100 * abs(theo_l))
+        non_cert = dep.motif_non_certifiable or fin_b.motif_non_certifiable or (cs.motif_flux(m for m in ctx.mouvements if d0 < m.jour <= d2) or None)
+    seuil = None if theo_l is None else ctx.seuil(theo_l, (d2.year, d2.month))
     n = (d0 - dep.jour).days
     reserves = []
     if dep.motif_non_certifiable:
@@ -283,7 +284,7 @@ def analyser_site(d1: date, d2: date, dep: cs.Borne, donnees, ctx: cs.Contexte, 
         "mesure": None if borne_est or conso is None else {"variation_l": cs._r(conso), "conso_theorique_l": cs._r(theo_l), "debut": d0.isoformat(), "fin": d2.isoformat(),
                                                           "bilans": 1, "non_confirmee": bool(nc) or not fin_b.confirmee},
         "conso_estimee": fin_b is None and conso is not None, "mesurable": mesurable,
-        "ecart_l": cs._r(ecart), "seuil_l": cs._r(seuil),
+        "ecart_l": cs._r(ecart), "seuil_l": cs._r(seuil), "regle": RC.resume(ctx.regle((d2.year, d2.month))) if ctx.regle else None,
         "ecart_libelle": BORNE_ESTIMEE_ND if borne_est and conso is not None else NON_MESURABLE if not mesurable else f"non certifiable ({non_cert})" if non_cert else ("dans le seuil" if abs(ecart) <= seuil else "hors seuil"),
         "livraisons_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.LIVRAISON)),
         "rajouts_l": cs._r(sum(m.litres for m in ctx.mouvements if d0 < m.jour <= d2 and m.nature == cs.RAJOUT)),
@@ -341,7 +342,7 @@ def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) 
     caps, taux_prec = CC._capacites(actifs), CC.taux_mois_precedent(CC._mois(d2.year, d2.month), actifs)
     base_ge = CC.sites_base_ge()
     theos = _theoriques(d1, d2, departs, au)
-    out = {}
+    out, regle = {}, RC.lecteur()
     for sid in actifs:
         mv = []
         for m, pk, valide in mvts.get(sid, []):
@@ -350,7 +351,7 @@ def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) 
             if m.nature in cs.PERTES:
                 m = cs.Mouvement(m.jour, m.litres, m.nature, qualifie_le=m.jour, ref=m.ref or str(pk))
             mv.append(CC.marquer_declarees(m, dems[sid], jdem))
-        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}), taux_prec=taux_prec.get(sid))
+        ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}), taux_prec=taux_prec.get(sid), regle=regle)
         recu = ctx.recu(max(d1, departs[sid].jour), d2)
         if recu > 0 and CC.hors_ge(dems[sid], base_ge):     # A7
             out[sid] = {"statut": cs.NON_CALCULABLE, "motif": f"{CC.MOTIF_HORS_GE} : {cs._fmt(recu)} reçus, hors conso", "hors_ge": True,

@@ -107,7 +107,10 @@ class ControleEnoc(Base):
         with _au():
             r = K.liste("2026-12", K.RECENT)
         self.assertEqual({x["ref"] for x in r["lignes"]}, {"PON-1", "VAL-1"})
-        self.assertEqual((s["demandes"], s["litres"]), (r["total"], next(p["litres"] for p in r["par_type"] if p["type"] == K.RECENT)))
+        sq = s["sans_quantite"]           # D10 (30/12) : « non confirmée » = pas clôturée ; clôturée sans quantité, à part. Ensemble : la même liste
+        self.assertEqual((s["demandes"], s["litres"], sq["demandes"], sq["litres"]), (1, 200, 1, 120))
+        self.assertEqual((s["demandes"] + sq["demandes"], s["litres"] + sq["litres"]),
+                         (r["total"], next(p["litres"] for p in r["par_type"] if p["type"] == K.RECENT)))
         self.assertIn("sans quantité réalisée", next(x["motif"] for x in r["lignes"] if x["ref"] == "PON-1"))
 
     def test_perte_saisie_sans_mois_est_listee(self):

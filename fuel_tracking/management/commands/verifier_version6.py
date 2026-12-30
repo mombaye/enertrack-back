@@ -1,0 +1,148 @@
+"""Rejoue sur la base réelle les tests de la version 6 de l'Energy Desk (30/12/2026, points D1 à D11). Lecture seule : lit les réponses de l'écran.
+
+    python manage.py verifier_version6 [--mois 2026-12]
+
+Chaque ligne : OK / KO / INFO. INFO : le cas n'existe plus dans les données (relevé ou ticket arrivé depuis), rien à conclure."""
+from __future__ import annotations
+
+from collections import Counter
+
+from django.core.management.base import BaseCommand
+from django.utils import timezone
+
+from fuel_tracking.services import chaines_stock as cs
+
+D1_SITES = {"TMB_0578": "Non", "STL_0982": "Oui", "TMB_0115": "Oui", "ZIG_0215": "Oui", "NDM_1778": "Oui", "DBL_2123": "Oui"}
+D2_SITES = ("DBL_1530", "KDG_1008", "KLK_2446")
+D6_SITES = ("KLD_2742", "NDM_1069", "TMB_1771", "STL_1484", "KLK_2847", "NDM_0922", "STL_2761")
+D8_SITES = ("DBL_0069", "KDG_0624", "KLD_0317", "KLD_0771", "KLD_2035", "KLD_2195", "KLK_2732", "STL_2745", "STL_2746", "ZIG_1292")
+D9_TICKETS = {"FUEL-261229-SG": "BKL_1173", "FUEL-261229-CV": "THS_1575", "FUEL-261229-QM": "DBL_1755", "FUEL-261229-DG": "KDG_0347",
+              "FUEL-261229-UH": "KLK_1752", "FUEL-261229-UD": "MBR_0050", "FUEL-261229-CG": "MBR_0052"}
+
+
+def _l(v) -> str:
+    return "n.d." if v is None else f"{v:,.1f} L".replace(",", " ")
+
+
+class Command(BaseCommand):
+    help = "Vérifie D1 à D11 (version 6 du 30/12/2026) sur la base réelle (lecture seule)."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--mois", default="2026-12")
+
+    def dire(self, ok, ref, lib, det=""):
+        st = "INFO" if ok is None else "OK" if ok else "KO"
+        self.n[st] += 1
+        style = {"OK": self.style.SUCCESS, "KO": self.style.ERROR}.get(st, lambda x: x)
+        self.stdout.write(style(f"[{st:4}] {ref:4} {lib}") + (f"\n         {det}" if det else ""))
+
+    def ecran(self, mois: str, **p) -> dict:
+        """La réponse de Suivi Conso Fuel, telle que l'écran la reçoit."""
+        from rest_framework.test import APIRequestFactory, force_authenticate
+
+        from django.contrib.auth import get_user_model
+        from fuel_tracking.views_comparison import ConsommationsView
+
+        a, m = map(int, mois.split("-"))
+        req = APIRequestFactory().get("/", {"date_debut": f"{mois}-01", "date_fin": cs.dernier_jour(a, m).isoformat(), "page": 1, "page_size": 1000, **p})
+        force_authenticate(req, user=get_user_model()(username="verification", role="admin"))
+        r = ConsommationsView.as_view()(req)
+        if r.status_code != 200:
+            raise RuntimeError(f"Suivi Conso Fuel répond {r.status_code} : {r.data}")
+        return r.data
+
+    def handle(self, *args, **o):
+        from fuel_tracking.services import chaine_comptable as CC
+
+        self.n = {"OK": 0, "KO": 0, "INFO": 0}
+        self.d = self.ecran(o["mois"])
+        self.r = {x["site_id"]: x for x in self.d["rows"]}
+        self.ch = CC.resume(o["mois"])
+        self.stdout.write(f"{len(self.r)} sites dans le tableau ; conso déclarée {_l(self.ch['totaux']['conso_declaree_l'])} ; calcul du {CC.date_du_calcul(self.ch['lignes']) or 'n.d.'}\n")
+        for f in (self.verdict, self.seuil, self.compteurs, self.rajouts, self.redresseur, self.attention, self.tickets, self.simulation):
+            try:
+                f(o["mois"])
+            except Exception as e:  # noqa: BLE001 — un contrôle en erreur n'arrête pas les autres
+                self.dire(False, "—", f"Contrôle interrompu ({f.__name__})", f"{e.__class__.__name__}: {e}")
+        self.stdout.write(f"\nRésultat : {self.n['OK']} OK, {self.n['KO']} KO, {self.n['INFO']} INFO")
+        if self.n["KO"]:
+            raise SystemExit(1)
+
+    def av(self, s: str) -> dict:
+        return (self.r.get(s) or {}).get("analyse_variation") or {}
+
+    def verdict(self, mois):
+        lus = {s: a for s in self.r if (a := self.av(s)).get("grande_difference") and a.get("alerte") != "Variation négative"}
+        faux = [s for s, a in lus.items() if (a["grande_difference"] == "Oui") != (a["alerte"] == "En écart")
+                or (a["grande_difference"] == "Oui" and str((self.r[s]["moteur"] or {}).get("certification")) == cs.CERTIFIE)]
+        self.dire(not faux, "D1", f"Analyse n° 3, alerte et certification d'accord sur les {len(lus)} sites qui ont un verdict", " ; ".join(faux[:10]))
+        cites = [f"{s} : écart {_l(self.av(s).get('delta_mesure_l'))}, seuil {_l(self.av(s).get('tolerance_l'))} → {self.av(s).get('grande_difference') or 'n.d.'} / {self.av(s).get('alerte') or 'n.d.'}"
+                 + ("" if self.av(s).get("grande_difference") == att else f" (attendu {att} le 30/12)") for s, att in D1_SITES.items()]
+        self.dire(None, "D1", "Sites cités", "\n         ".join(cites))
+
+    def seuil(self, mois):
+        faux = [s for s in self.r if (a := self.av(s)).get("tolerance_base_l") is not None and a.get("tolerance_l") is not None and not a.get("seuil_simule")
+                and a.get("theorique_mesuree_l") is not None and abs(a["tolerance_base_l"] - a["theorique_mesuree_l"]) > 0.1]
+        self.dire(not faux, "D2", "Le seuil est calculé sur la théorique de l'écart affiché", " ; ".join(faux[:10]))
+        self.dire(None, "D2", "Sites cités", " | ".join(f"{s} : {self.av(s).get('tolerance_formule') or 'n.d.'}" for s in D2_SITES))
+
+    def compteurs(self, mois):
+        from fuel_tracking.services import certification_terrain as CT
+        from fuel_tracking.services import cloture_mois as CL
+        from fuel_tracking.services import moteur_unique as MU
+
+        f, cer = self.d["facettes"], self.ch["certification"]
+        sites = sum(1 for x in self.ch["lignes"] if x.get("statut_stock") != cs.PAS_DE_BILAN)
+        export = {li[0].removeprefix("Certification : "): int(li[2].split()[0]) for li in CL._lignes_certification(cer, sites)[1:]}
+        libs, propres = f["statuts_libelles"], {MU.CONSO_ND, MU.HORS_SUIVI, MU.BOOSTE, MU.SANS_OBJET, MU.SANS_BILAN}
+        filtre = {libs[c]: n for c, n in f["statuts_compte"].items() if n and c not in propres}
+        bilans = {k: n for k, n in export.items() if k != libs[MU.SANS_BILAN]}
+        ecarts = {k: (filtre.get(k, 0), bilans.get(k, 0)) for k in {*filtre, *bilans} if filtre.get(k, 0) != bilans.get(k, 0)}
+        self.dire(not ecarts, "D4", "Filtre « Statut du bilan » = vue Direction = onglet Contrôles de l'export",
+                  f"différences (filtre, export) : {ecarts}" if ecarts else " · ".join(f"{k} : {n}" for k, n in bilans.items()))
+        c = self.d["vue_ensemble"]["certification"]
+        neg = (f["statuts_compte"].get(CT.VARIATION_NEGATIVE, 0), cer["statuts"].get(CT.VARIATION_NEGATIVE, 0), c["non_certifies"]["variation_negative"])
+        stl = ((self.r.get("STL_1682") or {}).get("moteur") or {}).get("certification")
+        self.dire(len(set(neg)) == 1, "D3", "Variation négative : un seul compteur (filtre, export, vue Direction)", f"{neg} ; STL_1682 : {libs.get(stl, stl or 'n.d.')}")
+        self.dire(cer["sites_certifies"] == c["certifies"], "D4", "Sites certifiés : même nombre à l'écran et dans l'export", f"{c['certifies']} / {cer['sites_certifies']} sur {sites}")
+
+    def rajouts(self, mois):
+        tout, calc, part = (self.ch[k]["rajouts_retraits_l"] or 0 for k in ("totaux_parc", "totaux", "non_calculables"))
+        self.dire(abs(tout - calc - part) <= 0.5, "D5", "Rajouts − retraits : tout le parc = sites calculés + sites non calculables", f"{_l(tout)} = {_l(calc)} + {_l(part)}")
+
+    def redresseur(self, mois):
+        e = {s: x.get("estimation_theorique") or {} for s, x in self.r.items()}
+        faux = [s for s, x in e.items() if x.get("tm_secteur") and "ectifier" in str(x.get("tm_source") or "")]
+        self.dire(not faux, "D6", "Aucun site avec secteur ne garde les heures du redresseur", " ; ".join(faux[:10]))
+        self.dire(None, "D6", "Sites cités", "\n         ".join(
+            f"{s} : {(self.r.get(s) or {}).get('inventaire', {}).get('on_grid') or 'réseau n.d.'}, retenu {'n.d.' if e.get(s, {}).get('tm_retenu_h') is None else str(e[s]['tm_retenu_h']) + ' h'}"
+            f" ({e.get(s, {}).get('tm_source') or 'aucune source'})" for s in D6_SITES))
+
+    def attention(self, mois):
+        nf = [s for s, x in self.r.items() if (x.get("estimation_theorique") or {}).get("tm_non_fiable")]
+        manque = [s for s in D8_SITES if s not in nf]
+        self.dire(None if manque else True, "D8", f"« Temps de marche non fiable » : {len(nf)} site(s)", " ; ".join(nf) + (f" | cités et plus concernés : {', '.join(manque)}" if manque else ""))
+
+    def tickets(self, mois):
+        from fuel_tracking.services import demandes_enoc as DE
+
+        li = {x["ref"]: x for x in DE.liste(mois, au=timezone.localdate())}
+        ouverts = {x["site_id"] for x in self.ch["lignes"] if (x.get("certification") or {}).get("statut") == cs.PERIODE_OUVERTE}
+        vus = {t: li[t] for t in D9_TICKETS if t in li}
+        attente = [f"{t} ({D9_TICKETS[t]}) : {x['motif']}" for t, x in vus.items() if x["decision"] != "Retenue"]
+        self.dire(bool(vus) and not attente, "D9", f"Tickets du 30/12 repris : {len(vus) - len(attente)} sur {len(D9_TICKETS)}", " ; ".join(attente))
+        reste = [s for s in ("BKL_1173", "THS_1575") if s in ouverts]
+        self.dire(not reste, "D9", "BKL_1173 et THS_1575 ne sont plus en période ouverte", ", ".join(reste))
+        motifs = Counter(x["motif"] for x in li.values() if x["decision"] != "Retenue" and x.get("motif"))
+        self.dire(None, "D9", "Motifs des tickets non retenus", " | ".join(f"{m} : {n}" for m, n in motifs.most_common(8)))
+        z = li.get("FUEL-261228-IP")
+        self.dire(None if z is None else "non confirmée" not in str(z.get("motif") or ""), "D10", "ZIG_1292, FUEL-261228-IP : clôturé, plus « non confirmé »", "" if z is None else f"{z.get('jour')} : {z.get('decision')}, {z.get('motif') or 'sans remarque'}")
+
+    def simulation(self, mois):
+        s = self.ecran(mois, seuil="100_0")
+        x = {r["site_id"]: r for r in s["rows"]}
+        bouge = [k for k, r in x.items() if (r.get("moteur") or {}).get("certification") != (self.r[k].get("moteur") or {}).get("certification")]
+        certifies = lambda rows: sum(bool((r.get("moteur") or {}).get("certifie")) for r in rows.values())  # noqa: E731
+        oui = [k for k, r in x.items() if (r.get("analyse_variation") or {}).get("certifiable_avec_seuil") == "Oui"]
+        self.dire(bool(s["seuil_alerte"].get("simulation")) and not bouge, "D11", "« 100 L fixe » : mention affichée, aucune certification changée",
+                  f"certifiés : {certifies(self.r)} puis {certifies(x)} ; certifiables avec ce seuil : {len(oui)} ({', '.join(oui[:12])}{'…' if len(oui) > 12 else ''})")

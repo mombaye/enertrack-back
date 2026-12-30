@@ -79,7 +79,9 @@ def ligne_site(r: dict) -> dict:
     cert = av.get("certification") or {}
     seuil = cert.get("seuil_l")
     if seuil is None and mu is not None and theo is not None:
-        seuil = round(max(50.0, 0.05 * abs(theo)), 3)
+        from fuel_tracking.services.moteur_unique import seuil_unique
+
+        seuil = round(seuil_unique(theo, mu), 3)
     hors_seuil = mu is not None and mu.get("type") == "ANALYSE" and ecart is not None and not mu.get("non_certifiable") and abs(ecart) > seuil
     from fuel_tracking.services.moteur_unique import motif_bilan
 

@@ -131,6 +131,11 @@ class Donnee:
     avant_zero: bool = False              # ticket : « 0 L » saisi sans hauteur en cm (traité comme non saisi, E7)
     estimee: bool = False                 # relevé « Estimation Energy Desk » (P1-10)
     confirmee: bool = True                # False : ticket validé, livraison non confirmée (P1-5)
+    cloturee: bool = False                # avec confirmee=False : ticket clôturé dans ENOC, mais sans quantité réalisée
+
+
+# D10 (version 6) : « non confirmée » est réservé aux tickets qui ne sont pas clôturés dans ENOC
+NON_CONFIRMEE, SANS_QUANTITE = "livraison non confirmée", "clôturée sans quantité réalisée"
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,11 @@ class Mouvement:
     ref: str = ""                           # n° de demande ENOC
     confirmee: bool = True                  # False : quantité approuvée, livraison non confirmée (P1-5)
     statut_enoc: str = ""
+
+    @property
+    def reserve(self) -> str | None:
+        """Pourquoi la quantité n'est pas sûre ; None : quantité réalisée."""
+        return None if self.confirmee else SANS_QUANTITE if self.statut_enoc == "TERMINEE" else NON_CONFIRMEE
 
     @property
     def signe(self) -> float:
@@ -168,11 +178,12 @@ class Borne:
     conversion_incertaine: bool = False   # relevé réel, conversion cm → L incertaine (§ 15.3 : au mieux avec réserve)
     estimee: bool = False                 # valeur estimée (« Estimation Energy Desk », CK à fiabiliser) : jamais certifiable
     confirmee: bool = True                # False : ticket validé non clôturé
+    cloturee: bool = False                # avec confirmee=False : ticket clôturé dans ENOC, mais sans quantité réalisée
 
     @property
     def motif_non_certifiable(self) -> str | None:
         if not self.confirmee:
-            return "livraison non confirmée"
+            return SANS_QUANTITE if self.cloturee else NON_CONFIRMEE
         return "borne estimée" if self.estimee else None
 
     @property
@@ -210,6 +221,14 @@ class HeuresCph(NamedTuple):
     heures: float | None = None
 
 
+def seuil_litres(theo: float | None, regle: dict | None = None) -> float:
+    """Seuil de certification d'un écart. `regle` = {"fixe_l", "pct", "additif"} (`regle_certification.resume`) ; sans elle, max(50 L ; 5 %).
+    Forme additive « 50 L + 10 % » : prête, appliquée seulement si une version de la règle le demande."""
+    r = regle or {}
+    fixe, part = r.get("fixe_l", SEUIL_FIXE_L), r.get("pct", SEUIL_PCT) / 100 * abs(float(theo or 0))
+    return fixe + part if r.get("additif") else max(fixe, part)
+
+
 @dataclass
 class Contexte:
     """Données d'un site partagées par les deux chaînes."""
@@ -223,8 +242,12 @@ class Contexte:
     taux_prec: tuple[float, str] | None = None    # C6 : conso du mois précédent en L/j, et son libellé
     capacite_l: float | None = None
     sans_cuve: bool = False
-    seuil_fixe_l: float = SEUIL_FIXE_L
-    seuil_pct: float = SEUIL_PCT
+    regle: Callable[[tuple[int, int]], dict] | None = None      # D11 : (année, mois) → règle de certification en vigueur le 1er du mois
+
+    def seuil(self, theo: float, mois: tuple[int, int]) -> float:
+        from fuel_tracking.services.regle_certification import resume
+
+        return seuil_litres(theo, resume(self.regle(mois)) if self.regle else None)
 
     def th_jour(self, j: date) -> float | None:
         if self.th is None:
@@ -367,7 +390,7 @@ def valeur_borne(d: Donnee, capacite_l: float | None) -> tuple[float | None, str
 
 
 def borne_de(d: Donnee, v: float) -> Borne:
-    return Borne(d.jour, v, d.source, d.ref, d.conversion_incertaine, d.estimee, d.confirmee)
+    return Borne(d.jour, v, d.source, d.ref, d.conversion_incertaine, d.estimee, d.confirmee, d.cloturee)
 
 
 @dataclass(frozen=True)
@@ -411,7 +434,8 @@ def lire_ticket(t: Ticket, gel: date, age_max_j: int = TICKET_VALIDE_AGE_MAX_J) 
     q = None if q is None else abs(float(q))
     mv = None if not q else Mouvement(j, q, nature, ref=t.ref, confirmee=confirmee, statut_enoc=t.statut)
     do = Donnee(j, REFUELING, quantite_l=None if q is None else (-q if nature == RETRAIT else q), niveau_avant_l=t.avant_l,
-                niveau_apres_l=t.apres_l, ref=t.ref, avant_zero=t.avant_zero, confirmee=confirmee)
+                niveau_apres_l=t.apres_l, ref=t.ref, avant_zero=t.avant_zero, confirmee=confirmee,
+                cloturee=not confirmee and t.statut == "TERMINEE")
     return mv, do, None if mv is not None else "quantité absente"
 
 
@@ -436,8 +460,8 @@ def choisir_fin(donnees: Iterable[Donnee], apres: date, j: date, capacite_l: flo
 
 
 def verdict(variation_retenue: float | None, theo: float | None, pertes_l: float, ctx: Contexte,
-            debut: Borne, fin: Borne | None, flux_non_confirme: bool = False) -> dict:
-    """§ 3.3 et § 15.3 : |écart| ≤ max(50 L ; 5 %) → certifié sans clic ; sinon à qualifier. Borne estimée ou livraison
+            debut: Borne, fin: Borne | None, flux_non_confirme: str = "", mois: tuple[int, int] | None = None) -> dict:
+    """§ 3.3 et § 15.3 : |écart| ≤ max(50 L ; 5 %), seuil de la règle du mois → certifié sans clic ; sinon à qualifier. Borne estimée ou livraison
     non confirmée : jamais certifiable (P1-5, P1-10), l'écart reste affiché."""
     if fin is None:
         return {"statut": PERIODE_OUVERTE, "ecart_l": None, "seuil_l": None, "reserve": False}
@@ -445,9 +469,9 @@ def verdict(variation_retenue: float | None, theo: float | None, pertes_l: float
         return {"statut": NON_CALCULABLE, "ecart_l": None, "seuil_l": None, "reserve": False,
                 "motif": "conso théorique absente sur une partie de la période"}
     ecart = variation_retenue - theo
-    seuil = max(ctx.seuil_fixe_l, ctx.seuil_pct / 100 * abs(theo))
+    seuil = ctx.seuil(theo, mois or (fin.jour.year, fin.jour.month))
     reserve = debut.conversion_incertaine or fin.conversion_incertaine
-    motif = debut.motif_non_certifiable or fin.motif_non_certifiable or ("livraison non confirmée" if flux_non_confirme else None)
+    motif = debut.motif_non_certifiable or fin.motif_non_certifiable or (flux_non_confirme or None)
     if motif:
         return {"statut": NON_CERTIFIABLE, "ecart_l": _r(ecart), "seuil_l": _r(seuil), "reserve": reserve, "motif": motif}
     if abs(ecart) > seuil:
@@ -540,8 +564,8 @@ def bilan_mesure(debut: Borne, fin: Borne | None, ctx: Contexte, au: date | None
         th = ThBilan(None, th.manque, cause=TH_NON_FIABLE)
     if th.manque and fige:
         th = ThBilan(None, th.manque, cause=TH_ENVOYE) if theo_fige is None else th._replace(litres=theo_fige, cause="")
-    nc = any(not m.confirmee and debut.jour < m.jour <= fin.jour for m in ctx.mouvements)
-    v = verdict(retenue, th.litres, p, ctx, debut, fin, nc)
+    nc = motif_flux(m for m in ctx.mouvements if debut.jour < m.jour <= fin.jour)
+    v = verdict(retenue, th.litres, p, ctx, debut, fin, nc, mois)
     if th.cause:
         v["motif"] = f"conso théorique non calculable : {th.cause}"
     elif th.hcph and not v.get("motif"):
@@ -866,6 +890,12 @@ def passage(j0: date, j: date, bilans: Sequence[Bilan], ctx: Contexte, courante:
             "conso_declaree_l": None if courante is None else _r(courante + regul - preg + regul_liv)}
 
 
+def motif_flux(mvts: Iterable[Mouvement]) -> str:
+    """Réserve d'un bilan qui compte des quantités non sûres : un ticket encore ouvert dans ENOC passe avant un ticket clôturé sans quantité."""
+    r = {m.reserve for m in mvts} - {None}
+    return NON_CONFIRMEE if NON_CONFIRMEE in r else next(iter(r), "")
+
+
 def cle_flux(m: Mouvement) -> str:
     return m.ref or f"{m.jour.isoformat()}:{m.nature}"
 
@@ -873,7 +903,8 @@ def cle_flux(m: Mouvement) -> str:
 def entrees_comptees(ctx: Contexte, j0: date, j: date) -> list[dict]:
     """Entrées et retraits comptés dans le mois ]J0 ; J] : enregistrés avec la ligne Finance pour repérer, après le gel, une
     livraison confirmée pour une autre quantité, annulée ou saisie en retard (R6, P1-5)."""
-    return [{"ref": cle_flux(m), "jour": m.jour.isoformat(), "nature": m.nature, "litres": _r(m.signe), "confirmee": m.confirmee}
+    return [{"ref": cle_flux(m), "jour": m.jour.isoformat(), "nature": m.nature, "litres": _r(m.signe), "confirmee": m.confirmee,
+             **({"cloturee": True} if m.reserve == SANS_QUANTITE else {})}
             for m in ctx.mouvements if m.signe and j0 < m.jour <= j and not m.declaree_mois_precedent]
 
 
@@ -955,7 +986,7 @@ def ligne_finance(annee: int, mois: int, sf_prec: float, bilans: Sequence[Bilan]
                 for b in bilans if b.debut.jour <= j and (b.fin is None or b.fin.jour > j0)]
     bouclage = None if declaree is None else sf_prec + livr + rr + rl - pertes - preg - ei - declaree - sfv
     comptees = entrees_comptees(ctx, j0, j)
-    non_conf = [x for x in comptees if not x["confirmee"]]
+    non_conf = [x for x in comptees if not x["confirmee"] and not x.get("cloturee")]
     return {
         "mois": f"{annee}-{mois:02d}", "stock_debut_l": _r(sf_prec), "livraisons_l": _r(livr), "rajouts_retraits_l": _r(rr),
         "pertes_l": _r(pertes), "pertes_regularisees_l": _r(preg), "pertes_sites_solaires_l": 0.0,

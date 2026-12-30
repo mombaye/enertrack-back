@@ -362,6 +362,23 @@ def chaine_comptable_quotidienne(self, reprise: int = 0):
     return r
 
 
+@shared_task(bind=True, name="fuel_tracking.reprendre_tickets_enoc", soft_time_limit=20 * 60, time_limit=25 * 60)
+@_exclusive("reprendre_tickets_enoc", 25 * 60)
+def reprendre_tickets_enoc(self):
+    """D9, D10 (version 6 du 30/12/2026) : tickets ENOC arrivés, clôturés ou corrigés depuis le calcul de la nuit. Seuls leurs sites sont
+    recalculés, sans attendre la nuit suivante."""
+    from fuel_tracking.services import reprise_tickets as RT
+
+    try:
+        r = RT.reprendre()
+    except Exception:
+        logger.exception("[fuel_tracking] Échec de la reprise des tickets ENOC")
+        return {"statut": "erreur"}
+    if r.get("sites"):
+        logger.info("[fuel_tracking] Reprise des tickets ENOC %s : %s site(s), %s", r["mois"], len(r["sites"]), r["statut"])
+    return r
+
+
 @shared_task(bind=True, name="fuel_tracking.controle_quotidien", soft_time_limit=30 * 60, time_limit=40 * 60)
 @_exclusive("controle_quotidien", 45 * 60)
 def controle_quotidien(self):

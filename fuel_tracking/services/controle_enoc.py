@@ -28,7 +28,7 @@ TYPES = {
     RELEVE: "Relevé à faire : cuve vide probable ou conso non estimable",
     HORS_GE: "Livraison sur un site sans GE ni cuve (S5)",
     REFUSE: "Ticket refusé comme borne (la quantité reste une entrée)",
-    RECENT: "Validé non clôturé ou terminé sans quantité : compté, livraison non confirmée",
+    RECENT: "Validé non clôturé, ou clôturé sans quantité réalisée : compté, bilan non certifiable",
     ANCIEN: "Validé non clôturé depuis trop longtemps, non compté",
     NON_INTEGRE: "Ticket terminé mais non compté",
     SANS_REF: "Mouvement sans numéro ENOC, non compté",
@@ -165,7 +165,7 @@ def anomalies(mois: str, au: date | None = None) -> dict:
     notes: list[str] = []
     # A5 : même règle de comptage que la vue Direction = les lignes Finance du mois
     finance = CC.resume(mois)["lignes"]
-    comptees = {(s, x["ref"]) for s, x in CC.non_confirmees(finance)}
+    comptees = {(y["site_id"], x["ref"]) for y in finance for x in CC.mouvements_du_mois(y) if x["statut"] in (cs.NON_CONFIRMEE, cs.SANS_QUANTITE)}
     lo_valide = d0 - timedelta(days=CC.age_max_ticket())     # validée plus tôt : elle relevait déjà de la clôture précédente
     anciens = [0, 0.0]
 

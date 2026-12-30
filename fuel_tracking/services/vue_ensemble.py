@@ -86,7 +86,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     val = lambda k: (synth.get(k) or {}).get("valeur")  # noqa: E731
 
     # ── Certification : règle UNIQUE du module Fuel (lot R1, addendum PO-1 du 17/12/2026) ──
-    from fuel_tracking.services.regle_certification import formule, regle
+    from fuel_tracking.services.regle_certification import formule, formule_seuil, regle
 
     st = lambda r: (av(r).get("certification") or {}).get("statut")  # noqa: E731
     cert = [r for r in ge if st(r) == "CERTIFIE"]
@@ -119,7 +119,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     try:
         from fuel_tracking.services import certification_terrain as CT
         from fuel_tracking.services import chaine_comptable as CC
-        from fuel_tracking.services import chaines_stock as cs
+        from fuel_tracking.services import moteur_unique as MU
 
         pm = CC.premier_mois()
         m_plein = d_from.strftime("%Y-%m") if d_from.day == 1 and (d_to + timedelta(days=1)).day == 1 and d_from.month == d_to.month else None
@@ -129,17 +129,18 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
             if sts:
                 k = CT.compteurs(m_plein)
                 n_c = sum(1 for x in sts.values() if x["certifie"])
-                n_nc = sum(1 for x in sts.values() if x["statut"] in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, CT.NON_CERTIFIE, CT.A_RECERTIFIER))
+                n_nc = sum(1 for x in sts.values() if x["statut"] in CT.NON_CERTIFIES)
+                n_neg = sum(1 for x in sts.values() if x["statut"] == CT.VARIATION_NEGATIVE)      # D3 : même compteur que le filtre, la ligne Total et l'export
                 par_st: dict = {}
                 for x in sts.values():
                     par_st[x["libelle"]] = par_st.get(x["libelle"], 0) + 1
                 # A1 : même périmètre que le reste de la vue ; un site sans bilan terrain sur le mois est dit, jamais retiré en silence
                 n_s = max(sum(1 for r in ge if not (r.get("moteur") or {}).get("hors_chaine")), len(sts))
                 if n_s > len(sts):
-                    par_st["Sans bilan terrain sur le mois"] = n_s - len(sts)
+                    par_st[MU.AUTRES_STATUTS[MU.SANS_BILAN]] = n_s - len(sts)
                 certification.update(certifies=n_c, sites=n_s, sites_bilans_terrain=len(sts),
                                      pct_certifies=round(100 * n_c / n_s),
-                                     non_certifies={"total": n_nc, "ecart": n_nc, "variation_negative": 0, "garde_fou": 0},
+                                     non_certifies={"total": n_nc, "ecart": n_nc - n_neg, "variation_negative": n_neg, "garde_fou": 0},
                                      non_calculables={"total": n_s - n_c - n_nc, "sans_theorique": 0, "sans_variation": 0}, par_statut=par_st,
                                      bilans_terrain=k["bilans"], source="bilans terrain (règle unique, addendum v1.2.1)")
     except Exception:  # noqa: BLE001 — compteur indisponible : l'ancien reste affiché
@@ -158,13 +159,14 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
                 k_ = MU.motif_court((r.get("moteur") or {}).get("motif"))
                 mots[k_] = mots.get(k_, 0) + 1
         mu_ = lambda r: r.get("moteur") or {}  # noqa: E731
-        neg = [r for r in ge if mu_(r).get("conso_negative_l") is not None]      # conso n.d. avec son motif : dit aussi dans la qualité des données
+        neg = [r for r in ge if MU.variation_negative(mu_(r))]      # D3 : le statut « variation négative », un seul compteur
         ncf = [r for r in ge if mu_(r).get("mesurable") and mu_(r).get("non_certifiable")]     # A2
         mes = [r for r in ge if mu_(r).get("mesurable") and not mu_(r).get("non_certifiable")]
-        dans = sum(1 for r in mes if abs(av(r).get("delta_l") or 0) <= max(50.0, 0.05 * abs(MU.theo_comparee(mu_(r)) or 0)))
+        dans = sum(1 for r in mes if av(r).get("dans_seuil"))      # D1 : le verdict de la règle, jamais recalculé ici
+        rg_u = formule_seuil(MU.regle_affichee(ge, d_to))
         certification.update(
             type=mu, motifs_nd=[{"motif": k, "sites": x} for k, x in sorted(mots.items(), key=lambda x: -x[1])],
-            regle="|écart| ≤ max(50 L ; 5 %), entre deux relevés réels (§ 15.3)", regle_version="v1.2.1", ancien_statut=None,
+            regle=f"|écart| ≤ {rg_u}, entre deux relevés réels (§ 15.3)", regle_version="v1.2.1", ancien_statut=None,
             analyse={"mesurables": len(mes), "dans_seuil": dans, "hors_seuil": len(mes) - dans, "non_certifiables": len(ncf),
                      "non_mesurables": sum(1 for r in ge if (r.get("moteur") or {}).get("conso_estimee")), "non_calculables": sum(mots.values())})
         if mu == "ANALYSE":

@@ -1984,10 +1984,18 @@ def seuil_target(code: str | None) -> tuple[str, float, float]:
     return code, float(mini), float(pct) / 100
 
 
-def seuils_target_options(code: str | None) -> dict:
+def _simulation(unique: dict | None) -> dict:
+    """D11 : phrase écrite sous chaque liste de seuils (décembre 2026 et après) ; {} avant : rien ne change."""
+    from fuel_tracking.services.regle_certification import formule_seuil
+
+    return {} if unique is None else {
+        "simulation": f"Simulation d'alerte : ne change pas la certification (règle du process : {formule_seuil(unique)})"}
+
+
+def seuils_target_options(code: str | None, unique: dict | None = None) -> dict:
     """Liste déroulante du bloc « Vs TARGET » : seuil appliqué + choix possibles."""
     return {"code": seuil_target(code)[0], "defaut": SEUIL_TARGET_DEFAUT,
-            "options": [{"code": k, "libelle": v} for k, v in SEUILS_TARGET.items()]}
+            "options": [{"code": k, "libelle": v} for k, v in SEUILS_TARGET.items()], **_simulation(unique)}
 
 
 # Seuil de tolérance du bloc « Vs mois précédent » choisi à l'écran (même principe que le bloc « Vs TARGET ») : mêmes formules
@@ -2002,10 +2010,10 @@ def seuil_mensuel(code: str | None) -> tuple[str, float, float]:
     return code, float(mini), float(pct) / 100
 
 
-def seuils_mensuels_options(code: str | None) -> dict:
+def seuils_mensuels_options(code: str | None, unique: dict | None = None) -> dict:
     """Liste déroulante du bloc « Vs mois précédent » : seuil appliqué + choix possibles."""
     return {"code": seuil_mensuel(code)[0], "defaut": SEUIL_MENSUEL_DEFAUT,
-            "options": [{"code": k, "libelle": v} for k, v in SEUILS_MENSUELS.items()]}
+            "options": [{"code": k, "libelle": v} for k, v in SEUILS_MENSUELS.items()], **_simulation(unique)}
 
 
 def target_alert(delta, est, tgt, mois_n: str | None, var=None, s: float = SEUIL_ALERTE_MENSUELLE_L,
@@ -2954,6 +2962,9 @@ SEUILS_ALERTE = {
     "0_5": "5 % de la conso théorique",
     "0_10": "10 % de la conso théorique",
 }
+# D11 (30/12/2026) : option préparée pour l'Energy Desk, à simuler seulement ; elle ne sert de règle que si une version de la règle la porte
+SEUIL_ADDITIF = "50p10"
+SEUILS_ADDITIFS = {SEUIL_ADDITIF: ("50 L + 10 % de la conso théorique — option à l'étude, pas la règle", {"fixe_l": 50.0, "pct": 10.0, "additif": True})}
 
 
 def seuil_alerte(code: str | None) -> tuple[str, float, float]:
@@ -2970,10 +2981,39 @@ _seuils_sur = lambda base: {**{k: v.replace("de la conso théorique", base) for 
 SEUILS_TARGET, SEUILS_MENSUELS = _seuils_sur("du target"), _seuils_sur("de l'équivalent N-1")
 
 
-def seuils_alerte_options(code: str | None) -> dict:
-    """Liste déroulante de l'écran : seuil appliqué + choix possibles."""
-    return {"code": seuil_alerte(code)[0], "defaut": SEUIL_ALERTE_DEFAUT,
-            "options": [{"code": k, "libelle": v} for k, v in SEUILS_ALERTE.items()]}
+def seuils_alerte_options(code: str | None, unique: dict | None = None) -> dict:
+    """Liste déroulante de l'écran : seuil appliqué + choix possibles. `unique` : règle de certification du mois (décembre 2026 et après) ;
+    D11 : la liste simule une alerte, et le dit ; le choix par défaut est la règle elle-même."""
+    if unique is None:
+        return {"code": seuil_alerte(code)[0], "defaut": SEUIL_ALERTE_DEFAUT, "options": [{"code": k, "libelle": v} for k, v in SEUILS_ALERTE.items()]}
+    from fuel_tracking.services.regle_certification import formule_seuil
+
+    libs = {**SEUILS_ALERTE, SEUIL_ALERTE_DEFAUT: f"{formule_seuil(unique).replace(' %', ' % de la conso théorique')} — règle du process",
+            **{k: v[0] for k, v in SEUILS_ADDITIFS.items()}}
+    return {"code": code if code in libs else SEUIL_ALERTE_DEFAUT, "defaut": SEUIL_ALERTE_DEFAUT, "options": [{"code": k, "libelle": v} for k, v in libs.items()],
+            **_simulation(unique)}
+
+
+def _regle_choisie(code: str | None, unique: dict | None) -> tuple[str, dict]:
+    """Seuil de l'alerte pour une ligne du moteur unique : la règle de certification par défaut, sinon la simulation choisie."""
+    from fuel_tracking.services.regle_certification import DEFAUT, resume
+
+    if code in SEUILS_ADDITIFS:
+        return code, SEUILS_ADDITIFS[code][1]
+    code, mini, pct = seuil_alerte(code)
+    return code, (unique or resume(DEFAUT)) if code == SEUIL_ALERTE_DEFAUT else {"fixe_l": mini, "pct": round(pct * 100, 4), "additif": False}
+
+
+def _formule_regle(r: dict, theo: float) -> str:
+    """D2 : la base du seuil est écrite, au dixième de litre : « max(50 L ; 5 % × 1 199,7 L) »."""
+    p = f"{r['pct']:g} % × {_l1(theo)}"
+    if r["additif"]:
+        return f"{r['fixe_l']:g} L + {p}"
+    return f"max({r['fixe_l']:g} L ; {p})" if r["fixe_l"] and r["pct"] else f"{r['fixe_l']:g} L fixe" if r["fixe_l"] else p
+
+
+def _l1(v: float) -> str:
+    return f"{v:,.1f} L".replace(",", " ").replace(".", ",")
 
 
 def _seuil_formule(mini: float, pct: float, theo: float) -> str:
@@ -3000,6 +3040,7 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
         clôture est renseigné (même règle que la synthèse) ; volé / vidangé : RAV_PERTES_CALCUL (fichier de clôture) ;
         négative conservée ;
       - delta_l = conso théorique retenue − variation de stock (moteur unique : conso du mois hors régularisations d'un mois déjà envoyé) ;
+      - moteur unique (décembre 2026 et après, D1 et D2) : voir `verdict_unique` ; avant :
       - grande_difference : « Oui » si |DELTA| > 100 L, « Non » sinon ;
       - alerte : « Conforme » si |DELTA| ≤ tolérance, « En écart » sinon (à instruire) ; tolérance = seuil choisi à l'écran
         (`seuil`, voir SEUILS_ALERTE), par défaut max(50 L ; 5 % × conso théorique).
@@ -3013,15 +3054,9 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
     nj = _interval_days(r)
     jmin, jmax = interval_bounds()
     mu = r.get("moteur")
-    theo_c = theo        # théorique qui sert à l'écart et au seuil
     if mu is not None:   # moteur unique (P1-11) : conso du bilan, jamais recalculée ici
-        from fuel_tracking.services.moteur_unique import theo_comparee
-
-        cmp_, theo_c = f(mu.get("conso_comparee_l")), f(theo_comparee(mu))
-        if e.get("tm_non_fiable"):       # C9.2 : 0 h lue alors que la cuve a baissé, aucun écart à lire
-            theo_c = None
-        var, var_motif = f(mu.get("conso_l")), None if mu.get("conso_l") is not None else (mu.get("motif") or "conso non calculable")
-    elif ini is None or fin is None:
+        return _analyse_unique(r, mu, e, theo, theo_motif, seuil)
+    if ini is None or fin is None:
         var, var_motif = None, " et ".join(m for m, v in (("stock initial retenu n.d.", ini), ("stock final retenu n.d.", fin)) if v is None)
     elif _app_month(r) and not _custom(r) and nj is not None and not jmin <= nj <= jmax:
         # R-10 (spec v1.2) : intervalle hors [10 ; 45] j → prorata non fiable, variation non validable
@@ -3036,20 +3071,14 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
             - sum(f(rv.get(k)) or 0 for k in ("retrait_l", *RAV_PERTES_CALCUL)) - fin
         var, var_motif = round(var, 3), None
     seuil, mini, pct = seuil_alerte(seuil)
-    tol = round(max(mini, pct * abs(theo_c)), 3) if theo_c is not None else None
-    tol_formule = f"{_seuil_formule(mini, pct, theo_c)} = {_l0(tol)}" if tol is not None else None
+    tol = round(max(mini, pct * abs(theo)), 3) if theo is not None else None
+    tol_formule = f"{_seuil_formule(mini, pct, theo)} = {_l0(tol)}" if tol is not None else None
     alerte = alerte_motif = alerte_detail = None
-    borne_est = bool(mu and mu.get("borne_estimee"))
-    if borne_est and var is not None:      # C8.4 : ni écart, ni verdict sur une borne estimée
-        delta, grand, motif = None, None, f"{BORNE_ESTIMEE_ND} : {mu.get('borne_estimee_motif') or 'aucun relevé réel de fin'}"
-        alerte_detail = f"Écart non mesurable, borne estimée ({mu.get('borne_estimee_motif') or 'aucun relevé réel de fin'}). Relevé réel à faire."
-    elif theo_c is None or var is None:
+    if theo is None or var is None:
         delta, grand = None, None
         motif = " ; ".join(m for m in (theo_motif and f"Conso théorique : {theo_motif}", var_motif and f"Variation de stock : {var_motif}") if m)
-    elif mu is not None and not mu.get("mesurable"):   # P1-14 : fin estimée → rien n'est mesuré
-        delta, grand, motif = None, None, "écart non mesurable : " + (mu.get("motif") or "fin de période estimée")
     else:
-        base = cmp_ if mu is not None and cmp_ is not None else var
+        base, theo_c = var, theo
         delta = round(theo_c - base, 3)
         grand, motif = ("Oui" if abs(delta) > SEUIL_GRANDE_DIFFERENCE_L else "Non"), None
         ok = abs(delta) <= tol
@@ -3069,27 +3098,7 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
             alerte_detail = (f"Le stock a baissé de {_l0(base)} alors que le GE aurait dû consommer {_l0(theo_c)} : "
                              f"{_l0(abs(delta))} de moins que prévu ({tol_txt}). À vérifier sur site : stock relevé faux, "
                              "mouvement mal saisi dans ENOC, ou site qui fonctionne anormalement.")
-        if mu is not None and mu.get("type") in ("MOIS", "MOIS_MULTIPLES"):
-            from fuel_tracking.services.moteur_unique import motif_bilan
-
-            bt = motif_bilan(mu)
-            if ok and bt:                              # § 15.3 : le bilan terrain décide, pas la seule part du mois
-                alerte, alerte_motif = ALERTE_ECART, bt
-                alerte_detail = f"Écart du mois de {_l0(abs(delta))}, dans la {tol_txt}, mais {bt}."
-            elif not ok and mu.get("certifie"):
-                alerte_detail = (f"Écart du mois de {_l0(abs(delta))} ({tol_txt}), déjà traité : bilan terrain « "
-                                 f"{mu.get('certification_libelle') or 'certifié'} ». Rien à qualifier.")
-            elif ok and (mu.get("certification") and not mu.get("certifie") and not mu.get("non_certifiable")):
-                from fuel_tracking.services.moteur_unique import motif_non_certifie      # dans le seuil, mais pas encore certifié
-
-                alerte_detail = alerte_detail.replace("Rien à faire.", f"Pas certifié : {motif_non_certifie(mu)}.")
-        if mu is not None and abs(base - var) > 0.5:
-            alerte_detail += f" La régularisation d'un mois déjà envoyé ({_l0(var - base)}) n'est pas dans cet écart."
-    non_cert = (mu or {}).get("non_certifiable")
-    if non_cert and delta is not None:     # A2 : écart donné pour information, ni « dans le seuil » ni « hors seuil »
-        alerte, alerte_motif = None, f"non certifiable : {non_cert}"
-        alerte_detail = f"Écart de {_l0(abs(delta))} donné pour information : {non_cert}. À revoir quand un relevé réel ou la clôture du ticket sera là."
-    if var is not None and var < 0 and not borne_est and (mu is None or mu.get("mesurable")):
+    if var is not None and var < 0:
         alerte = ALERTE_VAR_NEGATIVE
         alerte_motif = f"variation de stock négative ({_l0(var)}) : stock ou mouvement à corriger avant comparaison"
         alerte_detail = (f"Le stock a augmenté de {_l0(abs(var))} de plus que les livraisons enregistrées : c'est impossible. "
@@ -3099,21 +3108,111 @@ def stock_vs_theoretical(r: dict, seuil: str | None = None) -> dict:
 
     # Lot R1 (addendum PO-1, 17/12/2026) : statut de la règle UNIQUE du module Fuel, sur la conso retenue (variation nette des
     # pertes qualifiées) ; règle en vigueur à la fin de la période. L'ancienne « Alerte App Fuel » reste à côté (§ 1.4).
-    if mu is not None:
-        from fuel_tracking.services import moteur_unique as MU
-
-        cert = MU.certification(r)   # bilans terrain (§ 15.3) ; période d'analyse : jamais certifiée
-    else:
-        cert = certifier(theo, var, jour=(r.get("periode") or {}).get("fin"))
-    if mu is None and cert["statut"] == "NON_CALCULABLE" and (theo is None or var is None):
+    cert = certifier(theo, var, jour=(r.get("periode") or {}).get("fin"))
+    if cert["statut"] == "NON_CALCULABLE" and (theo is None or var is None):
         cert["motif"] = motif or cert["motif"]
-    return {**_mesure_affichee(mu, e, var, var_motif), "conso_theorique_retenue_l": theo, "conso_theorique_motif": theo_motif, "variation_l": var, "variation_motif": var_motif,
-            "certification": cert, "non_certifiable": non_cert, "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": SEUIL_GRANDE_DIFFERENCE_L,
+    return {**_mesure_affichee(None, e, var, var_motif), "conso_theorique_retenue_l": theo, "conso_theorique_motif": theo_motif, "variation_l": var, "variation_motif": var_motif,
+            "certification": cert, "non_certifiable": None, "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": SEUIL_GRANDE_DIFFERENCE_L,
             "tolerance_l": tol, "tolerance_formule": tol_formule, "seuil_code": seuil, "alerte": alerte, "alerte_motif": alerte_motif or (motif if alerte is None else None),
             "alerte_detail": alerte_detail or (f"Calcul impossible : {motif}." if motif else None)}
 
 
 BORNE_ESTIMEE_ND = "n.d. — borne estimée"
+
+
+def _analyse_unique(r: dict, mu: dict, e: dict, theo: float | None, theo_motif: str | None, code: str | None) -> dict:
+    """Bloc « analyse_variation » d'une ligne du moteur unique (décembre 2026 et après). Corrections v6 du 30/12/2026 :
+      - D1 : l'analyse n° 3 et l'alerte lisent le DELTA affiché (théorique − variation mesurée, entre deux relevés réels) contre un seul seuil :
+        |DELTA| > seuil → « Oui » et « En écart » ; sinon « Non » et « Conforme ». Avec la règle du process, c'est aussi la règle de certification.
+        Plusieurs bilans dans le mois : chacun a son seuil, comme la certification.
+      - D2 : le seuil se calcule sur la théorique de ce DELTA ; sans DELTA, sur la théorique affichée de la ligne. Sa base est écrite.
+      - D3 : « Variation négative » est le statut du site, jamais une seconde définition.
+      - D11 : un autre seuil choisi à l'écran simule l'alerte ; `certifiable_avec_seuil` dit ce qu'il donnerait, la certification ne bouge pas."""
+    from fuel_tracking.services import moteur_unique as MU
+
+    f = lambda v: None if v is None else float(v)  # noqa: E731
+    fiable = not e.get("tm_non_fiable")            # C9.2 : 0 h lue alors que la cuve a baissé, aucun écart à lire
+    var = f(mu.get("conso_l"))
+    var_motif = None if var is not None else (mu.get("motif") or "conso non calculable")
+    cmp_, theo_c = f(mu.get("conso_comparee_l")), f(MU.theo_comparee(mu)) if fiable else None
+    aff = _mesure_affichee(mu, e, var, var_motif)
+    borne_est, mois = bool(mu.get("borne_estimee")), mu.get("type") in ("MOIS", "MOIS_MULTIPLES")
+    mesurable = bool(mu.get("mesurable")) and not borne_est and theo_c is not None and var is not None
+    delta = round(theo_c - (cmp_ if cmp_ is not None else var), 3) if mesurable else None      # part de la période affichée (totaux)
+    ecart, base = aff["delta_mesure_l"], aff["theorique_mesuree_l"]
+    if ecart is None or base is None:
+        ecart, base = delta, theo_c if delta is not None else theo if theo is not None else theo_c
+    parts = [(p["conso_theorique_l"], p["conso_theorique_l"] - p["variation_l"]) for p in (mu.get("mesure") or {}).get("parts") or []
+             if p.get("conso_theorique_l") is not None] if aff["delta_mesure_l"] is not None else []
+    parts = parts if len(parts) > 1 else [(base, ecart)] if ecart is not None else []
+
+    code, choisi = _regle_choisie(code, mu.get("regle"))
+    from fuel_tracking.services.chaines_stock import seuil_litres
+    from fuel_tracking.services.regle_certification import formule_seuil
+
+    seuils = [seuil_litres(t, choisi) for t, _ in parts] or ([seuil_litres(base, choisi)] if base is not None else [])
+    tol = round(sum(seuils), 3) if seuils else None
+    formule = " ; ".join(_formule_regle(choisi, t) for t, _ in parts) if len(parts) > 1 else _formule_regle(choisi, base) if base is not None else None
+    dedans = lambda rg: all(abs(d) <= seuil_litres(t, rg) for t, d in parts)  # noqa: E731
+    negatif, non_cert = MU.variation_negative(mu), mu.get("non_certifiable")
+    lisible = bool(parts) and not non_cert and (mesurable or negatif)      # A2 : une borne ou une livraison estimée ne donne aucun verdict
+
+    alerte = alerte_motif = alerte_detail = grand = motif = dans = None
+    if borne_est and var is not None:      # C8.4 : ni écart, ni verdict sur une borne estimée
+        motif = f"{BORNE_ESTIMEE_ND} : {mu.get('borne_estimee_motif') or 'aucun relevé réel de fin'}"
+        alerte_detail = f"Écart non mesurable, borne estimée ({mu.get('borne_estimee_motif') or 'aucun relevé réel de fin'}). Relevé réel à faire."
+    elif theo_c is None or var is None:
+        motif = " ; ".join(m for m in (theo_motif and f"Conso théorique : {theo_motif}", var_motif and f"Variation de stock : {var_motif}") if m)
+    elif not mesurable:                    # P1-14 : fin estimée → rien n'est mesuré
+        motif = "écart non mesurable : " + (mu.get("motif") or "fin de période estimée")
+    if lisible:
+        ok, dans = dedans(choisi), dedans(mu.get("regle"))
+        grand, alerte = ("Non", ALERTE_CONFORME) if ok else ("Oui", ALERTE_ECART)
+        m = mu.get("mesure") or {}
+        j = lambda x: f"{x[8:10]}/{x[5:7]}"  # noqa: E731
+        ou = f", du {j(m['debut'])} au {j(m['fin'])}" if m.get("debut") and aff["delta_mesure_l"] is not None else ""
+        plus = f" ; {len(parts)} bilans, chacun contre son seuil" if len(parts) > 1 else ""
+        alerte_motif = f"écart {_l1(abs(ecart))} {'≤' if ok else '>'} seuil {_l1(tol)} ({formule}){plus}"
+        if len(parts) > 1 and not ok and abs(ecart) <= tol:
+            alerte_motif = f"au moins un des {len(parts)} bilans du mois dépasse son seuil ({formule}), même si leur somme ({_l1(abs(ecart))}) n'en dit rien"
+        conso = base - ecart
+        alerte_detail = f"Conso mesurée {_l0(conso)}, conso théorique {_l0(base)}{ou} : écart de {_l0(abs(ecart))}, seuil {_l0(tol)}{plus}. "
+        if ok and mois and mu.get("certification") and not mu.get("certifie"):
+            alerte_detail += f"Dans le seuil, pas certifié : {MU.motif_non_certifie(mu)}."
+        elif ok:
+            alerte_detail += "Rien à faire."
+        elif mu.get("certifie"):
+            alerte_detail += f"Déjà traité : bilan terrain « {mu.get('certification_libelle') or 'certifié'} ». Rien à qualifier."
+        else:
+            alerte_detail += ("De trop : à vérifier sur site (vol, relevé faux ou mouvement mal saisi dans ENOC)." if ecart < 0 else
+                              "De moins que prévu : à vérifier sur site (relevé faux, mouvement mal saisi dans ENOC ou site qui fonctionne anormalement).")
+        if cmp_ is not None and var is not None and abs(cmp_ - var) > 0.5:
+            alerte_detail += f" La régularisation d'un mois déjà envoyé ({_l0(var - cmp_)}) n'est pas dans cet écart."
+    elif non_cert and ecart is not None:   # A2 : écart donné pour information, ni « dans le seuil » ni « hors seuil »
+        alerte_motif = f"non certifiable : {non_cert}"
+        alerte_detail = f"Écart de {_l0(abs(ecart))} donné pour information : {non_cert}. À revoir quand un relevé réel ou la clôture du ticket sera là."
+    if negatif:                            # D3 : le statut du site, le même dans la vue Direction, le filtre et la ligne Total
+        alerte, alerte_motif = ALERTE_VAR_NEGATIVE, MU.motif_negatif(mu)
+        alerte_detail = (alerte_motif[0].upper() + alerte_motif[1:] + ". À corriger avant toute comparaison avec la conso théorique.")
+
+    simule, certifiable, cert_motif = code != SEUIL_ALERTE_DEFAUT, None, None
+    if not mois:
+        cert_motif = "période d'analyse, jamais certifiée : choisir un mois entier"
+    elif mu.get("hors_chaine") or mu.get("mois_bloque"):
+        cert_motif = mu.get("motif")
+    elif lisible and not negatif:
+        certifiable = "Oui" if ok or mu.get("certifie") else "Non"
+        cert_motif = (alerte_motif + (" ; relevé converti avec réserve : décision du validateur" if ok and "RESERVE" in str(mu.get("certification")) else "")) if not mu.get("certifie") else f"déjà certifié avec la règle du process, {formule_seuil(mu.get('regle'))}"
+    else:
+        certifiable = "Non"
+        cert_motif = "aucun seuil ne le certifie : " + str((alerte_motif if negatif else None) or non_cert or motif or mu.get("certification_libelle") or "aucun écart mesuré")
+    return {**aff, "conso_theorique_retenue_l": theo, "conso_theorique_motif": theo_motif, "variation_l": var, "variation_motif": var_motif,
+            "certification": MU.certification(r), "non_certifiable": non_cert, "delta_l": delta, "grande_difference": grand, "motif": motif, "seuil_l": tol,
+            "tolerance_l": tol, "tolerance_formule": None if tol is None else f"{formule} = {_l1(tol)}", "tolerance_base_l": None if len(parts) > 1 else base,
+            "seuil_code": code, "seuil_simule": simule, "dans_seuil": dans, "seuil_certification_l": round(sum(seuil_litres(t, mu.get("regle")) for t, _ in parts), 3) if parts else None,
+            "certifiable_avec_seuil": certifiable, "certifiable_motif": cert_motif,
+            "alerte": alerte, "alerte_motif": alerte_motif or (motif if alerte is None else None),
+            "alerte_detail": alerte_detail or (f"Calcul impossible : {motif}." if motif else None)}
 
 
 def _mesure_affichee(mu: dict | None, e: dict, var: float | None, var_motif: str | None) -> dict:
@@ -3561,7 +3660,9 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             a, b = file_dates(r, lines)
             n_rec = rt.get("jours_recus")
             _et.update(_regle_v5=True, tm_jours_recus=n_rec, tm_fenetre_debut=(a + timedelta(days=1)).isoformat() if a else None,
-                       tm_fenetre_fin=min(b, a + timedelta(days=n_rec)).isoformat() if a and b and n_rec else None)
+                       tm_fenetre_fin=min(b, a + timedelta(days=n_rec)).isoformat() if a and b and n_rec else None, tm_secteur=secteur_declare(r["inventaire"]))
+            if _et["tm_secteur"]:      # D6 : la Base GE en vigueur décide ; une correction de sa colonne « On-grid / Off-grid » suffit
+                _et["tm_rectifier_off_grid"] = False
             if di.get("jour") and a:
                 _et["tm_index_fms_jours"] = (di["jour"] - a).days
                 if _et.get("tm_controleur_h") is not None:
@@ -3672,6 +3773,14 @@ def coherence_inventaire(rows: list[dict]) -> None:
 # Visibilité de chaque source de temps de marche GE sur la période d'observation (décision du 26/11/2026) : seule une
 # source vue sur PLUS de 50 % de la période entre dans le choix du temps de marche retenu.
 TM_VISIBILITE_MIN_PCT = 50.0
+
+
+def secteur_declare(inv: dict) -> str | None:
+    """D6 (30/12/2026) : le redresseur ne remplace day_dg_on que sur un site sans secteur. Rend la référence qui dit « secteur » (Base GE, sinon Snowflake)."""
+    from fuel_tracking.services.cph_engine import is_off_grid
+
+    v = inv.get("on_grid")
+    return f"{'Base GE' if (inv.get('sources') or {}).get('on_grid') else 'inventaire Snowflake'} : {v}" if is_off_grid(v) is False else None
 
 
 def fusion_inventaire(inv: dict, inv_b: dict, fichier: str | None, champs) -> dict:
@@ -3919,6 +4028,10 @@ def retained_runtime(e: dict) -> dict:
             out[f"{k}_ecart_motif"] = bad[k]
         else:
             out[f"{k}_ecart_motif"] = None
+    if v5 and e.get("tm_secteur") and e.get("tm_rectifier_h") is not None and e.get("tm_dg_on_h") is None:
+        out["tm_rectifier_ecart_motif"] = (f"non retenu : site avec secteur ({e['tm_secteur']}), le redresseur tourne aussi sur le réseau, "
+                                           "ses heures ne sont pas celles du GE")
+        ecartees.append("day_rectifier_on (site avec secteur)")
     keep = [(h, src) for k, _, src, h in cands if not bad.get(k)]
     out["tm_retenu_h"], out["tm_source"] = keep[0] if keep else (None, None)
     if v5:
@@ -4078,7 +4191,7 @@ TOTAL_COUNTS = {"estimation_theorique": ("fabricant_ge", "type_ge", "source_ge",
                 "stock_final_terrain": ("date",), "dernier_releve": ("date", "fms_date")}
 # Colonnes à deux valeurs : « total » = nombre de sites avec la valeur signalée (1ʳᵉ), `sites` = nombre de sites renseignés
 TOTAL_OUI = {"estimation_theorique": {"tm_terrain_controle": ("En écart", "Cohérent", "Non comparable")},
-             "analyse_variation": {"grande_difference": ("Oui", "Non"),
+             "analyse_variation": {"grande_difference": ("Oui", "Non"), "certifiable_avec_seuil": ("Oui", "Non"),
                                    "alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)},
              "analyse_mensuelle": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)},
              "analyse_target": {"alerte": (ALERTE_ECART, ALERTE_CONFORME, ALERTE_VAR_NEGATIVE)}}

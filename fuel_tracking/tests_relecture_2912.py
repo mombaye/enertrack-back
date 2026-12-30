@@ -298,8 +298,9 @@ class PasEncoreCertifie(Base):
         self.gardien("X", D31, 370)                                                          # 10 L d'écart, seuil 50 L
         self.base_ge("X")
         self.mois()
+        vrai = CT.statuts_par_site("2026-12")
         for statut, mot in ((cs.A_VALIDER_RESERVE, "avec réserve"), (CT.NON_CERTIFIE, "contesté"), (CT.A_RECERTIFIER, "recertifier")):
-            with self.subTest(statut), mock.patch.object(CT, "statuts_par_site", return_value={"X": {"statut": statut, "certifie": False, "libelle": "x", "bilan": None}}):
+            with self.subTest(statut), mock.patch.object(CT, "statuts_par_site", return_value={"X": {**vrai["X"], "statut": statut, "statut_bilan": statut, "certifie": False, "bilan": None}}):
                 cache.clear()
                 with _au():
                     r = self.ecran(D1, D31)[0][0]
@@ -327,8 +328,10 @@ class BilanPlusLongQueLeMois(Base):
         av = r["analyse_variation"]
         self.assertEqual(av["alerte"], "En écart")
         self.assertNotIn("Rien à faire", av["alerte_detail"])
-        for x in (av["alerte_detail"], av["certification"]["motif"], v["certification_unique"]["motif"]):
+        for x in (av["certification"]["motif"], v["certification_unique"]["motif"]):
             self.assertIn("le bilan terrain du 05/11 au 31/12 dépasse son seuil (80 L > 56 L)", x)
+        self.assertIn("du 05/11 au 31/12 : écart de 80 L, seuil 56 L", av["alerte_detail"])       # D1 (30/12) : le verdict lit le même écart que la certification
+        self.assertEqual((av["grande_difference"], round(av["delta_mesure_l"]), round(av["tolerance_l"])), ("Oui", -80, 56))
         x = b["tickets"]["lignes"][0]
         self.assertEqual((x["site_id"], round(x["bilan_terrain"]["ecart_l"]), round(x["bilan_terrain"]["seuil_l"])), ("S", 80, 56))
 
