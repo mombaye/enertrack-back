@@ -344,6 +344,26 @@ def motif_court(motif: str | None) -> str:
     return m if len(m) < 80 else m[:77] + "…"
 
 
+RELEVER = "Relever la cuve en fin de mois (du dernier jour à J+5)"
+# Motif regroupé → (titre court, quoi faire) : tableau « Sites sans conso » de la vue d'ensemble
+MOTIFS_CLAIRS = (
+    ("conso négative", "Conso négative", "Corriger dans ENOC la livraison manquante ou le relevé faux"),
+    ("sans GE ni cuve", "Site livré, mais sans GE ni cuve", "Vérifier la livraison dans ENOC ; si le site a un GE, l'ajouter à la Base GE et à la Base cuves"),
+    ("0 L/j sur un site ravitaillé", "0 L/j calculé, mais le site a été ravitaillé", f"{RELEVER} ; vérifier les heures de marche ou le CPH du GE"),
+    ("0 L/j avec du carburant", "0 L/j calculé, mais la cuve contient du carburant", f"{RELEVER} : le relevé dira si le GE a tourné"),
+    ("GE en marche mais 0 L", "Le GE tourne, mais 0 L calculé", "Compléter le CPH du GE (type et puissance), ou vérifier ses heures de marche"),
+    ("conso non estimable", "Ni heures, ni CPH, ni conso du mois précédent", f"{RELEVER}, ou compléter les heures de marche et le CPH"),
+    ("relevé de départ après", "Premier relevé du site après la période", "Choisir une période qui va au-delà de ce relevé"),
+    ("non figé", "Site absent de la clôture de novembre", "Ajouter le site et son stock au fichier de clôture"),
+    ("aucun relevé réel", "Aucun relevé réel de la cuve", RELEVER),
+)
+
+
+def motif_clair(motif: str) -> dict:
+    """Titre court et action d'un motif regroupé ; motif inconnu : gardé tel quel, sans inventer d'action."""
+    return next(({"titre": t, "a_faire": a} for cle, t, a in MOTIFS_CLAIRS if cle in motif), {"titre": motif, "a_faire": None})
+
+
 def theo_comparee(x: dict) -> float | None:
     """Théorique qui sert à l'écart et au seuil : heures × CPH ramenées à tous les jours de la période, comme la conso comparée."""
     return x.get("theorique_comparee_l") if x.get("theorique_comparee_l") is not None else x.get("conso_theorique_l")
@@ -381,7 +401,7 @@ def perimetre(rows: list[dict], d1: date, d2: date) -> dict:
             hc.setdefault("sans cuve (clôture de novembre)" if s in sc else "absent de la clôture de novembre (import S5)", []).append(s)
         elif vals[s].get("conso_l") is None:
             motifs.setdefault(motif_court(vals[s].get("motif")), []).append(s)
-    dits = lambda d: [{"motif": k, "sites": len(l_), "ids": sorted(l_)[:20]} for k, l_ in sorted(d.items(), key=lambda x: -len(x[1]))]  # noqa: E731
+    dits = lambda d: [{"motif": k, "sites": len(l_), "ids": sorted(l_), **motif_clair(k)} for k, l_ in sorted(d.items(), key=lambda x: -len(x[1]))]  # noqa: E731
     hors = sum(1 for x in rows if x.get("hors_tableau"))
     n_hc = sum(len(x) for x in hc.values())
     return {"sites": len(ids) - n_hc, "calcules": len(calc), "exclus": dits(motifs), "hors_chaine": {"sites": n_hc, "motifs": dits(hc)},

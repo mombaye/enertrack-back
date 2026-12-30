@@ -540,6 +540,29 @@ class PointsA(Base):
         self.assertEqual((pe["sites"], ce["sites"]), (pe["calcules"] + r["controles"]["non_calculables"]["nb"],) * 2)
         self.assertEqual([x["motif"] for x in pe["hors_chaine"]["motifs"] if "ABSENT" in x["ids"]], ["absent de la clôture de novembre (import S5)"])
 
+    def test_tous_les_motifs_sont_dits_et_leur_somme_est_le_total(self):
+        """30/12/2026 : la carte s'arrêtait aux 4 premiers motifs, 5 sites sur 125 restaient sans explication."""
+        sites = [f"SIM_{k}" for k in range(6)]
+        for s in sites:
+            demarrage(s, ck=500, cm=500)
+            self.rythme[s] = None                       # ni heures, ni CPH, ni mois précédent : conso n.d.
+        self.base_ge(*sites)
+        self.mois(au=AU)
+        n = iter(range(1000))
+        with mock.patch.object(MU, "motif_court", side_effect=lambda m: f"motif {next(n)}"):      # six motifs différents
+            p = self.conso()["vue_ensemble"]
+        i = next(x for x in p["indicateurs"] if x["cle"] == "conso_variation_l")
+        self.assertEqual((i["sites_nd"], len(i["motif_nd"].split(" ; "))), (6, 6))
+        e = p["perimetre"]["exclus"]
+        self.assertEqual((sum(x["sites"] for x in e), sorted(s for x in e for s in x["ids"])), (6, sites))
+
+    def test_chaque_motif_a_son_titre_et_son_action(self):
+        for brut in ("conso négative de 12 L", "livraison sur un site sans GE ni cuve (S5)", "non estimable : 0 L/j alors que le site a reçu 400 L", "GE : 0 L/j alors que la cuve contient 80 L",
+                     "non estimable : une source voit le GE tourner", "conso non estimable jusqu'au 31/12", "relevé de départ du 05/12", "stock au 1er non figé", "aucun relevé réel"):
+            x = MU.motif_clair(MU.motif_court(brut))
+            self.assertTrue(x["a_faire"] and len(x["titre"]) < 60, (brut, x))
+        self.assertEqual(MU.motif_clair("motif nouveau"), {"titre": "motif nouveau", "a_faire": None})
+
     def test_a1_non_confirmees_du_mois_seulement(self):
         self.parc()
         ticket("JANV", "OK1", valide=D(2027, 1, 3), approuve=70, statut="validated")

@@ -234,7 +234,7 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
     ]
     if mu:
         a_ = certification["analyse"]
-        nd = " ; ".join(f"{x['sites']} site(s) : {x['motif']}" for x in certification["motifs_nd"][:4]) or None
+        nd = " ; ".join(f"{x['sites']} site(s) : {x['motif']}" for x in certification["motifs_nd"]) or None      # tous les motifs : leur somme est le total
         mois_ = mu != "ANALYSE"
         textes = {
             "conso_theorique_l": "Σ heures GE retenues × CPH, du premier au dernier jour reçu de la période.",

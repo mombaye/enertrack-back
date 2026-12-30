@@ -209,6 +209,7 @@ class Themes(Base):
         self.site("SOLAIRE", ck=0, cm=0, sans_cuve=True)
         ticket("L2", "SOLAIRE", reel_le=D(2026, 12, 10), reel=130, approuve=130)
         self.base_ge("AUTRE")
+        FuelImportBatch.objects.filter(source_type="BASE_GE").update(received_at=dt(D(2026, 12, 17)))      # date fixe : reçu avant le jour de l'audit
         self.cap = None
         FuelImportBatch.objects.create(source_type="LOLIFORCE", file_name="Loliforce_nov.xlsx", file_hash="lo", status="ACCEPTED", received_at=dt(D(2026, 12, 2)),
                                        declared_period_start=D(2026, 11, 1), declared_period_end=D(2026, 11, 30))

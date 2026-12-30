@@ -93,6 +93,13 @@ class MvpEnocStatusTests(MvpAppBase):
 
 
 class MvpStockOriginTests(MvpBase):
+    def setUp(self):
+        """La période de test glisse avec la date du jour : le début des stocks de l'application la suit, elle reste « historique »."""
+        super().setUp()
+        ov = override_settings(FUEL_APP_STOCK_START=(self.end + timedelta(days=1)).date().isoformat())
+        ov.enable()
+        self.addCleanup(ov.disable)
+
     # Étape 1 — période historique (septembre, octobre 2026 : avant FUEL_APP_STOCK_START) : stocks initial ET final = Closing
     def test_historical_period_initial_and_final_from_closing(self):
         self.obs(900, self.start + timedelta(hours=2))                       # gardiennage fichier (Loliforce) : ignoré
