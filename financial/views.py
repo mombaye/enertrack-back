@@ -2230,16 +2230,18 @@ class SuiviConsoView(APIView):
         last_run = FinancialConsoSyncRun.objects.exclude(
             status=FinancialConsoSyncRun.Status.RUNNING
         ).order_by("-started_at").first()
+        from core.sync_freshness import masquer_identifiants
+
         sources = {
             "snowflake": {
                 "connected": bool(last_run) and not bool(last_run.snowflake_error),
                 "last_run_at": (last_run.finished_at or last_run.started_at) if last_run else None,
-                "error": last_run.snowflake_error if last_run else None,
+                "error": masquer_identifiants(last_run.snowflake_error) if last_run else None,
             },
             "solar": {
                 "connected": bool(last_run) and not bool(last_run.solar_error),
                 "last_run_at": (last_run.finished_at or last_run.started_at) if last_run else None,
-                "error": last_run.solar_error if last_run else None,
+                "error": masquer_identifiants(last_run.solar_error) if last_run else None,
             },
         }
 

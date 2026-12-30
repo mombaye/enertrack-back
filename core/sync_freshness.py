@@ -57,6 +57,9 @@ def sync_freshness(now=None) -> dict:
         Run = apps.get_model(app, modele)
         dernier = Run.objects.order_by("-started_at").first()
         succes = Run.objects.filter(status="SUCCESS").order_by("-started_at").first()
+        # dernière exécution terminée : une source illisible (Snowflake injoignable) peut être notée sur une exécution « SUCCESS »
+        fini = Run.objects.exclude(status="RUNNING").order_by("-started_at").first()
+        illisible = " | ".join(x for x in (getattr(fini, "snowflake_error", None), getattr(fini, "solar_error", None)) if x)
         max_age = _max_age(cle, defaut)
         quand = (succes.finished_at or succes.started_at) if succes else None
         age = int((now - quand).total_seconds() // 60) if quand else None
@@ -64,6 +67,8 @@ def sync_freshness(now=None) -> dict:
         lignes.append({
             "cle": cle, "libelle": libelle, "planification": planification, "etat": etat,
             "dernier_succes": quand, "age_minutes": age, "age_max_minutes": max_age,
+            "connecte": etat == A_JOUR and fini.status != "FAILED" and not illisible,
+            "erreur_source": (masquer_identifiants(illisible) or "")[:300] or None,
             "derniere_execution": {
                 "statut": dernier.status, "debut": dernier.started_at, "fin": dernier.finished_at,
                 "erreur": masquer_identifiants((getattr(dernier, "error_message", None) or "")[:300]) or None,

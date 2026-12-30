@@ -8,6 +8,7 @@ from rest_framework.test import APIClient
 
 from core.sync_freshness import A_JOUR, EN_RETARD, JAMAIS, sync_freshness
 from core.tasks import check_sync_freshness
+from financial.models import FinancialConsoSyncRun
 from fuel_tracking.models import FuelEnocSyncRun, FuelStockSyncRun
 
 
@@ -41,6 +42,21 @@ class SyncFreshnessTests(TestCase):
         self.assertEqual(s["etat"], EN_RETARD)
         self.assertEqual(s["derniere_execution"]["statut"], "FAILED")
         self.assertEqual(s["derniere_execution"]["erreur"], "Snowflake injoignable")
+
+    def test_connexion_snowflake(self):
+        """Affichée dans l'en-tête de « Conso & estimation »."""
+        self.assertIs(self.etat("financial_conso")["connecte"], False)            # jamais synchronisé
+        run(FinancialConsoSyncRun, "SUCCESS", 40)
+        run(FinancialConsoSyncRun, "RUNNING", 1)
+        s = self.etat("financial_conso")
+        self.assertEqual((s["connecte"], s["erreur_source"]), (True, None))       # une synchro en cours ne change rien
+        run(FinancialConsoSyncRun, "SUCCESS", 10, snowflake_error="250001: ab12345.eu-west-1.snowflakecomputing.com injoignable")
+        s = self.etat("financial_conso")
+        self.assertEqual((s["etat"], s["connecte"]), (A_JOUR, False))             # exécution terminée, mais Snowflake illisible
+        self.assertEqual(s["erreur_source"], "250001: [compte Snowflake] injoignable")
+        FinancialConsoSyncRun.objects.all().delete()
+        run(FinancialConsoSyncRun, "SUCCESS", 600)
+        self.assertIs(self.etat("financial_conso")["connecte"], False)            # synchro en retard
 
     @override_settings(SYNC_FRESHNESS_MAX_AGE_MIN={"fuel_enoc": 1000})
     def test_delai_parametrable(self):
