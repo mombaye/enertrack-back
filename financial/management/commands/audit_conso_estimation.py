@@ -21,7 +21,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import Q
+from django.db.models import Max, Q
 from django.utils import timezone
 
 LOT = 400
@@ -189,7 +189,6 @@ class Command(BaseCommand):
 
     # ── A et B : Snowflake ───────────────────────────────────────────────────
     def recuperation(self, mois):
-        from billing.models import ContractSiteLink
         from core.models import Site
         from financial.models import FinancialConsoMonthly, FinancialConsoSyncRun
 
@@ -205,9 +204,7 @@ class Command(BaseCommand):
             self.note("OK" if bon else "KO", f"dernière synchro : {quand}, il y a {age:.0f} min, {run.get_status_display().lower()}"
                       + (f", en erreur : {', '.join(sources)}" if sources else ""))
 
-        akt = Q(invoice_payment__iexact="Aktivco", grid_fee=True)
-        sites = dict(Site.objects.filter(akt, pk__in=ContractSiteLink.objects.values("site_id")).values_list("site_id", "pk"))
-        sans_contrat = sorted(Site.objects.filter(akt).exclude(pk__in=sites.values()).values_list("site_id", flat=True))
+        sites = dict(Site.objects.filter(invoice_payment__iexact="Aktivco", grid_fee=True).values_list("site_id", "pk"))
         if not sites:
             raise CommandError("Aucun site dans le périmètre (Aktivco + redevance Grid).")
         self.stdout.write(f"         {len(sites)} sites dans le périmètre")
@@ -248,15 +245,16 @@ class Command(BaseCommand):
 
         absents = sorted(set(sites) - vus)
         autres = self.autre_ecriture(absents, date(*mois[0], 1)) if absents else {}
+        connus = set(Site.objects.filter(site_id__in=autres.values()).values_list("site_id", flat=True))
+        doublons = {s: autres.pop(s) for s in list(autres) if autres[s] in connus}
+        if doublons:
+            self.note("À VOIR", f"{len(doublons)} site(s) en double dans Gestion des sites", [(s, "", f"même site que {x}") for s, x in sorted(doublons.items())])
         if autres:
             self.note("KO", f"{len(autres)} site(s) non lus car écrits autrement sur Snowflake",
                       [(s, "", f"« {x} » sur Snowflake") for s, x in sorted(autres.items())])
-        vides = [s for s in absents if s not in autres]
+        vides = [s for s in absents if s not in autres and s not in doublons]
         if vides:
             self.note("À VOIR", f"{len(vides)} site(s) sans aucun relevé sur Snowflake", [(s, "", "aucun relevé Grid, ACM ou solaire") for s in vides])
-        if sans_contrat:
-            self.note("À VOIR", f"{len(sans_contrat)} site(s) Aktivco avec redevance Grid jamais lus : aucun contrat Senelec lié",
-                      [(s, "", "aucun contrat lié") for s in sans_contrat])
 
         self.titre("B. Qualité des relevés Snowflake")
         self.note("KO" if doubles else "OK", f"{len(doubles)} site-mois avec un jour compté deux fois" if doubles else "aucun jour compté deux fois", doubles)
@@ -267,8 +265,8 @@ class Command(BaseCommand):
         self.note("À VOIR" if recules else "OK", f"ACM : index qui recule sur {len(recules)} site-mois (compteur remis à zéro, remplacé, ou relevé aberrant)" if recules
                   else "ACM : aucun index qui recule", sorted(recules))
         if creux:
-            self.note("À VOIR", f"Grid : {len(creux)} site-mois clos ont 20 jours ou plus mais pas tous ; pris tels quels, environ {manque_kwh:,.0f} kWh "
-                      "non comptés".replace(",", " "), creux)
+            self.note("À VOIR", f"Grid : {len(creux)} site-mois clos ont 20 jours ou plus mais pas tous ; pris tels quels, environ {_k(manque_kwh)} kWh "
+                      "non comptés", creux)
 
     def comparer(self, lib, cle, attendu, base):
         ecarts, total = [], 0
@@ -298,7 +296,21 @@ class Command(BaseCommand):
             self.note("KO", f"{lib} : {len(ecarts)} écart(s) sur {total + len(ecarts)} valeurs", ecarts)
 
     def lire(self, ids, debut, fin):
-        """Jours bruts de Snowflake, par site. SELECT seulement."""
+        """Jours bruts de Snowflake, par site (code du référentiel, ou le même en majuscules sans espaces). SELECT seulement."""
+        from core.models import Site
+
+        variantes = {s.strip().upper(): s for s in ids if s != s.strip().upper()}
+        pris = set(Site.objects.filter(site_id__in=variantes).values_list("site_id", flat=True))                 # déjà un autre site
+        variantes = {c: s for c, s in variantes.items() if c not in pris}
+        lus = self.lire_codes([*ids, *variantes], debut, fin)
+        for table in lus:
+            for code, s in variantes.items():
+                if code in table:
+                    jours = table.pop(code)
+                    table[s] = table[s] or jours
+        return lus
+
+    def lire_codes(self, ids, debut, fin):
         from certification.services.snowflake_service import SnowflakeService
 
         sf = SnowflakeService()
@@ -370,7 +382,7 @@ class Command(BaseCommand):
     def calculs(self, an, m):
         from billing.models import SonatelInvoice
         from estimation.models import EstimationResult
-        from financial.models import FinancialConsoMonthly, FinancialEvaluation, FinancialFeeRule
+        from financial.models import FinancialConsoMonthly, FinancialEvaluation, FinancialFeeRule, SiteMonthlyLoad
 
         lib, nb_j = f"{an}-{m:02d}", jours_du_mois(an, m)
         self.titre(f"C. Calculs affichés, {lib}")
@@ -390,7 +402,16 @@ class Command(BaseCommand):
         faux = [(s, lib, f"écran {_n(lignes.get(s, {}).get('conso_facturee_kwh'))}, factures {_n(facture.get(s))} kWh")
                 for s in sorted(set(facture) | {s for s, r in lignes.items() if r["conso_facturee_kwh"] is not None})
                 if not pareil(f(lignes.get(s, {}).get("conso_facturee_kwh")), facture.get(s), 0.05)]
-        self.verdict(faux, len(facture), "conso facturée = somme des factures au prorata des jours")
+        if faux or facture:
+            self.verdict(faux, len(facture), "conso facturée = somme des factures au prorata des jours")
+        else:
+            du_mois = Counter(SonatelInvoice.objects.filter(akt, date_debut_periode__lte=date(an, m, nb_j), date_fin_periode__gte=date(an, m, 1))
+                              .values_list("payment_status", flat=True))
+            fin = SonatelInvoice.objects.filter(akt, payment_status__in=["PAID", "UNPAID"]).aggregate(x=Max("date_fin_periode"))["x"]
+            statuts = ", ".join(f"{n} {k or 'sans statut de paiement'}" for k, n in du_mois.most_common())
+            self.note("À VOIR", "conso facturée : aucune facture payée ou impayée pour ce mois ; "
+                      + (f"factures écartées : {statuts}" if statuts else "aucune facture importée")
+                      + f" ; dernière période facturée : {f'{fin:%d/%m/%Y}' if fin else 'n.d.'}")
         chevauche = []
         for (s, contrat), p in periodes.items():
             p.sort()
@@ -410,7 +431,7 @@ class Command(BaseCommand):
         regles = defaultdict(list)
         for r in FinancialFeeRule.objects.values("typology", "configuration", "load_w", "cible_kwh_j", "cible_kwh"):
             regles[(r["typology"], r["configuration"])].append(r)
-        faux, soleil, nb = [], [], 0
+        faux, soleil, sans_regle, nb = [], [], [], 0
         for e in FinancialEvaluation.objects.filter(year=an, month=m).values("site__site_id", "typology", "configuration", "load_w", "fee_rule_id"):
             s = e["site__site_id"]
             if s not in lignes:
@@ -419,6 +440,9 @@ class Command(BaseCommand):
             if not pareil(f(lignes[s]["solar_target"]), att, 0.01):
                 soleil.append((s, lib, f"écran {_n(lignes[s]['solar_target'])}, recalculé {_n(att)} kWh"))
             if e["fee_rule_id"] is None:
+                manque = [n for n, c in (("load", "load_w"), ("typologie", "typology"), ("configuration", "configuration")) if not e[c]]
+                sans_regle.append((s, lib, "manque : " + ", ".join(manque) if manque
+                                   else f"absent du catalogue ({e['typology']}, {e['configuration']}, {e['load_w']} W)"))
                 continue
             nb += 1
             choix = sorted((r for r in regles[(e["typology"], e["configuration"])] if e["load_w"] is not None and r["load_w"] >= e["load_w"]), key=lambda r: r["load_w"])
@@ -426,7 +450,17 @@ class Command(BaseCommand):
             att = None if r is None else float(r["cible_kwh_j"]) * nb_j if r["cible_kwh_j"] is not None else f(r["cible_kwh"])
             if not pareil(f(lignes[s]["conso_target"]), att, 0.05):
                 faux.append((s, lib, f"écran {_n(lignes[s]['conso_target'])}, catalogue actuel {_n(att)} kWh ({e['typology']}, {e['load_w']} W)"))
-        self.verdict(faux, nb, "target = cible du catalogue × jours du mois")
+        if faux or nb:
+            self.verdict(faux, nb, "target = cible du catalogue × jours du mois")
+        if sans_regle:
+            causes = Counter(d.split(" (")[0] for *_, d in sans_regle).most_common()
+            self.note("À VOIR" if nb else "KO", f"{len(sans_regle)} site(s) sans target : " + " ; ".join(f"{n} {d}" for d, n in causes), sans_regle)
+        elif not nb:
+            self.note("KO", "aucune target : évaluation financière du mois non calculée")
+        nb_load = SiteMonthlyLoad.objects.filter(akt, year=an, month=m).count()
+        if not nb_load:
+            d = SiteMonthlyLoad.objects.filter(akt).order_by("-year", "-month").first()
+            self.note("KO", "loads du mois non importés ; " + (f"dernier mois disponible : {d.year}-{d.month:02d}" if d else "aucun load en base"))
         self.verdict(soleil, sum(r["solar_target"] is not None for r in lignes.values()), "target solaire = min(load ; onduleur) × 24 h × jours")
 
         # Estimée : refaite selon l'étape de chaque site, puis comparée à l'écran
@@ -463,7 +497,7 @@ class Command(BaseCommand):
         t = {c: [f(r[c]) for r in lignes.values() if r[c] is not None] for c in ("conso_facturee_kwh", "solar_kwh", "solar_target", "conso_estimee_kwh")}
         mes = [f(r["fms_grid_kwh"] if r["fms_grid_kwh"] is not None else r["fms_acm_kwh"]) for r in lignes.values()
                if r["fms_grid_kwh"] is not None or r["fms_acm_kwh"] is not None]
-        kwh = lambda v: f"{sum(v):,.0f} kWh".replace(",", " ") if v else "—"                                              # noqa: E731
+        kwh = lambda v: f"{_k(sum(v))} kWh" if v else "—"                                              # noqa: E731
         self.stdout.write(f"  À retrouver à l'écran en choisissant {lib} : facturée {kwh(t['conso_facturee_kwh'])} · Snowflake {kwh(mes)} · "
                           f"solaire {kwh(t['solar_kwh'])} (cible {kwh(t['solar_target'])}) · estimée {kwh(t['conso_estimee_kwh'])}")
         self.stdout.write(f"  Target : {stat['NOK']} NOK · {stat['OK']} OK · {stat['SANS_TARGET']} sans target · {stat['SANS_DONNEE']} sans donnée · "
@@ -476,6 +510,10 @@ class Command(BaseCommand):
             self.note("OK", f"{regle} : {nb} vérifiée(s){suite}")
         else:
             self.note("À VOIR", f"{regle} : rien à vérifier ce mois{suite}")
+
+
+def _k(v) -> str:
+    return f"{v:,.0f}".replace(",", " ")
 
 
 def _jour(v) -> date:

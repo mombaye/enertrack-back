@@ -20,7 +20,6 @@ from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
 
-from billing.models import ContractSiteLink
 from core.models import Site
 from financial.models import FinancialConsoMonthly, FinancialConsoSyncRun
 from financial.services.conso_service import CHAMPS_RESEAU, FinancialConsoService
@@ -88,8 +87,8 @@ class Command(BaseCommand):
             # ── Périmètre : mêmes sites que FinancialEvaluateView ──────────────
             # (Aktivco + grid_fee) — pas tout le catalogue (~3000 sites), seulement
             # ceux réellement suivis en marge financière. C'est le périmètre exact
-            # de production : nécessite le catalogue local (core.Site/
-            # billing.ContractSiteLink), alimenté via /admin/sites (import Excel).
+            # de production : nécessite le catalogue local (core.Site), alimenté
+            # via /admin/sites (import Excel).
             site_map: dict[str, int] = {}
             if all_sites or missing_only or only_sites:
                 # Périmètre élargi : sites de Gestion des sites (core.Site).
@@ -111,12 +110,8 @@ class Command(BaseCommand):
                                   + (" — sites sans aucune donnée sur la période" if missing_only else "")
                                   + (f" — {len(only_sites)} site(s) demandé(s)" if only_sites else ""))
             else:
-                links = ContractSiteLink.objects.filter(
-                    site__invoice_payment__iexact="Aktivco",
-                    site__grid_fee=True,
-                ).select_related("site")
-                for link in links:
-                    site_map[link.site.site_id] = link.site_id
+                # Un contrat Senelec lié n'est pas exigé : l'audit du 30/12/2026 a montré 84 sites du périmètre jamais lus pour cette raison.
+                site_map = dict(Site.objects.filter(invoice_payment__iexact="Aktivco", grid_fee=True).values_list("site_id", "pk"))
 
             site_ids = list(site_map.keys())
 
@@ -130,7 +125,7 @@ class Command(BaseCommand):
             used_snowflake_scope = False
             if not site_ids and not (all_sites or missing_only or only_sites):
                 self.stdout.write(self.style.WARNING(
-                    "  Catalogue local vide (core.Site/ContractSiteLink) — "
+                    "  Catalogue local vide (core.Site) — "
                     "repli sur le périmètre Aktivco Snowflake (sans grid_fee)."
                 ))
                 valid_zones = {c[0] for c in Site.ZONE_CHOICES}
@@ -164,13 +159,20 @@ class Command(BaseCommand):
                 return
 
             self.stdout.write("  Requête Snowflake (GRID_REPORT/AC_METER/SOLAR — plus aucune source SQL Server)...")
+            # Code saisi en minuscules ou avec des espaces (klk_1052) : on demande aussi l'écriture normale, sauf si elle est déjà un autre site.
+            autres = {s.strip().upper(): s for s in site_ids if s != s.strip().upper()}
+            for code in Site.objects.filter(site_id__in=autres).values_list("site_id", flat=True):
+                del autres[code]
             remote, source_errors = FinancialConsoService._fetch_remote_bulk(
-                site_ids=site_ids,
+                site_ids=site_ids + list(autres),
                 year_start=year_start,
                 month_start=month_start,
                 year_end=year_end,
                 month_end=month_end,
             )
+
+            for code, an, mo in [k for k in remote if k[0] in autres]:
+                remote.setdefault((autres[code], an, mo), remote.pop((code, an, mo)))
 
             sync_run.snowflake_error = source_errors.get("snowflake")
             sync_run.solar_error = source_errors.get("solar")

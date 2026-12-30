@@ -10,11 +10,11 @@ from django.core.management import CommandError, call_command
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
-from billing.models import ContractSiteLink, ImportBatch, MonthlySynthesis, SonatelInvoice
+from billing.models import ImportBatch, MonthlySynthesis, SonatelInvoice
 from core.models import Site
 from estimation.models import EstimationBatch, EstimationResult
 from financial.management.commands.audit_conso_estimation import cible_solaire, ecran_target, mois_acm, mois_grid, part_facture
-from financial.models import FinancialConsoMonthly, FinancialConsoSyncRun, FinancialEvaluation, FinancialFeeRule
+from financial.models import FinancialConsoMonthly, FinancialConsoSyncRun, FinancialEvaluation, FinancialFeeRule, SiteMonthlyLoad
 
 CONNEXION = "certification.services.snowflake_service.SnowflakeService._connect"
 J = [date(2026, 11, 1) + timedelta(days=i) for i in range(30)]
@@ -48,7 +48,6 @@ class FauxSnowflake:
 class AuditConsoEstimation(TestCase):
     def setUp(self):
         self.site = Site.objects.create(site_id="DKR_0001", name="Dakar 1", zone="DKR", invoice_payment="Aktivco", grid_fee=True)
-        ContractSiteLink.objects.create(site=self.site, numero_compte_contrat="C1")
         self.grid = [("DKR_0001", j, D("40"), D("22"), 1, 30, D("0")) for j in J]
         self.acm = [("DKR_0001", j, 1, D(1000 + 40 * i), D(1000 + 40 * i)) for i, j in enumerate(J)]
         self.solaire = [("DKR_0001", j, 5.0) for j in J]
@@ -64,6 +63,7 @@ class AuditConsoEstimation(TestCase):
         self.regle = FinancialFeeRule.objects.create(typology="D2_GG S1", configuration="OUTDOOR", load_w=1500, redevance=1, cible_kwh_j=D("36"))
         self.evaluation = FinancialEvaluation.objects.create(site=self.site, year=2026, month=11, typology="D2_GG S1", configuration="OUTDOOR", load_w=1400,
                                                              fee_rule=self.regle, hors_catalogue=True)
+        SiteMonthlyLoad.objects.create(site=self.site, year=2026, month=11, load_w=1400)
         self.lot = EstimationBatch.objects.create(year=2026, month=11, status="DONE")
         self.estimation = EstimationResult.objects.create(
             batch=self.lot, site=self.site, source_utilisee="GRID", etape="1", mesure_brute_kwh=1080, mesure_jours=27, nb_jours_mois=30,
@@ -109,8 +109,9 @@ class AuditConsoEstimation(TestCase):
         self.assertIn("« dkr_0001 » sur Snowflake", self.ko("1 site.s. non lus car écrits autrement", autres=["dkr_0001"]))
         Site.objects.create(site_id="DKR_0002", name="B", invoice_payment="Aktivco", grid_fee=True)
         t = self.audit()
-        self.assertIn("1 site(s) sans aucun relevé sur Snowflake", t)
-        self.assertIn("1 site(s) Aktivco avec redevance Grid jamais lus : aucun contrat Senelec lié", t)
+        self.assertIn("2 site(s) sans aucun relevé sur Snowflake", t)
+        Site.objects.create(site_id="dkr_0002", name="B bis", invoice_payment="Aktivco", grid_fee=True)
+        self.assertIn("- dkr_0002  : même site que DKR_0002", self.audit(autres=["DKR_0002"]))
 
     def test_jour_en_double_et_index_qui_recule(self):
         self.grid.append(self.grid[4])
@@ -126,6 +127,23 @@ class AuditConsoEstimation(TestCase):
         self.assertIn("étape 1 : enregistré 1300.00, recalculé 1224.00 kWh", self.ko("conso estimée = formule"))
         FinancialFeeRule.objects.create(typology="D2_GG S1", configuration="OUTDOOR", load_w=1400, redevance=1, cible_kwh_j=D("30"))
         self.assertIn("écran 1080.00, catalogue actuel 900.00 kWh", self.ko("target = cible du catalogue"))
+
+    def test_code_en_minuscules_lu_en_majuscules(self):
+        Site.objects.update(site_id="dkr_0001")
+        self.assertIn("les 7 valeurs enregistrées sont celles de Snowflake", self.audit())
+
+    def test_cause_des_targets_et_factures_absentes(self):
+        FinancialEvaluation.objects.update(fee_rule=None, load_w=None)
+        SiteMonthlyLoad.objects.update(month=10)
+        SonatelInvoice.objects.update(payment_status=None)
+        t = self.ko(r"1 site\(s\) sans target : 1 manque : load")
+        self.assertRegex(t, r"KO +loads du mois non importés ; dernier mois disponible : 2026-10")
+        self.assertIn("aucune facture payée ou impayée pour ce mois ; factures écartées : 1 sans statut de paiement ; dernière période facturée : n.d.", t)
+        SonatelInvoice.objects.update(payment_status="PAID", date_debut_periode=date(2026, 8, 1), date_fin_periode=date(2026, 9, 30))
+        MonthlySynthesis.objects.all().delete()
+        self.assertIn("aucune facture importée ; dernière période facturée : 30/09/2026", self.audit())
+        FinancialEvaluation.objects.all().delete()
+        self.ko("aucune target : évaluation financière du mois non calculée")
 
     def test_factures_qui_se_chevauchent(self):
         SonatelInvoice.objects.create(batch=self.facture.batch, site=self.site, numero_compte_contrat="C1", numero_facture="F2", conso_facturee=0,

@@ -51,6 +51,15 @@ class SynchroConso(TestCase):
         r = self.synchro({cle: mesure(solar_kwh=None, unavail_hours=None, fms_grid_kwh=D("905"))}, {"solar": "injoignable"})
         self.assertEqual((r.fms_grid_kwh, r.solar_kwh, r.unavail_hours), (905, 130, 1))
 
+    def test_perimetre_sans_contrat_et_code_en_minuscules(self):
+        """Audit du 30/12 : 84 sites sans contrat lié et klk_1052 (KLK_1052 sur Snowflake) n'étaient jamais lus."""
+        for sid, akt in (("klk_1052", True), ("KLK_0001", True), ("klk_0001", True), ("THS_0001", False)):
+            Site.objects.create(site_id=sid, name=sid, invoice_payment="Aktivco" if akt else "Sonatel", grid_fee=True)
+        with mock.patch(FETCH, return_value=({("KLK_1052", 2026, 11): mesure(), ("KLK_0001", 2026, 11): mesure(fms_grid_kwh=D("7"))}, OK)) as lu:
+            call_command("sync_financial_conso", month="2026-11", stdout=StringIO())
+        self.assertEqual(sorted(lu.call_args.kwargs["site_ids"]), ["KLK_0001", "KLK_1052", "klk_0001", "klk_1052"])     # KLK_0001 est déjà un site : pas emprunté
+        self.assertEqual(dict(FinancialConsoMonthly.objects.values_list("site__site_id", "fms_grid_kwh")), {"klk_1052": 900, "KLK_0001": 7})
+
     def test_reseau_illisible_note_sans_bloquer_la_conso(self):
         r = self.synchro({("DKR_0001", 2026, 11): {k: v for k, v in mesure().items() if not k.startswith("grid_") or k == "grid_mode"}},
                          {"reseau": "colonne absente"})
