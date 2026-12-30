@@ -273,8 +273,8 @@ def candidats_efficacite(limite: int = 15) -> dict:
     out = []
     for r in _lignes_conso(*dernier):
         fac, target, cout = _num(r["conso_facturee_kwh"]), _num(r["conso_target"]), _num(r["cout_moyen_kwh"])
-        if fac is None or not target or fac <= target or r["site_id"].upper() in traites:
-            continue
+        if fac is None or not target or fac <= target or r["site_id"].upper() in traites or r["target_origine"] != "EVALUATION":
+            continue                                             # gain en FCFA : jamais sur une target calculée avec un ancien load
         out.append({"site_id": r["site_id"], "site_name": r["site_name"], "zone": r["zone"], "typologie": r["typology"], "conso_kwh": fac,
                     "reference_kwh": target, "ecart_pct": round((fac / target - 1) * 100, 1),
                     "gain_an": None if cout is None else round((fac - target) * 12 * cout)})
@@ -331,7 +331,7 @@ def conso_synthese(periode: tuple[int, int] | None, zone: str = "", limite: int 
         "nb_sites": len(rows), "facturee_kwh": v("fac"), "nb_facturee": tot["fac"][1], "efms_kwh": v("fms"), "nb_efms": tot["fms"][1],
         "solaire_kwh": v("sol"), "nb_solaire": tot["sol"][1], "solaire_cible_kwh": v("sol_cible"),
         "hors_target": hors if evalues else None, "au_dessus": dessus, "evalues_target": evalues,
-        "sans_target": sans, "sans_target_pct": _pct(sans, len(rows))},
+        "sans_target": sans, "sans_target_pct": _pct(sans, len(rows)), "target_load_repris": sum(1 for r in rows if r["conso_target"] and r["load_repris_de"])},
         "exceptions": exc[:limite], "nb_exceptions": len(exc)}
 
 

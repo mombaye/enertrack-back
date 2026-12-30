@@ -2158,6 +2158,11 @@ def etat_reseau(mesure: dict, raccordement: str | None) -> dict:
             "grid_jours_mesures": jours, "grid_etat": "MESURE", "grid_motif": None}
 
 
+def motif_acm(reculs: int) -> str:
+    return (f"Index du compteur revenu en arrière {reculs} fois dans le mois (remise à zéro, compteur changé ou relevé aberrant) : "
+            "consommation non calculable.")
+
+
 class SuiviConsoView(APIView):
     """
     GET /financial/suivi-conso/
@@ -2171,6 +2176,28 @@ class SuiviConsoView(APIView):
     Export               : &export=csv
     """
     permission_classes = [IsAuthenticated]
+
+    @staticmethod
+    def _cibles_de_repli(cles, mois, evaluations) -> dict:
+        """
+        {(site, année, mois): cible} des sites Aktivco avec redevance Grid dont l'évaluation du mois n'a pas de load : load du mois,
+        sinon référentiel, sinon dernier load connu, puis catalogue (estimation/services/cibles.py, la même lecture que l'estimation).
+        """
+        from estimation.services.cibles import cibles
+
+        sans_load = {k for k in cles if not evaluations.get(k, {}).get("load_w")}
+        if not sans_load:
+            return {}
+        sites = list(Site.objects.filter(invoice_payment__iexact="Aktivco", grid_fee=True, site_id__in={k[0] for k in sans_load}))
+        out = {}
+        for y, m in mois:
+            du_mois = [s for s in sites if (s.site_id, y, m) in sans_load]
+            lues = cibles(du_mois, y, m) if du_mois else {}
+            for s in du_mois:
+                i = lues[s.pk]
+                if i["load_w"]:
+                    out[(s.site_id, y, m)] = {**i, "hors_catalogue": bool(i["load_catalogue"] and i["load_catalogue"] != i["load_w"])}
+        return out
 
     # ── Helpers internes ──────────────────────────────────────────────────────
 
@@ -2531,6 +2558,9 @@ class SuiviConsoView(APIView):
         # 4) eFMS / ACM / Grid / Solar
         # ─────────────────────────────────────────────────────────────
         efms_index = {}
+        # Load du mois absent : dernier load connu (12 mois au plus), signalé sur la ligne (règle validée le 30/12/2026).
+        # L'évaluation financière (redevance, marge) et l'estimation ne changent pas.
+        repli_index = self._cibles_de_repli(all_keys, months, eval_index)
 
         if site_ids_in_result:
             try:
@@ -2589,8 +2619,12 @@ class SuiviConsoView(APIView):
                 conso_target = None
 
             # Target solaire
+            repli = repli_index.get(key)
             typo_val = ev.get("typology") or ""
             load_val = ev.get("load_w")
+            if repli:
+                conso_target = fmt(repli["kwh"])
+                typo_val, load_val = repli["typologie"] or typo_val, repli["load_w"]
             solar_target = _compute_solar_target(typo_val, load_val, int(nb_jours or 30))
 
             # Coût moyen énergie facturée
@@ -2612,6 +2646,10 @@ class SuiviConsoView(APIView):
             est_acm = est.get("acm_conso_kwh")
 
             fms_grid = remote_grid if remote_grid is not None else est_grid
+            # Index AC revenu en arrière : la mesure gardée par l'estimation vient du même index, elle est fausse aussi.
+            acm_reculs = efms.get("acm_reculs")
+            if acm_reculs:
+                remote_acm = est_acm = None
             fms_acm = remote_acm if remote_acm is not None else est_acm
 
             result_rows.append({
@@ -2649,6 +2687,9 @@ class SuiviConsoView(APIView):
                 "fms_acm_kwh": fmt(fms_acm),
                 "fms_grid_src": "remote" if remote_grid is not None else ("estimation" if est_grid is not None else None),
                 "fms_acm_src": "remote" if remote_acm is not None else ("estimation" if est_acm is not None else None),
+                "fms_grid_jours": efms.get("grid_jours_conso") if remote_grid is not None else None,
+                "fms_grid_ramene": remote_grid is not None and efms.get("grid_mode") == "extrapol",
+                "fms_acm_motif": motif_acm(acm_reculs) if acm_reculs else None,
 
                 # Solaire
                 "solar_kwh": fmt(efms.get("solar_kwh")),
@@ -2660,13 +2701,15 @@ class SuiviConsoView(APIView):
 
                 # Cible catalogue / marge
                 "conso_target": conso_target,
-                "typology": ev.get("typology"),
-                "load_w": ev.get("load_w"),
+                "typology": typo_val or None,
+                "load_w": load_val,
+                "target_origine": None if conso_target is None else repli["origine"] if repli else "EVALUATION",
+                "load_repris_de": repli["load_mois"] if repli and repli["origine"] == "DERNIER_CONNU" else None,
                 "redevance": fmt(ev.get("redevance")),
                 "marge": fmt(ev.get("marge")),
                 "marge_statut": ev.get("marge_statut"),
                 "recurrence_type": ev.get("recurrence_type"),
-                "hors_catalogue": bool(ev.get("hors_catalogue", False)),
+                "hors_catalogue": repli["hors_catalogue"] if repli else bool(ev.get("hors_catalogue", False)),
             })
 
         # ─────────────────────────────────────────────────────────────
@@ -2719,6 +2762,11 @@ class SuiviConsoView(APIView):
                 ("marge_statut", "Statut"),
                 ("recurrence_type", "Récurrence"),
                 ("hors_catalogue", "Hors Cat."),
+                # en fin de tableau : les colonnes que des fichiers Excel relisent par position ne bougent pas
+                ("fms_grid_jours", "Grid : jours mesurés"),
+                ("fms_grid_ramene", "Grid ramené au mois entier"),
+                ("fms_acm_motif", "ACM : motif si vide"),
+                ("load_repris_de", "Load repris du mois"),
             ]
             DEFAULT_EXPORT_KEYS = [
                 "site_id", "site_name", "zone", "year", "month", "nb_jours",
@@ -2726,6 +2774,7 @@ class SuiviConsoView(APIView):
                 "fms_grid_kwh", "fms_acm_kwh", "solar_kwh", "solar_target",
                 "montant_ht", "montant_estime", "marge_statut", "recurrence_type",
                 "hors_catalogue", "typology", "load_w",
+                "fms_grid_jours", "fms_grid_ramene", "fms_acm_motif", "load_repris_de",
             ]
 
             valid_keys = {k for k, _ in EXPORT_COLUMNS}
@@ -2744,7 +2793,7 @@ class SuiviConsoView(APIView):
             ordered_columns = [(k, label) for k, label in EXPORT_COLUMNS if k in selected_keys]
 
             def cell(rr, key):
-                if key == "hors_catalogue":
+                if key in ("hors_catalogue", "fms_grid_ramene"):
                     return "OUI" if rr.get(key) else ""
                 v = rr.get(key)
                 return v if v not in (None, "") else ""

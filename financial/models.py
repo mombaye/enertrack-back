@@ -275,8 +275,12 @@ class FinancialConsoMonthly(models.Model):
 
     fms_grid_kwh = models.DecimalField(**DEC)
     grid_mode    = models.CharField(max_length=10, choices=GridMode.choices, default=GridMode.NONE)
+    # Jours mesurés qui portent fms_grid_kwh. Moins que le mois : la valeur est ramenée au mois entier (grid_mode = extrapol).
+    grid_jours_conso = models.PositiveSmallIntegerField(null=True, blank=True)
 
     fms_acm_kwh  = models.DecimalField(**DEC)
+    # Fois où l'index du compteur AC est revenu en arrière dans le mois. Au moins une : fms_acm_kwh reste vide (n.d.).
+    acm_reculs   = models.PositiveSmallIntegerField(null=True, blank=True)
 
     solar_kwh      = models.DecimalField(**DEC)
     unavail_hours  = models.DecimalField(**DEC)

@@ -118,7 +118,27 @@ class AuditConsoEstimation(TestCase):
         self.assertIn("Grid : 1 jour(s) en double, dont le 05/11", self.ko("1 site-mois avec un jour compté deux fois"))
         self.grid.pop()
         self.acm = [(s, j, n, a if i < 15 else D(40 * (i - 15) + 1), a if i < 15 else D(40 * (i - 15) + 1)) for i, (s, j, n, a, _) in enumerate(self.acm)]
-        self.assertRegex(self.audit(), r"À VOIR ACM : index qui recule sur 1 site-mois")
+        t = self.ko("2026-11 : 1 écart")                                                       # l'ancienne valeur fausse est encore en base
+        self.assertIn("Conso ACM (kWh) : Snowflake n.d., EnerTrack 1160.00", t)
+        self.assertRegex(t, r"À VOIR ACM : index qui recule sur 1 site-mois .*affichés n.d.")
+        FinancialConsoMonthly.objects.update(fms_acm_kwh=None, acm_reculs=1)
+        self.assertNotRegex(self.audit(), r"\n  KO ")
+
+    def test_mois_grid_incomplet(self):
+        del self.grid[25:]
+        self.assertNotIn("Conso Grid (kWh) :", self.ko("2026-11 : 3 écart"))                    # 1 000 kWh en 25 jours → 1 200 ; seul l'état du réseau est à relire
+        self.assertIn("1 site-mois clos de 20 jours ou plus, mais incomplets, ramenés au mois entier (200 kWh ajoutés)", self.audit())
+
+    def test_load_repris_d_un_mois_precedent(self):
+        FinancialEvaluation.objects.update(fee_rule=None, load_w=None, hors_catalogue=False)
+        SiteMonthlyLoad.objects.update(month=9)
+        Site.objects.update(billing_typology="D2_GG S1", site_type="OUTDOOR")
+        t = self.audit()
+        self.assertIn("target sans load dans l'évaluation = catalogue avec le dernier load connu : 1 vérifiée(s)", t)
+        self.assertIn("1400 W, load de 2026-09", t)
+        self.assertNotIn("sans target :", t)
+        with mock.patch("estimation.services.cibles.LOAD_MAX_MOIS", 1):                        # l'écran ne reprend plus le load : l'audit le voit
+            self.ko("target sans load dans l'évaluation")
 
     def test_calculs_faux(self):
         MonthlySynthesis.objects.update(conso=1100)
@@ -134,16 +154,17 @@ class AuditConsoEstimation(TestCase):
 
     def test_cause_des_targets_et_factures_absentes(self):
         FinancialEvaluation.objects.update(fee_rule=None, load_w=None)
-        SiteMonthlyLoad.objects.update(month=10)
+        SiteMonthlyLoad.objects.update(year=2025, month=10)                                    # plus de 12 mois : non repris
+        Site.objects.update(billing_typology="D2_GG S1", site_type="OUTDOOR")
         SonatelInvoice.objects.update(payment_status=None)
         t = self.ko(r"1 site\(s\) sans target : 1 manque : load")
-        self.assertRegex(t, r"KO +loads du mois non importés ; dernier mois disponible : 2026-10")
+        self.assertRegex(t, r"KO +loads du mois non importés ; dernier mois disponible : 2025-10")
         self.assertIn("aucune facture payée ou impayée pour ce mois ; factures écartées : 1 sans statut de paiement ; dernière période facturée : n.d.", t)
         SonatelInvoice.objects.update(payment_status="PAID", date_debut_periode=date(2026, 8, 1), date_fin_periode=date(2026, 9, 30))
         MonthlySynthesis.objects.all().delete()
         self.assertIn("aucune facture importée ; dernière période facturée : 30/09/2026", self.audit())
         FinancialEvaluation.objects.all().delete()
-        self.ko("aucune target : évaluation financière du mois non calculée")
+        self.ko("évaluation financière du mois non calculée")
 
     def test_factures_qui_se_chevauchent(self):
         SonatelInvoice.objects.create(batch=self.facture.batch, site=self.site, numero_compte_contrat="C1", numero_facture="F2", conso_facturee=0,

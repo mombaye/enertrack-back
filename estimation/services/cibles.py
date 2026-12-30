@@ -41,7 +41,7 @@ def _loads(pks: list, year: int, month: int) -> dict:
 
 def cibles(sites, year: int, month: int) -> dict:
     """
-    {pk du site: {"kwh", "load_w", "origine", "load_mois", "typologie", "configuration", "motif"}}.
+    {pk du site: {"kwh", "load_w", "origine", "load_mois", "typologie", "configuration", "motif", "load_catalogue"}}.
     origine : MOIS, REFERENTIEL ou DERNIER_CONNU. motif (cible absente) : SANS_LOAD, SANS_TYPOLOGIE, SANS_CONFIGURATION,
     HORS_CATALOGUE.
     """
@@ -63,7 +63,7 @@ def cibles(sites, year: int, month: int) -> dict:
             origine = "DERNIER_CONNU"
         infos[s.pk] = {"kwh": None, "load_w": w, "origine": origine, "load_mois": mois,
                        "typologie": s.billing_typology or s.installed_typology or s.ordered_typology or None,
-                       "configuration": _norm_config(s.site_type) or None, "motif": None}
+                       "configuration": _norm_config(s.site_type) or None, "motif": None, "load_catalogue": None}
 
     catalogue: dict = defaultdict(list)
     for t, c, w, kj, k in (FinancialFeeRule.objects.filter(typology__in={i["typologie"] for i in infos.values() if i["typologie"]})
@@ -86,7 +86,7 @@ def cibles(sites, year: int, month: int) -> dict:
             regles = catalogue.get((i["typologie"], i["configuration"]), [])
             n = bisect_left(regles, i["load_w"], key=lambda r: r[0])
             if n < len(regles):
-                i["kwh"] = _kwh(regles[n][1], regles[n][2], nb_j)
+                i.update(kwh=_kwh(regles[n][1], regles[n][2], nb_j), load_catalogue=regles[n][0])
         if i["kwh"] is None and i["motif"] is None:
             i["motif"] = "HORS_CATALOGUE"
     return infos

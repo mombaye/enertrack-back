@@ -22,7 +22,7 @@ from django.utils import timezone
 
 from core.models import Site
 from financial.models import FinancialConsoMonthly, FinancialConsoSyncRun
-from financial.services.conso_service import CHAMPS_RESEAU, FinancialConsoService
+from financial.services.conso_service import CHAMPS_MESURE, CHAMPS_RESEAU, FinancialConsoService
 from financial.services.site_scope_snowflake import fetch_aktivco_site_scope
 
 
@@ -234,7 +234,9 @@ class Command(BaseCommand):
                         month=mo,
                         fms_grid_kwh=vals.get("fms_grid_kwh"),
                         grid_mode=vals.get("grid_mode") or "none",
+                        grid_jours_conso=vals.get("grid_jours_conso"),
                         fms_acm_kwh=vals.get("fms_acm_kwh"),
+                        acm_reculs=vals.get("acm_reculs"),
                         solar_kwh=vals.get("solar_kwh"),
                         unavail_hours=vals.get("unavail_hours"),
                         **{c: vals.get(c) for c in CHAMPS_RESEAU},
@@ -245,7 +247,7 @@ class Command(BaseCommand):
             # Une source non lue ne remplace rien : sans cela, une panne de Snowflake sur le Grid effaçait la conso déjà enregistrée
             # des sites dont le solaire, lui, avait répondu (corrigé le 30/12/2026).
             a_jour = ["synced_at"]
-            for source, champs in (("snowflake", ("fms_grid_kwh", "grid_mode", "fms_acm_kwh")),
+            for source, champs in (("snowflake", ("fms_grid_kwh", "fms_acm_kwh", *CHAMPS_MESURE)),
                                    ("solar", ("solar_kwh", "unavail_hours")), ("reseau", CHAMPS_RESEAU)):
                 if not source_errors.get(source):
                     a_jour += champs

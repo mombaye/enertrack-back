@@ -54,11 +54,12 @@ def mois_grid(lignes: list[dict], nb_j: int) -> dict:
     """Conso et état du réseau d'un mois à partir des jours lus : [{jour, kwh, dispo, coupures, minutes, muet}]."""
     kwh = [x["kwh"] for x in lignes if x["kwh"] is not None and x["kwh"] > 0.1]
     r = dict.fromkeys(("fms_grid_kwh", "grid_dispo_h_jour", "grid_coupures", "grid_coupures_min"))
-    r["jours_conso"] = len(kwh)
-    if len(kwh) >= JOURS_DENSES:
-        r["fms_grid_kwh"] = sum(kwh)
-    elif len(kwh) >= MIN_JOURS:
-        r["fms_grid_kwh"] = sum(kwh) / len(kwh) * nb_j
+    # Mois incomplet : ramené au mois entier. À partir de 20 jours de conso, un jour à 0 kWh compteur en marche est un vrai 0.
+    zeros = sum(1 for x in lignes if x["kwh"] is not None and 0 <= x["kwh"] <= 0.1 and (x["muet"] or 0) < MUET_H)
+    r["jours_conso"] = min(nb_j, len(kwh) + zeros) if len(kwh) >= JOURS_DENSES else len(kwh)
+    r["somme"] = sum(kwh)
+    if len(kwh) >= MIN_JOURS:
+        r["fms_grid_kwh"] = sum(kwh) / r["jours_conso"] * nb_j
     bons = [x for x in lignes if x["dispo"] is not None and (x["muet"] or 0) < MUET_H and not (x["dispo"] == 0 and (x["kwh"] or 0) > 0.1)]
     r["grid_jours_mesures"] = len(bons)
     if len(bons) >= MIN_JOURS:
@@ -70,10 +71,10 @@ def mois_grid(lignes: list[dict], nb_j: int) -> dict:
 
 
 def mois_acm(jours: list[tuple], nb_j: int) -> dict:
-    """Conso ACM d'un mois : [(jour, nb relevés, index min, index max)]. `cumul` : somme des hausses, insensible à une remise à zéro."""
+    """Conso ACM d'un mois : [(jour, nb relevés, index min, index max)]. `cumul` : somme des hausses, `faux` : max − min."""
     jours = sorted(jours)
     if not jours:
-        return {"fms_acm_kwh": None, "cumul": None, "recule": False, "releves": 0}
+        return {"fms_acm_kwh": None, "cumul": None, "faux": None, "recule": False, "releves": 0}
     delta = max(j[3] for j in jours) - min(j[2] for j in jours)
     releves = sum(j[1] for j in jours)
     cumul, recule, avant = 0.0, False, None
@@ -85,9 +86,9 @@ def mois_acm(jours: list[tuple], nb_j: int) -> dict:
             cumul += haut - (avant if avant is not None else bas)
         avant = haut
     val = None
-    if delta > 0 and releves >= MIN_JOURS:
+    if delta > 0 and releves >= MIN_JOURS and not recule:                       # index revenu en arrière : n.d.
         val = delta if releves >= JOURS_DENSES else delta / max(1, (jours[-1][0] - jours[0][0]).days) * nb_j
-    return {"fms_acm_kwh": val, "cumul": cumul, "recule": recule, "releves": releves}
+    return {"fms_acm_kwh": val, "cumul": cumul, "faux": delta, "recule": recule, "releves": releves}
 
 
 def part_facture(debut: date, fin: date, an: int, mois: int) -> float:
@@ -222,16 +223,16 @@ class Command(BaseCommand):
                 if d:
                     doubles.append((sid, lib, f"Grid : {len(d)} jour(s) en double, dont le {min(d):%d/%m}"))
                 if JOURS_DENSES <= r["jours_conso"] < nb_j and (an, m) != self.en_cours:
-                    trou = r["fms_grid_kwh"] / r["jours_conso"] * (nb_j - r["jours_conso"])
+                    trou = r["fms_grid_kwh"] - r["somme"]
                     manque_kwh += trou
-                    creux.append((sid, lib, f"{r['jours_conso']} jours sur {nb_j}, environ {trou:.0f} kWh non comptés"))
+                    creux.append((sid, lib, f"{r['jours_conso']} jours sur {nb_j}, {trou:.0f} kWh ajoutés"))
             for sid, lignes in acm.items():
                 r = mois_acm(lignes, nb_j)
                 attendu[sid]["fms_acm_kwh"] = r["fms_acm_kwh"]
                 if r["releves"] > len(lignes):
                     plusieurs.append((sid, lib, f"{r['releves']} relevés pour {len(lignes)} jours"))
-                if r["recule"] and r["fms_acm_kwh"] is not None:
-                    recules.append((sid, lib, f"enregistré {r['fms_acm_kwh']:.0f} kWh, hausses réelles {r['cumul']:.0f} kWh"))
+                if r["recule"]:
+                    recules.append((sid, lib, f"n.d. ; dernier − premier index aurait donné {r['faux']:.0f} kWh, hausses réelles {r['cumul']:.0f} kWh"))
             for sid, jours in solaire.items():
                 v = [k for _, k in jours]
                 attendu[sid]["solar_kwh"] = sum(v) if len(v) >= MIN_JOURS else None
@@ -262,11 +263,10 @@ class Command(BaseCommand):
             self.note("À VOIR", f"ACM : {len(plusieurs)} site-mois ont plusieurs relevés par jour ; la règle des 20 jours compte donc des relevés", plusieurs)
         else:
             self.note("OK", "ACM : un relevé par jour au plus")
-        self.note("À VOIR" if recules else "OK", f"ACM : index qui recule sur {len(recules)} site-mois (compteur remis à zéro, remplacé, ou relevé aberrant)" if recules
+        self.note("À VOIR" if recules else "OK", f"ACM : index qui recule sur {len(recules)} site-mois (compteur remis à zéro, remplacé, ou relevé aberrant), affichés n.d." if recules
                   else "ACM : aucun index qui recule", sorted(recules))
         if creux:
-            self.note("À VOIR", f"Grid : {len(creux)} site-mois clos ont 20 jours ou plus mais pas tous ; pris tels quels, environ {_k(manque_kwh)} kWh "
-                      "non comptés", creux)
+            self.note("OK", f"Grid : {len(creux)} site-mois clos de 20 jours ou plus, mais incomplets, ramenés au mois entier ({_k(manque_kwh)} kWh ajoutés)", creux)
 
     def comparer(self, lib, cle, attendu, base):
         ecarts, total = [], 0
@@ -431,10 +431,20 @@ class Command(BaseCommand):
         regles = defaultdict(list)
         for r in FinancialFeeRule.objects.values("typology", "configuration", "load_w", "cible_kwh_j", "cible_kwh"):
             regles[(r["typology"], r["configuration"])].append(r)
-        faux, soleil, sans_regle, nb = [], [], [], 0
+        def cible(typologie, configuration, load):
+            """Cible du mois : load exact du catalogue, sinon le supérieur le plus proche."""
+            choix = sorted((r for r in regles[(typologie, configuration)] if load is not None and r["load_w"] >= load), key=lambda r: r["load_w"])
+            r = choix[0] if choix else None
+            return None if r is None else float(r["cible_kwh_j"]) * nb_j if r["cible_kwh_j"] is not None else f(r["cible_kwh"])
+
+        faux, soleil, sans_regle, nb, sans_load, evalues = [], [], [], 0, {}, set()
         for e in FinancialEvaluation.objects.filter(year=an, month=m).values("site__site_id", "typology", "configuration", "load_w", "fee_rule_id"):
             s = e["site__site_id"]
             if s not in lignes:
+                continue
+            evalues.add(s)
+            if not e["load_w"]:
+                sans_load[s] = e["typology"]
                 continue
             att = cible_solaire(e["typology"], e["load_w"], nb_j)
             if not pareil(f(lignes[s]["solar_target"]), att, 0.01):
@@ -445,18 +455,17 @@ class Command(BaseCommand):
                                    else f"absent du catalogue ({e['typology']}, {e['configuration']}, {e['load_w']} W)"))
                 continue
             nb += 1
-            choix = sorted((r for r in regles[(e["typology"], e["configuration"])] if e["load_w"] is not None and r["load_w"] >= e["load_w"]), key=lambda r: r["load_w"])
-            r = choix[0] if choix else None
-            att = None if r is None else float(r["cible_kwh_j"]) * nb_j if r["cible_kwh_j"] is not None else f(r["cible_kwh"])
+            att = cible(e["typology"], e["configuration"], e["load_w"])
             if not pareil(f(lignes[s]["conso_target"]), att, 0.05):
                 faux.append((s, lib, f"écran {_n(lignes[s]['conso_target'])}, catalogue actuel {_n(att)} kWh ({e['typology']}, {e['load_w']} W)"))
         if faux or nb:
             self.verdict(faux, nb, "target = cible du catalogue × jours du mois")
+        nb_repris = self.loads_repris(an, m, lignes, {**{s: None for s in lignes if s not in evalues}, **sans_load}, cible, soleil, sans_regle)
         if sans_regle:
             causes = Counter(d.split(" (")[0] for *_, d in sans_regle).most_common()
-            self.note("À VOIR" if nb else "KO", f"{len(sans_regle)} site(s) sans target : " + " ; ".join(f"{n} {d}" for d, n in causes), sans_regle)
-        elif not nb:
-            self.note("KO", "aucune target : évaluation financière du mois non calculée")
+            self.note("À VOIR" if nb or nb_repris else "KO", f"{len(sans_regle)} site(s) sans target : " + " ; ".join(f"{n} {d}" for d, n in causes), sans_regle)
+        if not evalues:
+            self.note("KO", "évaluation financière du mois non calculée : pas de redevance ni de marge pour ce mois")
         nb_load = SiteMonthlyLoad.objects.filter(akt, year=an, month=m).count()
         if not nb_load:
             d = SiteMonthlyLoad.objects.filter(akt).order_by("-year", "-month").first()
@@ -502,6 +511,43 @@ class Command(BaseCommand):
                           f"solaire {kwh(t['solar_kwh'])} (cible {kwh(t['solar_target'])}) · estimée {kwh(t['conso_estimee_kwh'])}")
         self.stdout.write(f"  Target : {stat['NOK']} NOK · {stat['OK']} OK · {stat['SANS_TARGET']} sans target · {stat['SANS_DONNEE']} sans donnée · "
                           f"écart moyen {f'{sum(ecarts) / len(ecarts):+.1f} %' if ecarts else 'n.d.'}")
+
+    def loads_repris(self, an, m, lignes, codes, cible, soleil, sans_regle) -> int:
+        """`codes` : {site: typologie de l'évaluation} des sites sans load dans l'évaluation : load du mois, sinon référentiel, sinon dernier load connu (12 mois), et signalé à l'écran."""
+        from core.models import Site
+        from financial.models import SiteMonthlyLoad
+        from financial.views import _norm_config
+
+        lib, nb_j, rang = f"{an}-{m:02d}", jours_du_mois(an, m), an * 12 + m
+        loads = defaultdict(dict)
+        for s, a, mo, w in SiteMonthlyLoad.objects.filter(site__site_id__in=codes, load_w__gt=0).values_list("site__site_id", "year", "month", "load_w"):
+            if rang - 12 <= a * 12 + mo <= rang:
+                loads[s][a * 12 + mo] = w
+        faux, nb, repris = [], 0, []
+        for x in Site.objects.filter(site_id__in=codes, invoice_payment__iexact="Aktivco", grid_fee=True).values(
+                "site_id", "analysis_load", "billing_typology", "installed_typology", "ordered_typology", "site_type"):
+            s, r = x["site_id"], lignes[x["site_id"]]
+            typo, conf = x["billing_typology"] or x["installed_typology"] or x["ordered_typology"], _norm_config(x["site_type"])
+            dernier = max(loads[s], default=None)
+            load = loads[s].get(rang) or x["analysis_load"] or (loads[s][dernier] if dernier else None)
+            ancien = f"{(dernier - 1) // 12}-{(dernier - 1) % 12 + 1:02d}" if dernier and dernier != rang and not x["analysis_load"] else None
+            manque = [n for n, v in (("load", load), ("typologie", typo), ("configuration", conf)) if not v]
+            att = None if manque else cible(typo, conf, load)
+            if att is None:
+                sans_regle.append((s, lib, "manque : " + ", ".join(manque) if manque else f"absent du catalogue ({typo}, {conf}, {load} W)"))
+            nb += att is not None
+            if ancien and att is not None:
+                repris.append((s, lib, f"{load} W, load de {ancien}"))
+            if not pareil(f(r["conso_target"]), att, 0.05) or r["load_repris_de"] != ancien:
+                faux.append((s, lib, f"écran {_n(r['conso_target'])} (load de {r['load_repris_de']}), attendu {_n(att)} kWh (load de {ancien})"))
+            soleil_att = cible_solaire(typo or codes[s] if load else codes[s], load, nb_j)
+            if not pareil(f(r["solar_target"]), soleil_att, 0.01):
+                soleil.append((s, lib, f"écran {_n(r['solar_target'])}, recalculé {_n(soleil_att)} kWh"))
+        if faux or nb:
+            self.verdict(faux, nb, "target sans load dans l'évaluation = catalogue avec le dernier load connu")
+        if repris:
+            self.note("À VOIR", f"{len(repris)} site(s) avec le load d'un mois précédent, signalé à l'écran : importer les loads du mois", repris)
+        return nb
 
     def verdict(self, faux, nb, regle, suite=""):
         if faux:
