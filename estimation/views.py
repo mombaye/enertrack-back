@@ -336,6 +336,28 @@ class EstimationBatchViewSet(
         from .services.controle import controle_a_posteriori
         return Response(controle_a_posteriori(self.get_object()))
 
+    @action(methods=["get"], detail=True, url_path="nouveau-calcul")
+    def nouveau_calcul(self, request, pk=None):
+        """Nouveau calcul (v1.2) à côté de l'estimation en vigueur, face aux factures certifiées. Lecture seule."""
+        from .services.nouveau_calcul import comparaison
+        batch = self.get_object()
+        if batch.status != EstimationBatch.Status.DONE:
+            return Response({"detail": "Le lot n'est pas terminé."}, status=status.HTTP_409_CONFLICT)
+        return Response(comparaison(batch))
+
+    @action(methods=["get"], detail=False, url_path="factures-m1")
+    def factures_m1(self, request):
+        """?year=&month= : sites du périmètre qui ont, ou non, leur facture du mois précédent (à lire avant de lancer)."""
+        from .services.nouveau_calcul import factures_m1
+        from .tasks import perimetre_batch
+        try:
+            year, month = int(request.query_params["year"]), int(request.query_params["month"])
+            if not (1 <= month <= 12 and 2020 <= year <= 2100):
+                raise ValueError
+        except (KeyError, ValueError):
+            return Response({"detail": "Paramètres year et month requis."}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(factures_m1(perimetre_batch(year, month)["sites"], year, month))
+
     # ── A7 : fiabilité et circuit de validation du Grid Manager ──────────────
     def _circuit(self, action_, *args):
         from .services import validation as V

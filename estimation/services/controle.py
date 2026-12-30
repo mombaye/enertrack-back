@@ -48,8 +48,11 @@ def agreger(lignes: list[dict]) -> dict:
     }
 
 
-def _factures_du_mois(sites, year: int, month: int) -> dict:
-    """{site_id interne: {"kwh", "htva", "nb", "non_certifiees"}} des factures attribuées au mois."""
+def _factures_du_mois(sites, year: int, month: int, certifiees_seulement: bool = True) -> dict:
+    """
+    {site_id interne: {"kwh", "htva", "nb", "non_certifiees"}} des factures attribuées au mois.
+    ``certifiees_seulement`` = False : toutes les factures non annulées comptent (commande comparer_nouveau_calcul).
+    """
     from billing.models import SonatelInvoice
     from certification.models import CertificationResult
 
@@ -74,7 +77,8 @@ def _factures_du_mois(sites, year: int, month: int) -> dict:
         o = out[inv["site_id"]]
         if inv["id"] not in certifiees:
             o["non_certifiees"] += 1
-            continue
+            if certifiees_seulement:
+                continue
         jours = (d2 - d1).days + 1
         o["kwh"] += Decimal(str(inv["conso_facturee"])) * nb_j / jours
         if inv["montant_hors_tva"] is None:

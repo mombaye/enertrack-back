@@ -25,7 +25,7 @@ from django.db import transaction
 from django.db.models import Count, F, Sum
 from django.utils import timezone
 
-from . import algo_v1
+from . import algo_v1, algo_v12
 from .models import EstimationBatch, EstimationResult
 
 logger = logging.getLogger(__name__)
@@ -115,7 +115,7 @@ def _periode_mois(year: int, month: int) -> tuple[date, date]:
 
 def _params(ref_date: date) -> dict:
     from billing.senelec_engine import get_params
-    return get_params(ref_date, extra_defaults=algo_v1.DEFAULT_PARAMS_ESTIMATION)
+    return get_params(ref_date, extra_defaults={**algo_v12.DEFAULT_PARAMS_V12, **algo_v1.DEFAULT_PARAMS_ESTIMATION})
 
 
 def _cache_key(batch_id: int) -> str:
@@ -409,17 +409,18 @@ def _typologie(site) -> str | None:
     return site.installed_typology or site.billing_typology or None
 
 
-def _loads_site(site, year: int, month: int) -> list:
+def _loads_site(site, year: int, month: int, load_dc=None) -> list:
     """
     Loads disponibles du site (ES-14), en watts :
-      PWC / PWM : dernier rapport PWM terminé au plus tard en fin de mois ;
+      LOAD_DC : ``load_dc``, load moyen du mois lu sur Snowflake (AVERAGE_LOAD) ;
+      PWC / PWM : dernier rapport PWM importé terminé au plus tard en fin de mois (repli si Snowflake n'a rien) ;
       ANALYSIS_LOAD : load proposé du référentiel ;
       LOAD_M1 : load retenu par l'estimation du mois précédent.
     """
     from pwmreport.models import PwmReport
 
     fin = _periode_mois(year, month)[1]
-    out = []
+    out = [("LOAD_DC", load_dc)] if load_dc else []
     rep_pwm = (PwmReport.objects.filter(site__site_id=site.site_id, period_end__lte=fin)   # energy.Site, même site_id
                .order_by("-period_end").values("total_pwc_avg_load_w", "total_pwm_avg_w").first())
     if rep_pwm:
@@ -446,7 +447,7 @@ def _table_f_depuis_batch(batch) -> dict:
     return out
 
 
-def calibrer_f_mois(sites, paires_k: dict, year: int, month: int, params: dict) -> dict:
+def calibrer_f_mois(sites, paires_k: dict, year: int, month: int, params: dict, loads: dict | None = None) -> dict:
     """ES-14 (D7) : F par source et typologie sur la facture N−1 de chaque site."""
     obs = []
     par_id = {s.site_id: s for s in sites}
@@ -454,7 +455,7 @@ def calibrer_f_mois(sites, paires_k: dict, year: int, month: int, params: dict) 
         site = par_id.get(sid)
         if site is None:
             continue
-        for src, w in _loads_site(site, year, month):
+        for src, w in _loads_site(site, year, month, (loads or {}).get(sid)):
             obs.append((src, _typologie(site), conso, w, jours))
     return algo_v1.calibrer_f(obs, params)
 
@@ -513,22 +514,35 @@ def calibrer_s_mois(sites, year: int, month: int, params: dict) -> dict:
 # TÂCHE 1 — Estimation d'UN site
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _mesure_site(batch, site, debut: date, fin: date, params: dict) -> tuple[dict, list, str | None]:
+def _mesure_site(batch, site, debut: date, fin: date, params: dict) -> dict:
     """
-    Mesures FMS du site pour le mois et paires facture / FMS de ses dernières
-    périodes : cache du batch, sinon lecture ponctuelle.
+    Mesures FMS du site pour le mois, paires facture / compteur de ses dernières périodes (grid et AC) et load DC du mois :
+    cache du batch, sinon lecture ponctuelle. {"mesure", "k_paires", "acm_paires", "load", "erreur"}.
     """
-    data = cache.get(_cache_key(batch.id))
+    from .services.nouveau_calcul import paires_acm
+
+    data, sid = cache.get(_cache_key(batch.id)), site.site_id
     if data is not None and not data.get("erreur"):
-        return data["mesures"].get(site.site_id) or {}, data.get("k_paires", {}).get(site.site_id) or [], None
+        return {"mesure": data["mesures"].get(sid) or {}, "k_paires": data.get("k_paires", {}).get(sid) or [],
+                "acm_paires": data.get("acm_paires", {}).get(sid) or [], "load": data.get("loads", {}).get(sid), "erreur": None}
     try:
         from .services.fms_v1 import lire_mesures
-        periodes = _periodes_sites([site], debut, int(params["K_SITE_NB_PERIODES"])).get(site.site_id, [])
-        mesures = lire_mesures([(site.site_id, debut, fin)] + [(site.site_id, d1, d2) for d1, d2, _, _ in periodes])
-        return (mesures.get((site.site_id, debut, fin)) or {},
-                _k_paires_dates(periodes, site.site_id, mesures, params), None)
+        periodes = _periodes_sites([site], debut, int(params["K_SITE_NB_PERIODES"])).get(sid, [])
+        mesures = lire_mesures([(sid, debut, fin)] + [(sid, d1, d2) for d1, d2, _, _ in periodes])
     except Exception as e:   # Snowflake indisponible : le site passe sur l'historique
-        return {}, [], f"FMS indisponible : {e}"
+        return {"mesure": {}, "k_paires": [], "acm_paires": [], "load": None, "erreur": f"FMS indisponible : {e}"}
+    return {"mesure": mesures.get((sid, debut, fin)) or {}, "k_paires": _k_paires_dates(periodes, sid, mesures, params),
+            "acm_paires": paires_acm(periodes, sid, mesures, params), "load": _lire_loads([site], debut, fin)[0].get(sid), "erreur": None}
+
+
+def _lire_loads(sites, debut: date, fin: date) -> tuple[dict, str]:
+    """({site_id: load DC moyen en W}, erreur). Une panne laisse les autres loads (fichier PWM, référentiel, M−1) prendre le relais."""
+    try:
+        from .services.fms_v1 import lire_loads
+        return {sid: w for sid, (w, _) in lire_loads([s.site_id for s in sites], debut, fin).items()}, ""
+    except Exception as e:
+        logger.warning("[estimation] load DC non lu sur Snowflake : %s", type(e).__name__)
+        return {}, f"Load DC non lu sur Snowflake ({type(e).__name__})"
 
 
 def estimer_site(result: EstimationResult) -> EstimationResult:
@@ -541,7 +555,8 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     k = batch.k_reseau if batch.k_reseau is not None else Decimal("1.00")
     s = batch.s_saison if batch.s_saison is not None else Decimal("1.00")
 
-    mesure, k_paires, err_fms = _mesure_site(batch, site, debut, fin, params)
+    lu = _mesure_site(batch, site, debut, fin, params)
+    mesure, k_paires, err_fms = lu["mesure"], lu["k_paires"], lu["erreur"]
     factures = _factures_site(site, debut)
     cible = _fetch_target_conso(site, nb_j)
     entree = algo_v1.EntreeSite(
@@ -552,7 +567,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
         cible_kwh=cible,
         charge_w=site.analysis_load,
         k_paires=[(c, f) for c, f, *_ in k_paires],
-        loads=_loads_site(site, year, month),
+        loads=_loads_site(site, year, month, lu["load"]),
         typologie=_typologie(site),
     )
     sortie = algo_v1.estimer(entree, k, s, params, table_f=_table_f_depuis_batch(batch))
@@ -570,6 +585,11 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     result.f_source = theo.f_origine
     result.k_brut = sortie.k_brut
     result.diagnostic = _diagnostic(sortie, k_paires, factures, params)
+    try:   # nouveau calcul, pour comparaison seulement : la suite ne s'en sert pas
+        from .services.nouveau_calcul import calculer_site
+        result.diagnostic["v12"] = calculer_site(site, mesure, k_paires, lu["acm_paires"], factures, nb_j, debut, params)
+    except Exception:
+        logger.exception("[estimation] nouveau calcul en échec pour %s (estimation en vigueur non touchée)", site.site_id)
     result.s_utilise = s if sortie.etape in ("2a", "2b") else None
     result.mesure_brute_kwh = mesure.get("grid_kwh")
     result.mesure_jours = mesure.get("grid_jours")
@@ -875,6 +895,23 @@ def rapport_batch(batch: EstimationBatch) -> dict:
 # TÂCHE 3 — Orchestrateur
 # ─────────────────────────────────────────────────────────────────────────────
 
+def lire_entrees(sites, year: int, month: int, params: dict) -> dict:
+    """Une passe groupée, lecture seule : factures de calibrage, mesures FMS du mois et de chaque période facturée."""
+    debut, fin = _periode_mois(year, month)
+    paires_k = _paires_calibrage_k(sites, debut)
+    periodes = _periodes_sites(sites, debut, int(params["K_SITE_NB_PERIODES"]))
+    demandes = [(s.site_id, debut, fin) for s in sites]
+    demandes += [(sid, d1, d2) for sid, (d1, d2, _, _) in paires_k.items()]
+    demandes += [(sid, d1, d2) for sid, lst in periodes.items() for d1, d2, _, _ in lst]
+    mesures, erreur = {}, ""
+    try:
+        from .services.fms_v1 import lire_mesures
+        mesures = lire_mesures(demandes)
+    except Exception as e:
+        erreur = f"Lecture FMS en échec : {e}"
+    return {"paires_k": paires_k, "periodes": periodes, "mesures": mesures, "erreur": erreur}
+
+
 def preparer_batch(batch: EstimationBatch, sites) -> None:
     """
     Lit les mesures FMS du mois et des périodes N−1 (une passe groupée,
@@ -887,19 +924,11 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
     year, month = batch.year, batch.month
     debut, fin = _periode_mois(year, month)
     params = _params(debut)
-    paires_k = _paires_calibrage_k(sites, debut)
-    periodes = _periodes_sites(sites, debut, int(params["K_SITE_NB_PERIODES"]))
-    demandes = [(s.site_id, debut, fin) for s in sites]
-    demandes += [(sid, d1, d2) for sid, (d1, d2, _, _) in paires_k.items()]
-    demandes += [(sid, d1, d2) for sid, lst in periodes.items() for d1, d2, _, _ in lst]
-
-    mesures, erreur = {}, ""
-    try:
-        from .services.fms_v1 import lire_mesures
-        mesures = lire_mesures(demandes)
-    except Exception as e:
-        erreur = f"Lecture FMS en échec : {e}"
+    lu = lire_entrees(sites, year, month, params)
+    paires_k, periodes, mesures, erreur = lu["paires_k"], lu["periodes"], lu["mesures"], lu["erreur"]
+    if erreur:
         logger.warning("[estimation] batch #%s %s", batch.id, erreur)
+    loads, err_load = ({}, "") if erreur else _lire_loads(sites, debut, fin)
 
     k, k_n, k_orig = calibrer_k_mois(paires_k, mesures, params)
     sd = calibrer_s_mois(sites, year, month, params)
@@ -908,19 +937,25 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
     if sd["hors_bornes"]:
         logger.warning("[estimation] batch #%s : S brut %s hors bornes (%d sites) — validation Energy Desk requise",
                        batch.id, sd["brut"], s_n)
-    table_f = calibrer_f_mois(sites, paires_k, year, month, params)
+    table_f = calibrer_f_mois(sites, paires_k, year, month, params, loads)
     batch.f_facteurs = {f"{src}|{typo or ''}": [str(f), n] for (src, typo), (f, n) in table_f.items()}
     batch.k_reseau, batch.k_nb_sites, batch.k_origine = k, k_n, k_orig
     batch.s_saison, batch.s_nb_sites, batch.s_origine = s, s_n, s_orig
     batch.version_algo, batch.version_moteur = algo_v1.ALGO_VERSION, ENGINE_VERSION
     batch.fms_erreur = erreur
+    from .services.nouveau_calcul import factures_m1, paires_acm
+    batch.rapport = {**(EstimationBatch.objects.values_list("rapport", flat=True).get(pk=batch.pk) or {}),
+                     "loads_snowflake": {"sites": len(loads), "sur": len(sites), "erreur": err_load or None},
+                     "factures_m1": factures_m1([s.pk for s in sites], year, month)}
     batch.save(update_fields=["k_reseau", "k_nb_sites", "k_origine", "s_saison", "s_nb_sites", "s_origine",
                               "version_algo", "version_moteur", "fms_erreur", "f_facteurs",
-                              "s_brut", "s_periode", "s_hors_bornes"])
+                              "s_brut", "s_periode", "s_hors_bornes", "rapport"])
     cache.set(_cache_key(batch.id), {
         "erreur": erreur,
         "mesures": {sid: v for (sid, d1, d2), v in mesures.items() if d1 == debut and d2 == fin},
         "k_paires": {sid: _k_paires_dates(lst, sid, mesures, params) for sid, lst in periodes.items()},
+        "acm_paires": {sid: paires_acm(lst, sid, mesures, params) for sid, lst in periodes.items()},
+        "loads": loads,
     }, timeout=CACHE_TTL)
     logger.info("[estimation] batch #%s : K=%s (%s, %d sites) S=%s (%s, %d sites)",
                 batch.id, k, k_orig, k_n, s, s_orig, s_n)

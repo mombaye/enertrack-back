@@ -99,8 +99,8 @@ DEFAULT_PARAMS_ESTIMATION: dict = {
 }
 
 # Rangs de la conso théorique (ES-14) ; le rang 2 (load AC) n'a pas de donnée (DA-17)
-RANG_SOURCE = {"ACM": 1, "LOAD_AC": 2, "PWC": 3, "PWM": 3, "ANALYSIS_LOAD": 4, "LOAD_M1": 5, "TARGET": 6}
-SOURCES_AVEC_F = ("PWC", "PWM", "ANALYSIS_LOAD", "LOAD_M1")
+RANG_SOURCE = {"ACM": 1, "LOAD_AC": 2, "LOAD_DC": 3, "PWC": 3, "PWM": 3, "ANALYSIS_LOAD": 4, "LOAD_M1": 5, "TARGET": 6}
+SOURCES_AVEC_F = ("LOAD_DC", "PWC", "PWM", "ANALYSIS_LOAD", "LOAD_M1")
 
 CONFIANCE = {"1": "A", "2a": "B", "2b": "B", "3": "B", "5": "B", "4": "C"}
 
@@ -405,13 +405,13 @@ def theorique(acm_kwh: Optional[Decimal], loads: list[tuple], cible: Optional[De
               table_f: dict, nb_jours: int, params: dict, factures: Optional[list] = None) -> Theorique:
     """
     ES-14 : première source disponible dans l'ordre des rangs.
-    ``loads`` = [(source, load_w)] parmi PWC, PWM, ANALYSIS_LOAD, LOAD_M1.
+    ``loads`` = [(source, load_w)] parmi LOAD_DC (Snowflake, depuis le 30/12/2026), PWC, PWM, ANALYSIS_LOAD, LOAD_M1.
     Rang 1 (ACM) retenu s'il est plausible face au load DC × 24 h (0,5 à 2,5),
     ou si aucun load DC ne permet de le vérifier.
     """
     par_source = {src: _d(w) for src, w in loads if _d(w) is not None and _d(w) > D0}
     if acm_kwh is not None and acm_kwh > D0:
-        dc = par_source.get("PWC") or par_source.get("PWM")
+        dc = par_source.get("LOAD_DC") or par_source.get("PWC") or par_source.get("PWM")
         ref = energie_load(dc, nb_jours) if dc else None
         lo, hi = (Decimal(str(b)) for b in params["THEO_ACM_PLAUSIBILITE"])
         if ref is None or lo * ref <= acm_kwh <= hi * ref:
@@ -444,7 +444,7 @@ class EntreeSite:
     charge_w: Optional[Decimal] = None              # charge du site (W), analysis_load
     # v1.1
     k_paires: list = field(default_factory=list)    # [(facture, fms)] périodes alignées, plus récente d'abord
-    loads: list = field(default_factory=list)       # [(source, W)] : PWC, PWM, ANALYSIS_LOAD, LOAD_M1
+    loads: list = field(default_factory=list)       # [(source, W)] : LOAD_DC, PWC, PWM, ANALYSIS_LOAD, LOAD_M1
     typologie: Optional[str] = None
 
 
