@@ -43,19 +43,31 @@ def onglet(*lignes, jour=datetime(2026, 10, 1)):
     return [[1, 2, 3], ["Nbr de sites", len(lignes)], ["Date Facture", jour], [], ENTETE, *map(list, lignes)]
 
 
+def onglet_oui(*lignes, jour=datetime(2026, 10, 1)):
+    """Forme du fichier « Fuel & Grid Targets » : statut de facturation, sans montant ni cible."""
+    return [[1, 2, 3], [], ["Date Facture", jour], [], [*ENTETE[:5], "Redevance Grid\nfacturée"], *map(list, lignes)]
+
+
 class LireOnglet(SimpleTestCase):
     def test_lecture(self):
-        jour, s = FA.lire_onglet(onglet(("dkr_0001 ", "A_Ax_GG S1", "Outdoor", 2000.0, 0.5, 100000.25, 900), ("DKR_0002", "", None, "", None, 0, ""),
+        jour, s, montants = FA.lire_onglet(onglet(("dkr_0001 ", "A_Ax_GG S1", "Outdoor", 2000.0, 0.5, 100000.25, 900), ("DKR_0002", "", None, "", None, 0, ""),
                                         ("DKR_0001", "doublon", "Indoor", 1, 1, 1, 1), ("Total", None, None, None, None, 5, None)))
-        self.assertEqual(jour, date(2026, 10, 1))
+        self.assertEqual((jour, montants), (date(2026, 10, 1), True))
         self.assertEqual(s, {"DKR_0001": {"typologie": "A_Ax_GG S1", "configuration": "Outdoor", "load_w": D("2000.0"), "prorata": D("0.5"),
                                           "redevance": D("100000.25"), "cible_kwh": D("900")},
                              "DKR_0002": {"typologie": None, "configuration": None, "load_w": None, "prorata": None, "redevance": D("0"), "cible_kwh": None}})
 
+    def test_statut_sans_montant(self):
+        """« ESCO Senegal_Fuel & Grid Targets.xlsx » réel : « Redevance Grid facturée » vaut « Oui » ou « 0 », jamais un montant."""
+        jour, s, montants = FA.lire_onglet(onglet_oui(("DKR_0001", "A_Ax_GG ", "Outdoor", 2000, 1, "Oui"), ("DKR_0002", "A_Ax_GG", "Outdoor", 2000, 1, "0"),
+                                                      ("DKR_0003", "A_Ax_GG", "Outdoor", 2000, 1, 0), ("DKR_0004", "A_Ax_GG", "Outdoor", 2000, 1, None)))
+        self.assertEqual((jour, montants, {c: v["redevance"] for c, v in s.items()}),
+                         (date(2026, 10, 1), False, {"DKR_0001": None, "DKR_0002": D("0"), "DKR_0003": D("0")}))      # statut vide : site absent
+
     def test_onglet_inutilisable(self):
-        self.assertEqual(FA.lire_onglet([["rien"]]), (None, {}))
-        self.assertEqual(FA.lire_onglet(onglet(jour=None)), (None, {}))
-        self.assertEqual(FA.lire_onglet([r if r != ENTETE else ENTETE[:5] for r in onglet(("DKR_0001",))]), (None, {}))
+        self.assertEqual(FA.lire_onglet([["rien"]]), (None, {}, True))
+        self.assertEqual(FA.lire_onglet(onglet(jour=None)), (None, {}, True))
+        self.assertEqual(FA.lire_onglet([r if r != ENTETE else ENTETE[:5] for r in onglet(("DKR_0001",))]), (None, {}, True))
 
 
 class Base(TestCase):
@@ -215,6 +227,7 @@ class Ecarts(Base):
         self.assertEqual(self.api.get(url, {"year": 2026, "month": 11}).json()["sites_en_ecart"], 2)
         csv = self.api.get(url, {"year": 2026, "month": 11, "export": "csv"}).content.decode("utf-8-sig")
         self.assertIn("DKR_0001,DKR_0001,DKR,250000.000,200000.000,50000.000,Load différent,A_Ax_GG,OUTDOOR,2500,MOIS,A_Ax_GG,Outdoor,2000", csv)
+        self.assertTrue(csv.splitlines()[1].endswith(",facture"))
         r = self.api.get(url, {"year": 2026, "month": 9}).json()                                     # aucune facture à cette date
         self.assertEqual((r["date_facture"], r["lignes"]), (None, []))
         l = {x["site_id"]: x for x in self.api.get("/api/financial/evaluations/", {"year": 2026, "month": 11}).json()["results"]}
@@ -324,7 +337,7 @@ class Synchronisation(TestCase):
         self.assertIsNone(FA.ecarts_du_mois(2026, 11)["non_lu"])
         chemin = Path(self.dossier.name) / "targets.xlsx"
         lot(archive_path=str(chemin), summary={"format": FORMAT, "date_facture": "2026-10-01"})
-        attendu = {"fichier": "targets.xlsx", "date_facture": "2026-10-01", "copie": False}
+        attendu = {"fichier": "targets.xlsx", "date_facture": "2026-10-01", "copie": False, "sans_grid": False}
         self.assertEqual(FA.ecarts_du_mois(2026, 11)["non_lu"], attendu)
         self.assertIsNone(FA.ecarts_du_mois(2026, 9)["non_lu"])                                          # facture d'octobre : pas pour septembre
         out = StringIO()
@@ -332,6 +345,9 @@ class Synchronisation(TestCase):
         self.assertIn("facture du 2026-10-01 présente dans Configuration (targets.xlsx)", out.getvalue())
         chemin.write_bytes(b"x")
         self.assertEqual(FA.ecarts_du_mois(2026, 11)["non_lu"], {**attendu, "copie": True})
+        with mock.patch.object(FA, "lire_onglet", return_value=(None, {}, True)), mock.patch("fuel_tracking.services.stock_import_files.iter_sheets", return_value=[("x", [])]):
+            FA.synchroniser()                                                                             # lu, mais sans colonne Grid
+        self.assertTrue(FA.ecarts_du_mois(2026, 11)["non_lu"]["sans_grid"])
         facture(date(2026, 10, 1), DKR_0001={"load_w": 2000})
         self.assertIsNone(FA.ecarts_du_mois(2026, 11)["non_lu"])
 
@@ -345,3 +361,55 @@ class Synchronisation(TestCase):
             with self.assertLogs("fuel_tracking.services.stock_import_pipeline", "ERROR"), self.captureOnCommitCallbacks(execute=True):
                 demander_factures_aktivco("CLOSING")                                                    # broker absent : l'import continue
             self.assertTrue(tache.called)
+
+
+class MontantRecalcule(Base):
+    """Constat en production le 30/12/2026 : le fichier « Fuel & Grid Targets » dit « Oui » ou « 0 », sans montant."""
+    fichier = Synchronisation.fichier
+
+    def setUp(self):
+        super().setUp()
+        self.dossier = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dossier.cleanup)
+        self.load(11, 2500)
+        for code in ("DKR_0002", "DKR_0003", "DKR_0004", "DKR_0005"):
+            SiteMonthlyLoad.objects.create(site=self.creer(code), year=2026, month=11, load_w=2000)
+        _run_financial_evaluation(2026, 11)
+        self.lignes = [("DKR_0001", "a_ax GG ", "Outdoor", 2000, 1, "Oui"), ("DKR_0002", "A_Ax_GG", "Outdoor", 2000, 0.5, "Oui"),
+                       ("DKR_0003", "A_Ax_GG", "Indoor", 2000, 1, "Oui"), ("DKR_0004", "A_Ax_GG", "Outdoor", 2000, 1, "0"), ("DKR_0005", "A_Ax_GG", "Outdoor", 2100, 1, "Oui")]
+
+    def importer(self, **k):
+        return self.fichier("targets.xlsx", onglet_oui(*self.lignes), summary={"format": "x", "date_facture": "2026-10-01"}, **k)
+
+    def test_montant_repris_dans_le_catalogue_et_signale(self):
+        ancien = lot("ancien.xlsx", archive_path="/nulle/part.xlsx", summary={"date_facture": "2026-10-01"})
+        b = self.importer()
+        b.summary = {**b.summary, "facture_aktivco_v1": {"sites": 0, "date_facture": None}}              # lu avant la correction : relu
+        b.save()
+        out = StringIO()
+        call_command("sync_redevances_facturees", "--mois", "2026-11", stdout=out)
+        self.assertIn("5 sites, dont 4 facturés pour le Grid (Oui / 0 dans le fichier : montants recalculés avec le catalogue)", out.getvalue())
+        self.assertIn("montants facturés recalculés", out.getvalue())
+        self.assertNotIn(f"lot {ancien.pk}", out.getvalue())                                             # même facture déjà lue : plus réclamée
+        r = FA.ecarts_du_mois(2026, 11)
+        self.assertEqual({l["site_id"]: (l["ecart"], l["cause"], l["aktivco"]["mois_entier"], l["aktivco"]["redevance"], l["aktivco"]["recalcule"]) for l in r["lignes"]}, {
+            "DKR_0001": (D("50000"), "LOAD", D("200000"), D("200000"), True), "DKR_0002": (D("0"), "EGAL", D("200000"), D("100000"), True),
+            "DKR_0003": (D("20000"), "TYPOLOGIE", D("180000"), D("180000"), True), "DKR_0004": (None, "NON_FACTURE", D("0"), D("0"), False),
+            "DKR_0005": (None, "MONTANT_INCONNU", None, None, True)})                                    # 2 100 W hors catalogue : pas de montant inventé
+        self.assertEqual((r["montants"], r["non_lu"], r["redevance_facturee"], r["sites_compares"]), ("CATALOGUE", None, D("580000"), 3))
+        csv = self.api.get("/api/financial/ecarts-redevance/", {"year": 2026, "month": 11, "export": "csv"}).content.decode("utf-8-sig")
+        self.assertIn("recalculé avec le catalogue", csv)
+        l = {x["site_id"]: x for x in self.api.get("/api/financial/evaluations/", {"year": 2026, "month": 11}).json()["results"]}
+        self.assertEqual([l[c]["redevance_facturee_recalculee"] for c in ("DKR_0001", "DKR_0004")], [True, False])
+
+    def test_les_vrais_montants_priment(self):
+        reel = self.fichier("closing.xlsx", onglet(("DKR_0001", "A_Ax_GG", "Outdoor", 2000, 1, 210000, 900)), type_="CLOSING")
+        self.importer()
+        FA.synchroniser()
+        r = FA.ecarts_du_mois(2026, 11)
+        self.assertEqual((r["montants"], r["fichier"], r["redevance_facturee"]), ("FICHIER", "closing.xlsx", D("210000")))
+        self.assertEqual(FA.synchroniser(), [])
+        reel.status = "REJECTED"
+        reel.save()
+        FA.synchroniser()                                                                                # closing retiré : le statut revient
+        self.assertEqual(FA.ecarts_du_mois(2026, 11)["montants"], "CATALOGUE")

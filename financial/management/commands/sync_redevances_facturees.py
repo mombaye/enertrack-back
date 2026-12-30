@@ -42,20 +42,23 @@ class Command(BaseCommand):
         w(f"FICHIERS DU FUEL : {len(lus)} lu(s) à ce passage")
         for x in lus:
             w(f"   lot {x['lot']} · {x['fichier']} : " + (x.get("erreur") or (
-                f"facture du {x['date_facture']:%d/%m/%Y}, {x['sites']} sites, dont {x['factures_grid']} facturés pour le Grid" if x["sites"]
+                f"facture du {x['date_facture']:%d/%m/%Y}, {x['sites']} sites, dont {x['factures_grid']} facturés pour le Grid"
+                + ("" if x["montants"] else " (Oui / 0 dans le fichier : montants recalculés avec le catalogue)") if x["sites"]
                 else "pas de facture Aktivco dans ce fichier")))
         perdus = [x for x in lus if "chemin" in x]
         if perdus:
             w(f"   {len(perdus)} copie(s) d'archive absente(s) du serveur, par exemple {perdus[-1]['chemin'] or 'chemin inconnu'}")
-            w("   Renvoyer le même fichier dans Configuration : la copie est remise en place et la facture lue, sans rien recalculer d'autre.")
+            w("   Utile seulement pour comparer les mois de ces fichiers : renvoyer le même fichier dans Configuration remet la copie en place.")
         for y, m in mois:
             r = ecarts_du_mois(y, m)
             if r["date_facture"] is None:
                 n = r["non_lu"]
-                w(f"\n== {r['periode']} : " + (f"facture du {n['date_facture']} présente dans Configuration ({n['fichier']}), mais sa partie Grid n'est pas "
-                                              "encore lue" if n else "aucune facture Aktivco à cette date dans les fichiers importés"))
+                w(f"\n== {r['periode']} : " + (f"facture du {n['date_facture']} présente dans Configuration ({n['fichier']}), mais "
+                                              + ("il ne contient pas de colonne Grid" if n["sans_grid"] else "sa partie Grid n'est pas encore lue") if n else "aucune facture Aktivco à cette date dans les fichiers importés"))
                 continue
             w(f"\n== {r['periode']} · facture du {r['date_facture']:%d/%m/%Y} ({r['fichier']})")
+            if r["montants"] == "CATALOGUE":
+                w("   montants facturés recalculés : le fichier dit seulement si le site est facturé ; catalogue Aktivco, typologie, configuration et puissance facturées")
             total = r["redevance_enertrack"] - r["redevance_facturee"]
             w(f"   {r['sites_compares']} sites comparés : EnerTrack {_nb(r['redevance_enertrack'])} F, facturé {_nb(r['redevance_facturee'])} F, "
               f"écart {_nb(total)} F ({_nb(r['ecart_plus'])} en plus, {_nb(r['ecart_moins'])} en moins) sur {r['sites_en_ecart']} sites")

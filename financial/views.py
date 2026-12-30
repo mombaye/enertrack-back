@@ -1521,7 +1521,8 @@ class FinancialEvaluationListView(APIView):
                 c = comparer({"redevance": o.redevance, "typology": o.typology, "configuration": o.configuration, "load_w": o.load_w}, x)
                 out[o.id] = {"redevance_facturee": str(x["mois_entier"]) if x and x["mois_entier"] is not None else None,
                              "ecart_redevance": str(c["ecart"]) if c["ecart"] is not None else None,
-                             "ecart_cause": c["cause"] if f["date_facture"] else None, "facture_aktivco": f["date_facture"]}
+                             "ecart_cause": c["cause"] if f["date_facture"] else None, "facture_aktivco": f["date_facture"],
+                             "redevance_facturee_recalculee": bool(x and x["recalcule"])}
         return out
 
     def get(self, request):
@@ -1686,7 +1687,8 @@ class EcartsRedevanceView(APIView):
 
     LIBELLES = {"LOAD": "Load différent", "TYPOLOGIE": "Typologie ou configuration différente", "LES_DEUX": "Load et typologie différents",
                 "MONTANT": "Mêmes données, montant différent", "EGAL": "Même redevance", "NON_FACTURE": "Non facturé pour le Grid",
-                "ABSENT_FACTURE": "Absent de la facture", "SANS_REDEVANCE": "Facturé, sans redevance dans EnerTrack"}
+                "ABSENT_FACTURE": "Absent de la facture", "SANS_REDEVANCE": "Facturé, sans redevance dans EnerTrack",
+                "MONTANT_INCONNU": "Facturé, montant hors catalogue"}
 
     def get(self, request):
         from financial.services.facture_aktivco import ecarts_du_mois
@@ -1711,14 +1713,14 @@ class EcartsRedevanceView(APIView):
         champs = ("redevance", "typologie", "configuration", "load_w")
         w.writerow(["Site ID", "Nom", "Zone", "Redevance EnerTrack (FCFA)", "Redevance facturée, mois entier (FCFA)", "Écart (FCFA)", "Cause",
                     "Typologie EnerTrack", "Configuration EnerTrack", "Load EnerTrack (W)", "Origine du load", "Typologie facturée",
-                    "Configuration facturée", "Puissance facturée (W)", "Prorata Grid", "Montant de la facture (FCFA)", "Cible facturée (kWh/mois)"])
+                    "Configuration facturée", "Puissance facturée (W)", "Prorata Grid", "Montant de la facture (FCFA)", "Cible facturée (kWh/mois)", "Origine du montant facturé"])
         vide = lambda v: "" if v is None else v  # noqa: E731
         for l in r["lignes"]:
             e, a = l["enertrack"] or {}, l["aktivco"] or {}
             w.writerow([vide(v) for v in (
                 l["site_id"], l["site_name"], l["zone"], e.get("redevance"), a.get("mois_entier"), l["ecart"], self.LIBELLES[l["cause"]],
                 *(e.get(c) for c in champs[1:]), e.get("load_origine"), *(a.get(c) for c in champs[1:]), a.get("prorata"), a.get("redevance"),
-                a.get("cible_kwh"))])
+                a.get("cible_kwh"), "" if not a else "recalculé avec le catalogue" if a["recalcule"] else "facture")])
         resp = HttpResponse(buf.getvalue(), content_type="text/csv; charset=utf-8-sig")
         resp["Content-Disposition"] = f'attachment; filename="ecarts_redevance_{r["periode"]}.csv"'
         return resp
