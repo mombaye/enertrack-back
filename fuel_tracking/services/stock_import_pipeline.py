@@ -172,6 +172,26 @@ def _decide_status(batch) -> tuple[str, str]:
     return B.Status.ACCEPTED, f"{batch.rows_accepted + batch.rows_warning - batch.rows_duplicate} ligne(s) acceptée(s), {batch.rows_rejected} rejetée(s)."
 
 
+def _remettre_archive(batch, file_name: str, data: bytes, r: Path) -> bool:
+    """Même fichier renvoyé alors que la copie d'archive de ses lots n'est plus sur le serveur : la copie est réécrite. Aucune donnée n'est
+    recalculée ; la relance, le référentiel et la lecture des factures Aktivco retrouvent leur fichier."""
+    from fuel_tracking.models import FuelImportBatch as B
+
+    file_hash = batch.file_hash
+    lots = B.objects.filter(file_hash=file_hash, source_type=batch.source_type, duplicate_of__isnull=True).exclude(pk=batch.pk)
+    absents = [b for b in lots.only("pk", "archive_path")
+               if not b.archive_path or not Path(b.archive_path).is_file()]
+    if not absents:
+        return False
+    dossier = r / "archive" / f"{timezone.now():%Y-%m}"
+    dossier.mkdir(parents=True, exist_ok=True)
+    archive = dossier / f"{file_hash[:16]}_{Path(file_name).name}"
+    if not archive.exists():
+        archive.write_bytes(data)
+    B.objects.filter(pk__in=[b.pk for b in absents]).update(archive_path=str(archive))
+    return True
+
+
 def process_bytes(data: bytes, file_name: str, source_type: str, *, origin: str = "FOLDER", user=None,
                   relaunch_of=None, relaunch_reason: str | None = None, src_path: Path | None = None,
                   move_files: bool = True):
@@ -204,6 +224,11 @@ def process_bytes(data: bytes, file_name: str, source_type: str, *, origin: str 
         batch.status_message = (f"Doublon technique : fichier identique (empreinte) déjà reçu le "
                                 f"{timezone.localtime(dup.received_at):%d/%m/%Y %H:%M} (lot #{dup.pk}, {dup.get_status_display()}). "
                                 "Aucune donnée réimportée — utiliser la relance tracée si un retraitement est nécessaire.")
+        if r is not None and _remettre_archive(batch, file_name, data, r):
+            batch.status_message = (f"Fichier déjà importé le {timezone.localtime(dup.received_at):%d/%m/%Y %H:%M} (lot #{dup.pk}) : ses données ne "
+                                    "changent pas. Sa copie, absente du serveur, a été remise en place.")
+            batch.summary = {"archive_remise": True}
+            demander_factures_aktivco(source_type)
         batch.processed_at = timezone.now()
         if r is not None and src_path is not None and src_path.exists():
             dest = _unique(r / "rejected" / f"{timezone.now():%Y%m%d_%H%M%S}_{file_hash[:8]}_{src_path.name}")
@@ -261,13 +286,32 @@ def process_bytes(data: bytes, file_name: str, source_type: str, *, origin: str 
         except OSError:
             logger.exception("[stock_registry] rapport non écrit pour le lot %s", batch.pk)
     batch.save()
-    if source_type in REFERENTIEL_SOURCES and batch.status in (B.Status.ACCEPTED, B.Status.VALIDATION_REQUIRED):
-        demander_referentiel_ge()
+    if batch.status in (B.Status.ACCEPTED, B.Status.VALIDATION_REQUIRED):
+        demander_factures_aktivco(source_type)
+        if source_type in REFERENTIEL_SOURCES:
+            demander_referentiel_ge()
     return batch
 
 
 # Lot R2 (17/12/2026) : les données GE et cuves viennent des fichiers de Configuration → référentiel recalculé après leur import
 REFERENTIEL_SOURCES = ("BASE_GE", "CLOSING", "FIABILITE_CAPTEURS", "BASE_CUVES")
+
+
+def demander_factures_aktivco(source_type: str) -> None:
+    """Redevances facturées par Aktivco (onglet « Akt Inv. Senegal » des targets et closings), lues en tâche de fond dès l'import : la
+    copie d'archive peut disparaître du partage ensuite. Jamais bloquant pour l'import."""
+    if source_type not in ("TARGET_FUEL", "CLOSING"):
+        return
+
+    def _go():
+        try:
+            from financial.tasks import lire_factures_aktivco
+
+            lire_factures_aktivco.delay()
+        except Exception:  # noqa: BLE001 — broker indisponible : la tâche de nuit (esco.pilotage_nuit) rattrapera
+            logger.exception("[factures aktivco] lecture non demandée après import")
+
+    transaction.on_commit(_go)
 
 
 def demander_referentiel_ge() -> None:

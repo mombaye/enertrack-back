@@ -44,10 +44,16 @@ class Command(BaseCommand):
             w(f"   lot {x['lot']} · {x['fichier']} : " + (x.get("erreur") or (
                 f"facture du {x['date_facture']:%d/%m/%Y}, {x['sites']} sites, dont {x['factures_grid']} facturés pour le Grid" if x["sites"]
                 else "pas de facture Aktivco dans ce fichier")))
+        perdus = [x for x in lus if "chemin" in x]
+        if perdus:
+            w(f"   {len(perdus)} copie(s) d'archive absente(s) du serveur, par exemple {perdus[-1]['chemin'] or 'chemin inconnu'}")
+            w("   Renvoyer le même fichier dans Configuration : la copie est remise en place et la facture lue, sans rien recalculer d'autre.")
         for y, m in mois:
             r = ecarts_du_mois(y, m)
             if r["date_facture"] is None:
-                w(f"\n== {r['periode']} : aucune facture Aktivco à cette date dans les fichiers importés")
+                n = r["non_lu"]
+                w(f"\n== {r['periode']} : " + (f"facture du {n['date_facture']} présente dans Configuration ({n['fichier']}), mais sa partie Grid n'est pas "
+                                              "encore lue" if n else "aucune facture Aktivco à cette date dans les fichiers importés"))
                 continue
             w(f"\n== {r['periode']} · facture du {r['date_facture']:%d/%m/%Y} ({r['fichier']})")
             total = r["redevance_enertrack"] - r["redevance_facturee"]

@@ -522,8 +522,8 @@ class Command(BaseCommand):
                           f"écart moyen {f'{sum(ecarts) / len(ecarts):+.1f} %' if ecarts else 'n.d.'}")
 
     def loads_repris(self, an, m, lignes, codes, cible, soleil, sans_regle) -> int:
-        """`codes` : {site: typologie de l'évaluation} des sites sans load dans l'évaluation : load du mois, sinon référentiel, sinon load mesuré
-        (Fuel), sinon dernier load connu (12 mois), sinon puissance facturée ; un load d'un autre mois est signalé à l'écran."""
+        """`codes` : {site: typologie de l'évaluation} des sites sans load dans l'évaluation : load du mois, sinon référentiel, sinon dernier load
+        connu (12 mois), sinon load mesuré (Fuel), sinon puissance facturée ; un load d'un autre mois est signalé à l'écran."""
         from core.models import Site
         from financial.models import SiteMonthlyLoad
         from financial.services.facture_aktivco import factures_du_mois
@@ -543,10 +543,10 @@ class Command(BaseCommand):
             typo, conf = x["billing_typology"] or x["installed_typology"] or x["ordered_typology"], _norm_config(x["site_type"])
             dernier = max(loads[s], default=None)
             load, ancien = loads[s].get(rang) or x["analysis_load"], None
-            load = load or mesure_retenue(mesures.get(s.strip().upper()), loads[s][dernier] if dernier else None)
             if not load and dernier:
                 load, ancien = loads[s][dernier], f"{(dernier - 1) // 12}-{(dernier - 1) % 12 + 1:02d}"
-            elif not load and (factures["sites"].get(s.strip().upper()) or {}).get("load_w"):
+            load = load or mesure_retenue(mesures.get(s.strip().upper()))
+            if not load and (factures["sites"].get(s.strip().upper()) or {}).get("load_w"):
                 load, ancien = factures["sites"][s.strip().upper()]["load_w"], factures["date_facture"].strftime("%Y-%m")
             manque = [n for n, v in (("load", load), ("typologie", typo), ("configuration", conf)) if not v]
             att = None if manque else cible(typo, conf, load)
@@ -561,7 +561,7 @@ class Command(BaseCommand):
             if not pareil(f(r["solar_target"]), soleil_att, 0.01):
                 soleil.append((s, lib, f"écran {_n(r['solar_target'])}, recalculé {_n(soleil_att)} kWh"))
         if faux or nb:
-            self.verdict(faux, nb, "target sans load dans l'évaluation = catalogue avec le load mesuré, sinon le dernier load connu")
+            self.verdict(faux, nb, "target sans load dans l'évaluation = catalogue avec le dernier load connu, sinon le load mesuré")
         if repris:
             self.note("À VOIR", f"{len(repris)} site(s) avec le load d'un mois précédent, signalé à l'écran : importer les loads du mois", repris)
         return nb

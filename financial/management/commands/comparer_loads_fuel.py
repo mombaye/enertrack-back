@@ -7,9 +7,10 @@ Pour chaque mois, quatre valeurs sont comparées au load importé (load exact, r
   1. load DC mesuré, moyenne du mois lue chaque jour par le Fuel (FuelSiteDailyFacts), arrondi au palier de 500 W au-dessus ;
   2. dernier load importé, dans les 12 mois d'avant ;
   3. « Puissance facturée » de la facture Aktivco (sync_redevances_facturees) ;
-  4. règle appliquée par EnerTrack : 1 si la mesure est fiable, sinon 2, sinon 3 (financial/services/loads.py).
-Constat du 30/12/2026 sur les fichiers de 2026 (1 836 sites) : le load aligné du Grid est la valeur 1 du même mois (89 % d'égalité
-exacte en mai, 86 % en juin), et la valeur 3 est restée au load de janvier 2026 (99 % d'égalité en janvier, 42 % en août).
+  4. règle appliquée par EnerTrack : 2, sinon 1, sinon 3 (financial/services/loads.py).
+Puis d'autres lectures du load mesuré, pour voir si l'une serait plus juste que le dernier load importé : médiane des jours, 9e décile,
+mois mesurés 20 jours et plus, mesure gardée seulement si elle reste proche du dernier load importé (règle essayée le 30/12/2026).
+Constat en production du 30/12/2026 : en octobre, la valeur 1 donne 14,1 % d'écart de redevance par site, la valeur 2 4,5 %.
 Un mois sans load importé montre combien de sites chaque valeur couvrirait.
 """
 from __future__ import annotations
@@ -17,12 +18,15 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import defaultdict
 from datetime import date
+from statistics import median, quantiles
 
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from financial.services.facture_aktivco import factures_du_mois
 from financial.services.loads import PALIER_W, loads_importes, loads_mesures, mesure_retenue, palier
+
+PROCHE = (0.7, 1.5)
 
 
 def _nb(x) -> str:
@@ -75,10 +79,24 @@ class Command(BaseCommand):
         mesure = {s.pk: palier(lus[code(s)][0]) for s in self.sites if code(s) in lus}
         dernier = {pk: w for pk, (w, _) in avant.items()}
         fact = {s.pk: facture["sites"][code(s)]["load_w"] for s in self.sites if (facture["sites"].get(code(s)) or {}).get("load_w")}
-        regle = {s.pk: mesure_retenue(lus.get(code(s)), dernier.get(s.pk)) or dernier.get(s.pk) or fact.get(s.pk) for s in self.sites}
+        regle = {s.pk: dernier.get(s.pk) or mesure_retenue(lus.get(code(s))) or fact.get(s.pk) for s in self.sites}
         sources = (("load mesuré (palier 500 W)", mesure), ("dernier load importé", dernier), ("puissance facturée (Fuel)", fact),
                    ("règle appliquée", {pk: w for pk, w in regle.items() if w}))
         return importes, sources, facture
+
+    def _variantes(self, y, m, mesure, dernier):
+        """Autres lectures du load mesuré, à partir des valeurs de chaque jour des sites déjà retenus dans `mesure`."""
+        from fuel_tracking.models import FuelSiteDailyFacts
+
+        par_code, jours = {s.site_id.strip().upper(): s.pk for s in self.sites if s.pk in mesure}, defaultdict(list)
+        for c, w in FuelSiteDailyFacts.objects.filter(date__year=y, date__month=m, load_dc_w__gt=0, site_id__in=par_code).values_list("site_id", "load_dc_w"):
+            jours[par_code[c.strip().upper()]].append(float(w))
+        self.jours = [len(v) for v in jours.values()]
+        proche = {pk: w for pk, w in mesure.items() if not dernier.get(pk) or PROCHE[0] <= w / dernier[pk] <= PROCHE[1]}
+        return (("mesuré : médiane des jours", {pk: palier(median(v)) for pk, v in jours.items()}),
+                ("mesuré : 9e décile", {pk: palier(quantiles(v, n=10)[-1]) for pk, v in jours.items() if len(v) >= 10}),
+                ("mesuré 20 jours et plus", {pk: mesure[pk] for pk, v in jours.items() if len(v) >= 20}),
+                ("mesuré si proche du dernier", {**dernier, **proche}))
 
     def _mois(self, y, m):
         w = self.stdout.write
@@ -88,6 +106,12 @@ class Command(BaseCommand):
           + (f" [facture du {facture['date_facture']:%d/%m/%Y}]" if facture["date_facture"] else " [aucune facture Aktivco lue]"))
         for lib, v in sources:
             self._comparer(lib, [(s, importes[s.pk], v[s.pk]) for s in self.sites if s.pk in importes and s.pk in v])
+        if importes and sources[0][1]:
+            variantes = self._variantes(y, m, sources[0][1], sources[1][1])
+            n10, n20 = sum(j < 10 for j in self.jours), sum(j >= 20 for j in self.jours)
+            w(f"   autres lectures du load mesuré ({n10} sites mesurés moins de 10 jours, {len(self.jours) - n10 - n20} de 10 à 19, {n20} 20 et plus) :")
+            for lib, v in variantes:
+                self._comparer(lib, [(s, importes[s.pk], v[s.pk]) for s in self.sites if s.pk in importes and v.get(s.pk)], detail=False)
         sans = [s for s in self.sites if s.pk not in importes]
         if not sans:
             return
@@ -103,7 +127,7 @@ class Command(BaseCommand):
                 f"{s.site_id} (mesuré {sources[0][1].get(s.pk) or 'n.d.'}, facturé {sources[2][1].get(s.pk) or 'n.d.'})"
                 for s in jamais[:self.n]))
 
-    def _comparer(self, lib, xs):
+    def _comparer(self, lib, xs, detail=True):
         """xs = [(site, load importé, load proposé)] : égalité, puis écarts de redevance et de cible au catalogue."""
         if not xs:
             return
@@ -119,5 +143,5 @@ class Command(BaseCommand):
             ligne += f"  cible : écart par site {pct(sum(abs(a[1] - b[1]) for a, b in regles), cib):.1f} %"
         self.stdout.write(ligne)
         loin = sorted((x for x in xs if abs(x[1] - x[2]) > PALIER_W), key=lambda x: -abs(x[1] - x[2]))
-        if loin and self.n:
+        if loin and self.n and detail:
             self.stdout.write(f"      plus de 500 W d'écart : {len(loin)} — " + ", ".join(f"{s.site_id} {i}→{x}" for s, i, x in loin[:self.n]))

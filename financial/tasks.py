@@ -33,3 +33,12 @@ def sync_financial_conso_auto(self, mois: int = 4):
         call_command("sync_financial_conso_auto", rolling_months=mois)
     except Exception:
         logger.exception("[financial] Échec sync_financial_conso_auto planifiée")
+
+
+@shared_task(bind=True, name="financial.lire_factures_aktivco", soft_time_limit=15 * 60, time_limit=20 * 60)
+@_exclusive("factures_aktivco", 25 * 60)
+def lire_factures_aktivco(self):
+    """Après l'import d'un fichier de targets ou de closing : redevances facturées par Aktivco (financial/services/facture_aktivco.py)."""
+    from financial.services.facture_aktivco import synchroniser
+
+    return [{k: str(v) for k, v in x.items()} for x in synchroniser()]

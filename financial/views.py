@@ -1076,7 +1076,7 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
     # ─────────────────────────────────────────────────────────────
     # 1) Loads mensuels
     # ─────────────────────────────────────────────────────────────
-    # Load importé, sinon mesuré par le Fuel, sinon dernier connu : l'origine est gardée et signalée (financial/services/loads.py).
+    # Load importé, sinon dernier connu, sinon mesuré par le Fuel : l'origine est gardée et signalée (financial/services/loads.py).
     from .services.loads import CONFIRMES, avertissement, loads_du_mois
 
     loads = loads_du_mois({link.site_id: link.site for link in links}.values(), year, month)
@@ -2643,7 +2643,7 @@ class SuiviConsoView(APIView):
         # 4) eFMS / ACM / Grid / Solar
         # ─────────────────────────────────────────────────────────────
         efms_index = {}
-        # Load du mois pas importé : load mesuré par le Fuel, sinon dernier connu, sinon facturé ; signalé sur la ligne. Même load que
+        # Load du mois pas importé : dernier load connu, sinon mesuré par le Fuel, sinon facturé ; signalé sur la ligne. Même load que
         # l'évaluation financière quand elle est calculée ; ici les sites×mois pas encore évalués.
         repli_index = self._cibles_de_repli(all_keys, months, eval_index)
 

@@ -88,24 +88,21 @@ class LoadsDuMois(Base):
         facture(date(2026, 10, 1), DKR_0001={"load_w": 3000})
         self.assertEqual(self.un(), (3000, "FACTURE", "2026-10"))
         self.assertIsNone(self.un(9))                                           # facture d'octobre : rien à dire de septembre
-        self.load(8, 2000)
-        self.assertEqual(self.un(), (2000, "DERNIER_CONNU", "2026-08"))
         mesurer("DKR_0001", 2100, 2026, 11, 20)
         self.assertEqual(self.un(), (2500, "MESURE", "2026-11"))
+        self.load(8, 2000)                                                      # dernier load importé avant la mesure (contrôle du 30/12)
+        self.assertEqual(self.un(), (2000, "DERNIER_CONNU", "2026-08"))
         self.site.analysis_load = 1800
         self.assertEqual(self.un(), (1800, "REFERENTIEL", None))                # inchangé
         self.load(11, 3000)
         self.assertEqual(self.un(), (3000, "MOIS", "2026-11"))                  # le load importé l'emporte toujours
 
     def test_mesure_ecartee(self):
-        self.load(8, 2000)
         mesurer("DKR_0001", 2100, 2026, 9, 9)                                   # 9 jours : trop peu
-        mesurer("DKR_0001", 900, 2026, 10, 31)                                  # deux fois plus bas que le dernier load : capteur douteux
+        mesurer("DKR_0001", 900, 2026, 10, 10)
         mesurer("DKR_0001", 2100, 2026, 11, 20)
         mesurer("DKR_0001", 2900, 2026, 11, 20, data_id=2)                      # deux identifiants Snowflake pour le même code
-        self.assertEqual([self.un(m)[1] for m in (9, 10, 11)], ["DERNIER_CONNU"] * 3)
-        SiteMonthlyLoad.objects.all().delete()
-        self.assertEqual(self.un(10), (1000, "MESURE", "2026-10"))              # aucun load connu : rien à comparer
+        self.assertEqual([self.un(m) for m in (9, 10, 11)], [None, (1000, "MESURE", "2026-10"), None])
 
     def test_code_en_minuscules(self):
         self.site = self.creer("klk_1052")
@@ -283,5 +280,68 @@ class Synchronisation(TestCase):
         t = out.getvalue()
         self.assertIn("casse.xlsx : lecture impossible", t)
         self.assertIn("a.xlsx : facture du 01/10/2026, 1 sites, dont 1 facturés pour le Grid", t)
+        self.assertNotIn("archive absente", t)
         self.assertIn("2026-09 : aucune facture Aktivco", t)
         self.assertIn("Facturé, sans redevance dans EnerTrack", t)
+
+    def test_fichier_disparu_renvoye(self):
+        """Constat en production le 30/12/2026 : les copies d'archive des targets n'étaient plus sur le serveur."""
+        import openpyxl
+
+        from financial.tasks import lire_factures_aktivco
+        from fuel_tracking.services import stock_import_pipeline as P
+
+        wb = openpyxl.Workbook()
+        wb.active.title = "Akt Inv. Senegal"
+        for r in onglet(("DKR_0001", "A_Ax_GG", "Outdoor", 2000, 1, 200000, 900)):
+            wb.active.append(r)
+        wb.save(Path(self.dossier.name) / "t.xlsx")
+        data = (Path(self.dossier.name) / "t.xlsx").read_bytes()
+        envoyer = lambda: P.process_bytes(data, "t.xlsx", "TARGET_FUEL", origin="UPLOAD")  # noqa: E731
+        with self.settings(FUEL_IMPORT_ROOT=self.dossier.name), mock.patch("financial.tasks.lire_factures_aktivco.delay") as tache:
+            b = lot("t.xlsx", archive_path="/nulle/part/t.xlsx")
+            b.file_hash = P.sha256(data)
+            b.save()
+            out = StringIO()
+            call_command("sync_redevances_facturees", "--mois", "2026-11", stdout=out)
+            self.assertIn("1 copie(s) d'archive absente(s) du serveur, par exemple /nulle/part/t.xlsx", out.getvalue())
+            with self.captureOnCommitCallbacks(execute=True):
+                double = envoyer()
+            self.assertEqual((double.status, double.duplicate_of_id, tache.call_count), ("REJECTED", b.pk, 1))
+            self.assertIn("ses données ne changent pas. Sa copie, absente du serveur, a été remise en place.", double.status_message)
+            self.assertEqual(double.summary, {"archive_remise": True})
+            b.refresh_from_db()
+            self.assertEqual(Path(b.archive_path).read_bytes(), data)
+            self.assertEqual([x["sites"] for x in lire_factures_aktivco()], ["1"])
+            self.assertEqual(self.valeurs(), [(date(2026, 10, 1), D("200000"))])
+            with self.captureOnCommitCallbacks(execute=True):                                          # la copie est là : rien à refaire
+                self.assertNotIn("remise en place", envoyer().status_message)
+            self.assertEqual(tache.call_count, 1)
+
+    def test_facture_en_vigueur_dans_configuration_pas_encore_lue(self):
+        from fuel_tracking.services.fuel_targets_calc import FORMAT
+
+        self.assertIsNone(FA.ecarts_du_mois(2026, 11)["non_lu"])
+        chemin = Path(self.dossier.name) / "targets.xlsx"
+        lot(archive_path=str(chemin), summary={"format": FORMAT, "date_facture": "2026-10-01"})
+        attendu = {"fichier": "targets.xlsx", "date_facture": "2026-10-01", "copie": False}
+        self.assertEqual(FA.ecarts_du_mois(2026, 11)["non_lu"], attendu)
+        self.assertIsNone(FA.ecarts_du_mois(2026, 9)["non_lu"])                                          # facture d'octobre : pas pour septembre
+        out = StringIO()
+        call_command("sync_redevances_facturees", "--mois", "2026-11", stdout=out)
+        self.assertIn("facture du 2026-10-01 présente dans Configuration (targets.xlsx)", out.getvalue())
+        chemin.write_bytes(b"x")
+        self.assertEqual(FA.ecarts_du_mois(2026, 11)["non_lu"], {**attendu, "copie": True})
+        facture(date(2026, 10, 1), DKR_0001={"load_w": 2000})
+        self.assertIsNone(FA.ecarts_du_mois(2026, 11)["non_lu"])
+
+    def test_lecture_demandee_apres_chaque_import(self):
+        from fuel_tracking.services.stock_import_pipeline import demander_factures_aktivco
+
+        with mock.patch("financial.tasks.lire_factures_aktivco.delay", side_effect=OSError("broker")) as tache:
+            with self.captureOnCommitCallbacks(execute=True):
+                demander_factures_aktivco("BASE_GE")
+            self.assertFalse(tache.called)
+            with self.assertLogs("fuel_tracking.services.stock_import_pipeline", "ERROR"), self.captureOnCommitCallbacks(execute=True):
+                demander_factures_aktivco("CLOSING")                                                    # broker absent : l'import continue
+            self.assertTrue(tache.called)

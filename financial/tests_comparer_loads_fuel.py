@@ -41,7 +41,10 @@ class ComparerLoadsFuelTests(TestCase):
         self.assertRegex(t, r"load mesuré \(palier 500 W\)\s+n=2\s+égal 100\.0 %.*écart par site 0\.0 %, total \+0\.0 %")
         self.assertRegex(t, r"dernier load importé\s+n=2\s+égal  50\.0 %.*écart par site 10\.0 %, total -10\.0 %")
         self.assertRegex(t, r"puissance facturée \(Fuel\)\s+n=1\s+égal   0\.0 %")
-        self.assertRegex(t, r"règle appliquée\s+n=2\s+égal 100\.0 %")
+        self.assertRegex(t, r"règle appliquée\s+n=2\s+égal  50\.0 %")                            # dernier load importé d'abord
+        self.assertIn("0 sites mesurés moins de 10 jours, 0 de 10 à 19, 3 20 et plus", t)
+        for lecture in ("mesuré : médiane des jours", "mesuré : 9e décile", "mesuré 20 jours et plus", "mesuré si proche du dernier"):
+            self.assertRegex(t, lecture + r"\s+n=2\s+égal 100\.0 %")
         self.assertIn("sans aucun load sur 12 mois : 1 — DKR_0003 (mesuré 3000, facturé 3000)", t)
 
     def test_mois_sans_load(self):

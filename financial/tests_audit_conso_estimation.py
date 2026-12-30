@@ -134,7 +134,7 @@ class AuditConsoEstimation(TestCase):
         SiteMonthlyLoad.objects.update(month=9)
         Site.objects.update(billing_typology="D2_GG S1", site_type="OUTDOOR")
         t = self.audit()
-        self.assertIn("target sans load dans l'évaluation = catalogue avec le load mesuré, sinon le dernier load connu : 1 vérifiée(s)", t)
+        self.assertIn("target sans load dans l'évaluation = catalogue avec le dernier load connu, sinon le load mesuré : 1 vérifiée(s)", t)
         self.assertIn("1400 W, load de 2026-09", t)
         self.assertNotIn("sans target :", t)
         with mock.patch("financial.services.loads.LOAD_MAX_MOIS", 1):                        # l'écran ne reprend plus le load : l'audit le voit

@@ -100,7 +100,8 @@ def synchroniser(tout: bool = False) -> list[dict]:
             continue
         chemin = next((p for p in (b.archive_path, b.stored_path) if p and Path(p).is_file()), None)
         if chemin is None:
-            rapport.append({"lot": b.pk, "fichier": b.file_name, "erreur": "fichier introuvable sur le serveur"})
+            rapport.append({"lot": b.pk, "fichier": b.file_name, "erreur": "fichier introuvable sur le serveur",
+                            "chemin": b.archive_path or b.stored_path})
             continue
         try:
             jour, sites = next((lire_onglet(rows) for _nom, rows in iter_sheets(Path(chemin).read_bytes(), b.file_name, only={ONGLET})), (None, {}))
@@ -163,6 +164,19 @@ def comparer(ev, facture: dict | None) -> dict:
     return {"ecart": ecart.quantize(CENT), "cause": LES_DEUX if typo and load else TYPOLOGIE if typo else LOAD if load else MONTANT}
 
 
+def fichier_non_lu(year: int, month: int, jour: date | None) -> dict | None:
+    """Fichier de targets en vigueur pour le mois (Configuration du Fuel) dont la facture, plus récente que celle déjà lue, n'est pas encore
+    enregistrée ici. L'import des targets ne garde que la partie Fuel : la redevance Grid se lit dans la copie du fichier.
+    copie : False = la copie n'est plus sur le serveur, le fichier est à renvoyer une fois."""
+    from fuel_tracking.services.fuel_targets_calc import batch_for
+
+    b = batch_for(f"{year:04d}-{month:02d}")
+    d = (b.summary or {}).get("date_facture") if b else None
+    if not d or (jour and d <= jour.isoformat()):
+        return None
+    return {"fichier": b.file_name, "date_facture": d, "copie": any(p and Path(p).is_file() for p in (b.archive_path, b.stored_path))}
+
+
 def ecarts_du_mois(year: int, month: int) -> dict:
     """Écart de redevance de chaque site du mois. Les totaux ne portent que sur les sites comparables (une redevance des deux côtés)."""
     from core.models import Site
@@ -190,6 +204,7 @@ def ecarts_du_mois(year: int, month: int) -> dict:
     comparables = [l for l in lignes if l["ecart"] is not None]
     return {
         "periode": f"{year:04d}-{month:02d}", "date_facture": f["date_facture"], "fichier": f["fichier"],
+        "non_lu": fichier_non_lu(year, month, f["date_facture"]),
         "sites_compares": len(comparables), "sites_en_ecart": sum(1 for l in comparables if l["ecart"]),
         "redevance_enertrack": sum((l["enertrack"]["redevance"] for l in comparables), Decimal("0")),
         "redevance_facturee": sum((l["aktivco"]["mois_entier"] for l in comparables), Decimal("0")),
