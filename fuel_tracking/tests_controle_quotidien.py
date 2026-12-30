@@ -239,6 +239,26 @@ class PassageReelTests(_Base):
                 mock.patch.object(tasks.chaine_comptable_quotidienne, "apply_async"):
             return CQ.executer(au=AU, **k)
 
+    def test_sites_deja_dans_les_releves_a_faire(self):
+        """Les points « heures de marche » donnent la cause : ils disent qu'ils reprennent les mêmes sites."""
+        self.mois(au=AU)
+
+        def ligne(site, theme, genre):
+            return {"site_id": site, "theme": theme, "genre": genre, "priorite": 2, "detail": "", "consequence": "conso n.d.", "ou": "ENOC", "qui": DM.ED_LOCAL}
+        ls = [*(ligne(s, DM.RELEVES, "relevé absent, conso non calculable") for s in ("A", "B")), *(ligne(s, DM.THEORIQUE, "site ravitaillé mais 0 L") for s in ("A", "B")),
+              *(ligne(s, DM.THEORIQUE, "aucune heure de marche") for s in ("A", "C"))]
+
+        def genre(g, n):
+            return {"genre": g, "priorite": 2, "sites": n, "litres": None, "exemples": []}
+        faux = {"avertissements": [], "lignes": ls, "sections": [
+            {"cle": DM.RELEVES, "titre": "", "nd": None, "genres": [genre("relevé absent, conso non calculable", 2)]},
+            {"cle": DM.THEORIQUE, "titre": "", "nd": None, "genres": [genre("site ravitaillé mais 0 L", 2), genre("aucune heure de marche", 2)]}]}
+        with mock.patch.object(DM, "collecter", return_value=faux):
+            x = {y["titre"]: y["detail"] for y in self.executer(enregistrer=False)["problemes"]}
+        self.assertEqual(x["Relevé absent, conso non calculable"], "2 site(s) ; conso n.d.")
+        self.assertEqual(x["Site ravitaillé mais 0 L"], "2 site(s) ; déjà comptés dans les relevés à faire ; conso n.d.")
+        self.assertEqual(x["Aucune heure de marche"], "2 site(s) ; dont 1 déjà comptés dans les relevés à faire ; conso n.d.")
+
     def test_passage_complet_et_ecran(self):
         self.mois(au=AU)
         avant = list(L.objects.order_by("site_id").values("site_id", "conso_declaree_l", "stock_fin_l", "calcule_le"))

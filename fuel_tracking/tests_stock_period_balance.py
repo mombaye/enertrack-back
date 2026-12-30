@@ -489,6 +489,8 @@ class MvpImportTests(TmpRootMixin, BalanceBase):
         b1 = P.process_bytes(data, "g.xlsx", "LOLIFORCE", origin="UPLOAD", user=admin)
         self.assertEqual((b1.rows_total, b1.rows_rejected, b1.received_by_id, b1.mapping_version), (3, 1, admin.pk, "gardiennage-v1"))
         self.assertEqual((str(b1.declared_period_start), str(b1.declared_period_end)), ("2026-10-03", "2026-10-09"))
+        faux = self.file([guard_row("DKR_0001", cm=11, d=datetime(2026, 10, 4)), guard_row("DKR_0001", cm=13, d=datetime(2099, 6, 14))], name="faux.xlsx")
+        self.assertEqual((faux.rows_rejected, str(faux.declared_period_end)), (1, "2026-10-04"))              # la date refusée n'étire pas la période
         self.assertEqual(len(b1.file_hash), 64)
         n = Obs.objects.count()
         again = P.process_bytes(data, "g.xlsx", "LOLIFORCE", origin="UPLOAD", user=admin)

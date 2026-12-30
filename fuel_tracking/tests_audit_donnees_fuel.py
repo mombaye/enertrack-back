@@ -155,6 +155,18 @@ class Themes(Base):
         self.assertIn("absent de l'inventaire des GE", z["detail"])
         self.assertEqual(r["synthese"]["heures_au"], "2026-12-28")
 
+    def test_ravitaille_mais_0_l_demande_un_releve(self):
+        """Même consigne que la Vue d'ensemble : le relevé de cuve d'abord, pas la Base GE."""
+        self.site("ZERO")
+        ticket("Z-1", "ZERO", reel_le=D(2026, 12, 10), reel=300, approuve=300)
+        self.rythme.update(ZERO=0)
+        self.base_ge("ZERO")
+        self.mois(au=AU)
+        x = self.de(self.audit(), "ZERO", DM.THEORIQUE)[0]
+        self.assertEqual((x["priorite"], x["genre"], x["qui"]), (2, "site ravitaillé mais 0 L", DM.ED_LOCAL))
+        self.assertTrue(x["ou"].startswith(DM.OU_RELEVE), x["ou"])
+        self.assertIn("le 31/12", x["ou"])
+
     def test_blocage_qu_aucun_releve_ne_peut_lever(self):
         """0 L au 1er et 160 L retirés : la conso reste négative quel que soit le relevé de fin."""
         self.site("NEG", ck=0, cm=0)
@@ -222,7 +234,12 @@ class Themes(Base):
         parc = {x["donnee"]: x for x in r["lignes"] if x["site_id"] is None}
         self.assertEqual((parc["Fichier de gardiennage Loliforce du mois"]["derniere_date"], parc["Fichier de gardiennage Loliforce du mois"]["priorite"]),
                          ("2026-11-30", 3))
+        self.assertEqual(parc["Fichier de gardiennage Loliforce du mois"]["detail"], "dernier relevé lu : 30/11/2026")
         self.assertEqual(parc["Fichier de gardiennage SCSS du mois"]["priorite"], 4)       # société jamais reçue : information
+        # fichier déjà en base avec une date impossible : jamais annoncée
+        FuelImportBatch.objects.filter(source_type="LOLIFORCE").update(declared_period_end=D(2027, 6, 14))
+        y = next(x for x in self.audit()["lignes"] if x["donnee"] == "Fichier de gardiennage Loliforce du mois")
+        self.assertEqual((y["derniere_date"], y["detail"]), ("2026-12-02", "fichier reçu le 02/12/2026, sans relevé lu"))
         self.assertIn("Clôture de 2026-10", parc)
         self.assertNotIn("Clôture de novembre (import S5)", parc)
         self.assertEqual([x["fichier"] for x in r["fichiers_du_mois"]], ["Base GE.xlsx", "Loliforce_nov.xlsx"])

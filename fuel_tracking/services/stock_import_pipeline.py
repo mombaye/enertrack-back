@@ -125,10 +125,14 @@ MAPPING_VERSIONS = {"LOLIFORCE": "gardiennage-v1", "SCSS": "gardiennage-v1", "CL
 
 
 def _declare_period(batch):
-    """Période déclarée du lot (première / dernière date d'événement des lignes) et version du mapping appliqué."""
+    """Période déclarée du lot (première / dernière date d'événement des lignes gardées) et version du mapping appliqué. Une ligne refusée
+    n'en fait pas partie : une seule date mal saisie (14/06/2027) étirait la période de tout le fichier. Tout refusé : dates telles quelles."""
     from django.db.models import Max, Min
 
-    agg = batch.rows.exclude(event_datetime__isnull=True).aggregate(a=Min("event_datetime"), b=Max("event_datetime"))
+    datees = batch.rows.exclude(event_datetime__isnull=True)
+    agg = datees.exclude(validation_status="REJECTED").aggregate(a=Min("event_datetime"), b=Max("event_datetime"))
+    if agg["a"] is None:
+        agg = datees.aggregate(a=Min("event_datetime"), b=Max("event_datetime"))
     batch.declared_period_start = agg["a"].date() if agg["a"] else None
     batch.declared_period_end = agg["b"].date() if agg["b"] else None
     batch.mapping_version = MAPPING_VERSIONS.get(batch.source_type)

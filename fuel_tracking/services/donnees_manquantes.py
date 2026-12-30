@@ -676,6 +676,8 @@ class _Audit:
                     "supervision du site : heures de ces jours à renvoyer dans Snowflake", DATA)
             if p == 2 and self.limite_second(s):
                 ou, qui = f"ENOC : {self.quand_relever(s)} ; ou {ou}", f"{ED_LOCAL} ; {qui}"
+            elif p == 2 and c == "zero":      # même consigne que la Vue d'ensemble : seul un relevé dit si le GE a tourné
+                ou, qui = f"{OU_RELEVE} : {self.quand_relever(s)} ; vérifier aussi les heures de marche et le CPH du GE", ED_LOCAL
             der = hs.get("dernier") or avant.get(s)
             manque = [j for j in trous.get(s, ()) if j not in lus[s]]
             jrs = None if c == "sans_heures" else " ; ".join(y for y in (
@@ -906,13 +908,16 @@ class _Audit:
                 self.ajouter(FICHIERS, None, "Heures de marche récentes (Snowflake)", 3, "les derniers jours manquent à la conso théorique de tous les sites",
                              "relancer la synchronisation des faits journaliers", ADMIN, valeur="dernier jour reçu", jour=jr)
         for t, nom in GARDIENNAGE.items():
-            n = next((x["sites_mois"] for x in self.sources if x["type"] == "base" and f"gardiennage {nom} " in x["source"]), None)
+            x = next((x for x in self.sources if x["type"] == "base" and f"gardiennage {nom} " in x["source"]), {})
             b = derniers.get(t)
-            if n == 0:
+            if x.get("sites_mois") == 0:
+                # le dernier relevé lu, pas la période du fichier : une date mal saisie (2027) la rendait fausse
+                fin_lot = b.declared_period_end if b and b.declared_period_end and b.declared_period_end <= self.au else None
+                der = date.fromisoformat(x["derniere_date"]) if x.get("derniere_date") else fin_lot
                 self.ajouter(FICHIERS, None, f"Fichier de gardiennage {nom} du mois", 3 if b else 4, "aucun relevé de cette société dans le mois",
                              f"page Configuration : fichier {nom} de {self.mois}", FM, valeur=b.file_name if b else "aucun fichier reçu",
-                             jour=(b.declared_period_end or CC._jour(b.received_at)) if b else None,
-                             detail=f"dates couvertes : {_j(b.declared_period_start)} → {_j(b.declared_period_end)}" if b else None)
+                             jour=(der or CC._jour(b.received_at)) if b else None,
+                             detail=(f"dernier relevé lu : {_j(der)}" if der else f"fichier reçu le {_j(CC._jour(b.received_at))}, sans relevé lu") if b else None)
         self.sources.append({"source": "Relevés de gardien ENOC", "type": "direct", "derniere_date": None, "couvre": None, "sites_mois": None,
                              "detail": "lus dans ENOC, gardés jusqu'à 24 h (jours récents relus par cet audit) ; pas de copie en base"})
 

@@ -263,6 +263,9 @@ def _donnees(p: _Passage) -> None:
     p.donnees = r
     p.avertissements += r["avertissements"]
     groupes = {DM.FM: FUEL_MANAGER, DM.ADMIN: IT}
+    # sites déjà cités parmi les relevés à faire : les points « heures de marche » en donnent la cause, ce ne sont pas des sites en plus
+    a_relever = {x["site_id"] for x in r["lignes"] if (x["theme"] == DM.RELEVES and x["genre"].startswith("relevé absent, conso non calculable"))
+                 or (x["theme"] == DM.ENOC and x["genre"].startswith("Relevé à faire"))}
     for s in r["sections"]:
         fam = f"{p.famille}/{s['cle']}"
         if s["nd"]:
@@ -284,7 +287,9 @@ def _donnees(p: _Passage) -> None:
 
             qui = commun("qui")
             tete = commun("detail") if fichier else f"{g['sites']} site(s)" + (f", {g['litres']:,.0f} L".replace(",", " ") if g["litres"] else "")
-            detail = " ; ".join(x for x in (tete, commun("consequence")) if x)
+            deja = len({x["site_id"] for x in ls} & a_relever) if s["cle"] == DM.THEORIQUE else 0
+            redite = "" if not deja else "déjà comptés dans les relevés à faire" if deja == g["sites"] else f"dont {deja} déjà comptés dans les relevés à faire"
+            detail = " ; ".join(x for x in (tete, redite, commun("consequence")) if x)
             p.signaler(f"donnee:{s['cle']}:{g['genre']}", groupes.get(qui, ENERGY_DESK), g["genre"][:1].upper() + g["genre"][1:], detail,
                        commun("ou") + (f" (avec : {qui})" if qui == DM.DATA else ""), g["sites"] or None, g["exemples"], fam)
 
