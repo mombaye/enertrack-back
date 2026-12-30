@@ -149,6 +149,14 @@ class ApiTests(Base):
         self.assertFalse(d["recupere"]["disponible"])
         self.assertFalse(d["certification"]["disponible"])
         self.assertEqual(len(d["actions"]), 1)
+        self.assertEqual(d["perimetre_sites"], Site.objects.filter(country="sen").count())
+        self.assertIsNone(d["actions"][0]["region"])                       # zone non renseignée : rien d'inventé
+        self.assertFalse(d["actions"][0]["reclame"])
+        Site.objects.filter(site_id="DKR_0001").update(zone="NDM")
+        self.assertEqual(self.c.get("/api/esco/accueil/").json()["actions"][0]["region"], "Ndioum")
+        self.assertEqual(self.c.get("/api/esco/tickets/").json()["results"][0]["region"], "Ndioum")
+        Site.objects.create(site_id="ABJ_0001", name="Autre pays", country="civ")
+        self.assertEqual(self.c.get("/api/esco/accueil/").json()["perimetre_sites"], d["perimetre_sites"])
         cles = {s["cle"] for s in d["fraicheur"]["sources"]}
         self.assertTrue({"factures_senelec", "efms", "closing_carburant", "estimation", "fuel_enoc"} <= cles)
         self.assertEqual(next(s for s in d["fraicheur"]["sources"] if s["cle"] == "efms")["etat"], "JAMAIS")

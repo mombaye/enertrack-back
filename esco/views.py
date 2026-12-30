@@ -32,7 +32,7 @@ class AccueilView(APIView):
             per = ECR.lire_periode(request.query_params.get("periode"))
         except ValueError as e:
             return Response({"detail": str(e)}, status=400)
-        return Response(A.accueil(per))
+        return Response(A.accueil(per, getattr(request.user, "pays", None)))
 
 
 def _filtrer_tickets(request):
@@ -79,7 +79,7 @@ class TicketListView(APIView):
         except ValueError:
             return Response({"detail": "page / page_size invalides."}, status=400)
         return Response({"count": page.paginator.count, "page": page.number, "pages": page.paginator.num_pages,
-                         "results": [A.ticket_json(t) for t in page.object_list],
+                         "results": A.avec_region([A.ticket_json(t) for t in page.object_list]),
                          "roles": [{"valeur": v, "libelle": l} for v, l in Ticket.Role.choices],
                          "sources": [{"valeur": v, "libelle": l} for v, l in Ticket.Source.choices],
                          "familles": [{"valeur": k, "libelle": l} for k, (l, _) in C.FAMILLES.items()]})

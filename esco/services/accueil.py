@@ -167,8 +167,21 @@ def periodes_marge(nb: int = 18) -> list[str]:
             .distinct().order_by("-year", "-month")[:nb]]
 
 
-def accueil(periode: tuple[int, int] | None = None) -> dict:
+def avec_region(lignes: list[dict]) -> list[dict]:
+    """Ajoute la région du site (référentiel) à une page de tickets, en une seule lecture ; None si le site n'y est pas."""
+    from core.models import Site
+    from esco.services.ecrans import REGIONS
+
+    zones = dict(Site.objects.filter(site_id__in={l["site_code"] for l in lignes}).values_list("site_id", "zone"))
+    for l in lignes:
+        l["region"] = REGIONS.get(zones.get(l["site_code"]), zones.get(l["site_code"])) or None
+    return lignes
+
+
+def accueil(periode: tuple[int, int] | None = None, pays: str | None = None) -> dict:
     """periode : mois choisi pour la marge et le coût carburant ; les tickets et la certification restent à aujourd'hui."""
+    from core.models import Site
+    from esco.services.colonnes import annoter
     from esco.services.fraicheur import fraicheur_esco
 
     per = periode or periode_marge()
@@ -176,13 +189,14 @@ def accueil(periode: tuple[int, int] | None = None) -> dict:
     return {
         "genere_le": timezone.now(),
         "periodes": periodes_marge(),
+        "perimetre_sites": (Site.objects.filter(country=pays) if pays else Site.objects).count(),
         "marge": bloc_marge(*per) if per else _nd("Aucune évaluation financière sur factures réelles."),
         "cout_carburant": bloc_cout_carburant(*per) if per else _nd("Aucune période de marge."),
         "certification": bloc_certification(),
         **bloc_tickets(maintenant.year),
         "leviers": bloc_leviers(),
-        "actions": [ticket_json(t) for t in Ticket.objects.exclude(statut=Ticket.Statut.CLOS)
-                    .select_related("responsable").order_by(F("montant_en_jeu").desc(nulls_last=True), "echeance")[:10]],
+        "actions": avec_region([ticket_json(t) for t in annoter(Ticket.objects.exclude(statut=Ticket.Statut.CLOS))
+                              .select_related("responsable").order_by(F("montant_en_jeu").desc(nulls_last=True), "echeance")[:10]]),
         "fraicheur": fraicheur_esco(),
     }
 
