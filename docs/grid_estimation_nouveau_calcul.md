@@ -20,6 +20,12 @@ compteur AC revenu en arrière dans le mois écarte ce compteur. Paramètres `V1
 **Rattrapage** (`V12_RATTRAPAGE`, 10 %) : les deux dernières factures s'écartent de la précédente en sens opposés. Vu en décembre 2025
 et janvier 2026 sur environ 700 sites (+17 % puis −25 %, compteur AC inchangé).
 
+L'onglet « Méthode calcul conso » explique les deux calculs, ce qui change, puis le calcul proposé et ses raisons, pour relecture par
+le Grid Manager. Les seuils affichés viennent du serveur (`seuils` de `GET /api/estimation/batches/{id}/nouveau-calcul/`), donc de
+`GridParameter`. Les résultats par mois viennent de `GET /api/estimation/batches/justesse/` (12 derniers mois estimés, factures
+certifiées). **Proposition** : le nouveau calcul pour les sites qui ont une facture, le calcul en vigueur pour les autres. Elle
+disparaît de l'écran si le nouveau calcul n'est plus le plus juste.
+
 La **justesse attendue** est la part des sites de même situation tombés à ±10 % de leur facture (août à octobre 2026).
 
 ## Résultat mesuré (sites à ±10 % de la facture Senelec)

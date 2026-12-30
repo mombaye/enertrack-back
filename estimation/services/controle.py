@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import calendar
 from collections import defaultdict
+from datetime import date
 from decimal import Decimal
 from statistics import median
 
@@ -57,14 +58,17 @@ def _factures_du_mois(sites, year: int, month: int, certifiees_seulement: bool =
     from certification.models import CertificationResult
 
     nb_j = calendar.monthrange(year, month)[1]
+    # Le milieu de la période est dans le mois (contrôlé plus bas) : la période touche donc le mois.
+    d_min, d_max = date(year, month, 1), date(year, month, nb_j)
     certifiees = set(
-        CertificationResult.objects.filter(invoice__site__in=sites, status__in=STATUTS_CERTIFIES)
+        CertificationResult.objects.filter(invoice__site__in=sites, status__in=STATUTS_CERTIFIES,
+                                           invoice__date_debut_periode__lte=d_max, invoice__date_fin_periode__gte=d_min)
         .values_list("invoice_id", flat=True)
     )
     out: dict = defaultdict(lambda: {"kwh": D0, "htva": D0, "htva_complet": True, "nb": 0, "non_certifiees": 0})
     vus = set()
     for inv in (SonatelInvoice.objects
-                .filter(site__in=sites, date_debut_periode__isnull=False, date_fin_periode__isnull=False,
+                .filter(site__in=sites, date_debut_periode__lte=d_max, date_fin_periode__gte=d_min,
                         conso_facturee__gt=0)
                 .exclude(payment_status=SonatelInvoice.PaymentStatus.CANCELLED)
                 .values("id", "site_id", "numero_facture", "date_debut_periode", "date_fin_periode",

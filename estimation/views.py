@@ -351,6 +351,12 @@ class EstimationBatchViewSet(
         from .services.cibles import sources_lot
         return Response(sources_lot(self.get_object()))
 
+    @action(methods=["get"], detail=False, url_path="justesse")
+    def justesse(self, request):
+        """Calcul en vigueur et nouveau calcul face aux factures certifiées, mois par mois. Lecture seule."""
+        from .services.nouveau_calcul import justesse_par_mois
+        return Response(justesse_par_mois())
+
     @action(methods=["get"], detail=False, url_path="factures-m1")
     def factures_m1(self, request):
         """?year=&month= : sites du périmètre qui ont, ou non, leur facture du mois précédent (à lire avant de lancer)."""

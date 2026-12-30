@@ -18,6 +18,14 @@ from .. import algo_v1, algo_v12
 logger = logging.getLogger(__name__)
 D0 = Decimal("0")
 ETAPES = ("M2", "M1", "MF", "F")
+# Seuils cités par l'écran qui explique les deux calculs : ceux de GridParameter en vigueur, pas des nombres recopiés dans le texte.
+SEUILS = {
+    "jours_mesure": "ESTIM_COUVERTURE_MIN_JOURS", "histo_nb": "ESTIM_HISTO_NB_MOIS", "histo_ecart": "ESTIM_TOLERANCE_HISTO",
+    "acm_ecart": "ESTIM_TOLERANCE_ACM", "k_max": "K_SITE_MAX", "nb_periodes": "V12_NB_PERIODES", "nb_periodes_min": "V12_NB_PERIODES_MIN",
+    "rapport": "V12_RATIO_BORNES", "stabilite": "V12_STABILITE", "stabilite_facture": "V12_STABILITE_FACTURE",
+    "accord_facture": "V12_ACCORD_FACTURE", "accord_compteurs": "V12_ACCORD_COMPTEURS", "garde": "V12_GARDE_FACTURE", "malus_facture": "V12_MALUS_FACTURE_ANCIENNE",
+    "rattrapage": "V12_RATTRAPAGE",
+}
 
 
 def _f(x, n=3):
@@ -187,10 +195,41 @@ def comparer_lot(resultats, factures: dict) -> dict:
     }
 
 
+def seuils(params: dict) -> dict:
+    return {k: [float(x) for x in params[p]] if isinstance(params[p], (list, tuple)) else float(params[p]) for k, p in SEUILS.items()}
+
+
+def justesse_par_mois(nb_mois: int = 12) -> list[dict]:
+    """
+    Les deux calculs face aux factures certifiées, pour les derniers mois estimés (onglet « Méthode calcul conso »), plus ancien
+    d'abord. Mêmes sites pour les deux ; ``version_actuelle`` vide = lot d'avant l'algorithme v1 ; sans facture : parts None.
+    """
+    from ..models import EstimationBatch
+    from .controle import _factures_du_mois, agreger
+
+    out = []
+    for b in EstimationBatch.objects.filter(status=EstimationBatch.Status.DONE).order_by("-year", "-month")[:nb_mois]:      # un lot par mois
+        lignes = [(s, a, Decimal(str(n)), v) for s, a, n, v in b.results.exclude(etape="0")
+                  .filter(site__isnull=False, conso_estimee_kwh__isnull=False)
+                  .values_list("site_id", "conso_estimee_kwh", "diagnostic__v12__kwh", "diagnostic__v12__version") if n is not None]
+        if not lignes:
+            continue
+        fac = _factures_du_mois([l[0] for l in lignes], b.year, b.month)
+        juges = [(a, n, fac[s]["kwh"]) for s, a, n, _ in lignes if s in fac and fac[s]["nb"]]
+        out.append({
+            "year": b.year, "month": b.month, "version_actuelle": b.version_algo, "version_nouvelle": lignes[0][3],
+            "actuel": agreger([{"estime": a, "facture": f} for a, _, f in juges]),
+            "nouveau": agreger([{"estime": n, "facture": f} for _, n, f in juges]),
+        })
+    return out[::-1]
+
+
 def comparaison(batch) -> dict:
+    from ..tasks import _params
     from .controle import _factures_du_mois
 
     res = list(batch.results.exclude(etape="0").select_related("site"))
     factures = _factures_du_mois([r.site for r in res if r.site_id], batch.year, batch.month)
     rapport = batch.rapport or {}
-    return {"batch_id": batch.id, "label": batch.label, "factures_m1": rapport.get("factures_m1"), **comparer_lot(res, factures)}
+    return {"batch_id": batch.id, "label": batch.label, "factures_m1": rapport.get("factures_m1"),
+            "seuils": seuils(_params(date(batch.year, batch.month, 1))), **comparer_lot(res, factures)}

@@ -10,6 +10,8 @@ from django.core.management import call_command
 from django.test import SimpleTestCase
 from rest_framework.test import APIClient
 
+from billing.models import SonatelInvoice
+from certification.models import CertificationBatch, CertificationResult
 from core.models import Site
 from estimation import algo_v12 as N
 from estimation.algo_v1 import DEFAULT_PARAMS_ESTIMATION
@@ -232,6 +234,18 @@ class PipelineTests(Base):
         c = api.get(f"/api/estimation/batches/{self.eb.id}/nouveau-calcul/").json()
         self.assertEqual((c["disponible"], c["nb_sites"], c["factures"]["nouveau"]["nb_sites"]), (True, 1, 0))   # non certifiée
         self.assertEqual(c["sites"][0]["ecart"], 0.1)
+        self.assertEqual({k: c["seuils"][k] for k in ("histo_ecart", "histo_nb", "stabilite", "garde", "rattrapage")},
+                         {"histo_ecart": 0.2, "histo_nb": 3.0, "stabilite": 0.05, "garde": [0.5, 2.0], "rattrapage": 0.1})   # onglet « Méthode calcul conso »
+        # Mois par mois : facture non certifiée → parts absentes ; certifiée → mêmes chiffres que la comparaison du lot
+        j = api.get("/api/estimation/batches/justesse/").json()
+        self.assertEqual([(x["year"], x["month"], x["version_nouvelle"], x["actuel"]["nb_sites"], x["nouveau"]["part_10pct"]) for x in j],
+                         [(2026, 7, N.VERSION, 0, None)])
+        fj = SonatelInvoice.objects.get(numero_facture="JUIL")
+        CertificationResult.objects.create(cert_batch=CertificationBatch.objects.create(import_batch=self.batch, echeance_year=2026, echeance_month=8),
+                                           invoice=fj, site=self.site, status="CERTIFIED_SENELEC")
+        j, c = api.get("/api/estimation/batches/justesse/").json(), api.get(f"/api/estimation/batches/{self.eb.id}/nouveau-calcul/").json()
+        self.assertEqual((j[0]["actuel"], j[0]["nouveau"]), (c["factures"]["actuel"], c["factures"]["nouveau"]))
+        self.assertEqual(j[0]["nouveau"]["nb_sites"], 1)
         self.assertEqual(api.get("/api/estimation/batches/factures-m1/?year=2026&month=7").json(),
                          {"mois": "2026-06", "sites": 1, "avec": 1, "sans": 0})
         self.assertEqual(api.get("/api/estimation/batches/factures-m1/?month=7").status_code, 400)
