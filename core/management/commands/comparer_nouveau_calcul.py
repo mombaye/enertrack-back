@@ -62,6 +62,7 @@ class Command(BaseCommand):
         from estimation.models import EstimationBatch, EstimationResult
         from estimation.services.controle import _factures_du_mois
         from estimation.services import nouveau_calcul as N
+        from estimation.services.cibles import cibles, en_json as cible_en_json, sources_lot
 
         self.dire(f"\n=== {y}-{m:02d} ===")
         batch = EstimationBatch.objects.filter(year=y, month=m, status=EstimationBatch.Status.DONE).first()
@@ -78,12 +79,18 @@ class Command(BaseCommand):
             return []
         f1 = N.factures_m1([s.pk for s in sites], y, m)
         self.dire(f"  {len(res)} sites · facture de {f1['mois']} présente pour {f1['avec']}, absente pour {f1['sans']}")
+        lues = cibles(sites, y, m)
         for r in res:
             s, sid = r.site, r.site.site_id
             periodes = lu["periodes"].get(sid, [])
             v = N.calculer_site(s, lu["mesures"].get((sid, debut, fin)) or {}, T._k_paires_dates(periodes, sid, lu["mesures"], params),
                                 N.paires_acm(periodes, sid, lu["mesures"], params), T._factures_site(s, debut), nb_j, debut, params)
-            r.diagnostic = {**(r.diagnostic or {}), "v12": v}
+            r.diagnostic = {**(r.diagnostic or {}), "v12": v, "cible": cible_en_json(lues[s.pk])}
+        d = sources_lot(batch)
+        c = d["cible"]
+        self.dire(f"  Données reçues : ACM {d['acm']['donnees']} · Grid {d['grid']['donnees']} · historique {d['historique']['donnees']} · "
+                  f"cible {c['donnees']} (dont {c['origines'].get('DERNIER_CONNU', 0)} avec le dernier load connu)"
+                  + (" · sans cible : " + ", ".join(f"{k} {n}" for k, n in c["motifs"].items()) if c["motifs"] else ""))
         if enregistrer:
             for i in range(0, len(res), 500):
                 EstimationResult.objects.bulk_update(res[i:i + 500], ["diagnostic"])

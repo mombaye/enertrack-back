@@ -34,6 +34,15 @@ La **justesse attendue** est la part des sites de même situation tombés à ±1
   Ce load sert au calcul en vigueur : contrôle de l'ACM et sites estimés par la puissance.
 - Un code de site saisi en minuscules est aussi cherché dans son écriture normale.
 
+## Cible Aktivco et cartes « sites par source »
+
+- La cible vient du catalogue « Redevance et Cible Aktivco » (`FinancialFeeRule`), comme dans Suivi Conso
+  (`estimation/services/cibles.py`). Avant le 30/12/2026, l'estimation la cherchait dans `GridTargetRule` : aucun site trouvé.
+- Load utilisé : celui du mois, sinon celui du référentiel, sinon le dernier connu (12 mois au plus).
+  Ce dernier cas est montré et signalé, mais ne sert pas à estimer tant que la règle n'est pas validée.
+- `GET /api/estimation/batches/{id}/sources/` donne, par source, les sites qui ont la donnée et les sites estimés avec. La cible y est
+  relue dans le catalogue : elle est donc juste aussi pour les lots calculés avant la correction.
+
 ## Où le voir
 
 - Écran : Estimation → onglet « Nouveau calcul » ; fiche d'un site. API : `GET /api/estimation/batches/{id}/nouveau-calcul/`.

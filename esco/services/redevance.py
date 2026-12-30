@@ -2,7 +2,7 @@
 « Redevance et Cible Akt », typologie × configuration × load exact), telle que l'Évaluation financière l'applique.
 
 Ce module ne recalcule rien : il compare, site par site, la redevance retenue par l'Évaluation financière à celle de la
-seconde grille de la plateforme (GridTargetRule, utilisée par la certification et l'estimation, par bande de load), pour
+seconde grille de la plateforme (GridTargetRule, par bande de load ; l'estimation ne la lit plus depuis le 30/12/2026), pour
 lister les écarts à faire trancher. Les deux grilles ne sont jamais mélangées.
 """
 from __future__ import annotations

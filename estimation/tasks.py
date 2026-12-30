@@ -26,6 +26,7 @@ from django.db.models import Count, F, Sum
 from django.utils import timezone
 
 from . import algo_v1, algo_v12
+from .services.cibles import en_json as cible_en_json
 from .models import EstimationBatch, EstimationResult
 
 logger = logging.getLogger(__name__)
@@ -179,28 +180,11 @@ def _part_k2(factures: list[dict], params: dict) -> Decimal:
     return Decimal(str(params["PART_K2_DEFAUT"]))
 
 
-def _fetch_target_conso(site, nb_j: int) -> Decimal | None:
-    """
-    [FIX B] Source TARGET : GridTargetRule.target_kwh_per_day × nb_j.
-    Lookup par (configuration, site_type, load_band) comme dans le fichier client.
-    """
-    from core.models import GridTargetRule
+def _cible_site(site, year: int, month: int) -> dict:
+    """Cible Aktivco du site pour le mois, la même que dans Suivi Conso (services/cibles.py) : {kwh, load_w, origine, motif…}."""
+    from .services.cibles import cibles
 
-    rule = GridTargetRule.objects.filter(
-        configuration=site.configuration or "",
-        site_type=site.site_type or "",
-        load_band=site.load_band or "",
-        active=True,
-    ).first()
-
-    if rule and rule.target_kwh_per_day:
-        val = Decimal(str(rule.target_kwh_per_day)) * Decimal(str(nb_j))
-        return val if val > D0 else None
-
-    if rule and rule.target_kwh:
-        return Decimal(str(rule.target_kwh)) if Decimal(str(rule.target_kwh)) > D0 else None
-
-    return None
+    return cibles([site], year, month)[site.pk]
 
 
 def cosphi_estimation(site, ref_date: date, params: dict) -> dict:
@@ -558,13 +542,14 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     lu = _mesure_site(batch, site, debut, fin, params)
     mesure, k_paires, err_fms = lu["mesure"], lu["k_paires"], lu["erreur"]
     factures = _factures_site(site, debut)
-    cible = _fetch_target_conso(site, nb_j)
+    cible = _cible_site(site, year, month)
     entree = algo_v1.EntreeSite(
         nb_jours=nb_j,
         mesure_delta_kwh=mesure.get("grid_kwh"), mesure_jours=mesure.get("grid_jours") or 0,
         acm_delta_kwh=mesure.get("acm_kwh"), acm_jours=mesure.get("acm_jours") or 0,
         factures=[(f["conso_facturee"], _jours_facture(f)) for f in factures],
-        cible_kwh=cible,
+        # Dernier load connu (mois sans load importé) : cible montrée et signalée, pas utilisée tant que la règle n'est pas validée.
+        cible_kwh=cible["kwh"] if cible["origine"] != "DERNIER_CONNU" else None,
         charge_w=site.analysis_load,
         k_paires=[(c, f) for c, f, *_ in k_paires],
         loads=_loads_site(site, year, month, lu["load"]),
@@ -584,7 +569,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     result.f_utilise = theo.f
     result.f_source = theo.f_origine
     result.k_brut = sortie.k_brut
-    result.diagnostic = _diagnostic(sortie, k_paires, factures, params)
+    result.diagnostic = {**_diagnostic(sortie, k_paires, factures, params), "cible": cible_en_json(cible)}
     try:   # nouveau calcul, pour comparaison seulement : la suite ne s'en sert pas
         from .services.nouveau_calcul import calculer_site
         result.diagnostic["v12"] = calculer_site(site, mesure, k_paires, lu["acm_paires"], factures, nb_j, debut, params)
@@ -598,12 +583,13 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     result.grid_nb_points = mesure.get("grid_jours")
     result.acm_disponible = sortie.acm_kwh is not None
     result.acm_conso_kwh = sortie.acm_kwh
+    result.acm_nb_points = mesure.get("acm_jours")
     result.fiabilite_grid = EstimationResult.FiabiliteGrid.NA
     result.histo_disponible = sortie.histo_kwh is not None
     result.histo_kwh = sortie.histo_kwh
     result.histo_nb_mois = sortie.histo_nb or None
     result.histo_conso_30j = (sortie.histo_kwh * 30 / Decimal(nb_j)) if sortie.histo_kwh is not None else None
-    result.target_conso_kwh = cible
+    result.target_conso_kwh = cible["kwh"]
     result.theorique_conso_kwh = theo.kwh
     result.conso_estimee_kwh = sortie.kwh
     if sortie.etape == "4":

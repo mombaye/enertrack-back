@@ -345,6 +345,12 @@ class EstimationBatchViewSet(
             return Response({"detail": "Le lot n'est pas terminé."}, status=status.HTTP_409_CONFLICT)
         return Response(comparaison(batch))
 
+    @action(methods=["get"], detail=True, url_path="sources")
+    def sources(self, request, pk=None):
+        """Par source (ACM, Grid, historique, cible, théorique) : sites qui ont la donnée, sites estimés avec. Lecture seule."""
+        from .services.cibles import sources_lot
+        return Response(sources_lot(self.get_object()))
+
     @action(methods=["get"], detail=False, url_path="factures-m1")
     def factures_m1(self, request):
         """?year=&month= : sites du périmètre qui ont, ou non, leur facture du mois précédent (à lire avant de lancer)."""
