@@ -358,8 +358,9 @@ def latest_batteries() -> tuple[dict[str, float], str | None]:
 
 def latest_inventaire() -> tuple[dict[str, dict], str | None]:
     """site → champs du bloc INVENTAIRE (INVENTAIRE_FIELDS présents dans le fichier) du dernier fichier Base GE importé, pour TOUS
-    ses sites (avec ou sans GE, première occurrence) ; (valeurs, nom du fichier). Vide si aucun fichier, ou lot importé avant la
-    lecture de ces colonnes (16/12/2026) : réimporter le fichier pour les obtenir."""
+    ses sites (avec ou sans GE) ; (valeurs, nom du fichier). Site écrit deux fois : la ligne la mieux remplie (Base GE VF8 garde une
+    ligne vide « Site Hors Scope ESCO » devant la vraie pour KDG_2763 et THS_2839), la première à égalité. Vide si aucun fichier, ou
+    lot importé avant la lecture de ces colonnes (16/12/2026) : réimporter le fichier pour les obtenir."""
     from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
 
     b = B.objects.filter(source_type="BASE_GE").exclude(status__in=("REJECTED", "FAILED")).order_by("-received_at").first()
@@ -370,6 +371,10 @@ def latest_inventaire() -> tuple[dict[str, dict], str | None]:
                                   .values_list("site_id_resolved", "site_id_raw", "raw_payload")):
         key = (sid_res or "").strip().upper()   # lot R2 : site inconnu en attente, jamais lu
         inv = (raw or {}).get("inventaire")
-        if key and inv and key not in out:
+        if key and inv and (key not in out or _remplis(inv) > _remplis(out[key])):
             out[key] = inv
     return out, b.file_name
+
+
+def _remplis(inv: dict) -> int:
+    return sum(v is not None for v in inv.values())

@@ -38,6 +38,7 @@ def periode_marge():
 
 def bloc_marge(year: int, month: int) -> dict:
     from financial.models import FinancialEvaluation as FE
+    from financial.services.loads import PROVISOIRES
 
     reels = (FE.CalculationSource.PAID_INVOICE, FE.CalculationSource.RAW_UNPAID_INVOICE)
     qs = FE.objects.filter(year=year, month=month, calculation_source__in=reels, marge__isnull=False)
@@ -45,13 +46,14 @@ def bloc_marge(year: int, month: int) -> dict:
                      n=Count("id"), nok=Count("id", filter=Q(marge_statut=FE.MargeStatut.NOK)),
                      perte=Sum("marge", filter=Q(marge_statut=FE.MargeStatut.NOK)),
                      provisoires=Count("id", filter=Q(is_provisional=True)),
+                     load_provisoire=Count("id", filter=Q(load_origine__in=PROVISOIRES)),
                      critiques=Count("id", filter=Q(marge_statut=FE.MargeStatut.NOK, recurrence_type="critique")))
     exclus = FE.objects.filter(year=year, month=month).exclude(id__in=qs.values("id")).count()
     return {
         "disponible": a["n"] > 0, "periode": f"{year:04d}-{month:02d}",
         "redevance_grid": _f(a["redevance"]), "cout_grid_ht": _f(a["facture"]), "marge_grid": _f(a["total_marge"]),
         "nb_sites": a["n"], "nb_sites_nok": a["nok"], "perte_sites_nok": _f(a["perte"]),
-        "nb_provisoires": a["provisoires"], "nb_nok_critiques": a["critiques"], "nb_sites_sans_marge_reelle": exclus,
+        "nb_provisoires": a["provisoires"], "nb_load_provisoire": a["load_provisoire"], "nb_nok_critiques": a["critiques"], "nb_sites_sans_marge_reelle": exclus,
         "formule": "Redevance ESCO GRID (grille « Redevance et Cible Akt ») − facture Sénélec HT (payée, sinon non payée)",
         "carburant": _nd("Pas de redevance carburant en FCFA dans la plateforme : la marge carburant n'est pas calculable."),
         "om": _nd("Aucun coût O&M n'est enregistré dans la plateforme."),

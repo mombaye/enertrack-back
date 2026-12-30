@@ -351,6 +351,21 @@ class EstimationBatchViewSet(
         from .services.cibles import sources_lot
         return Response(sources_lot(self.get_object()))
 
+    @action(methods=["get", "post"], detail=True, url_path="sans-source")
+    def sans_source(self, request, pk=None):
+        """GET : sites « Aucune source disponible » et résultat du dernier calcul. POST : lance leur calcul (tâche de fond)."""
+        from .services import sans_source as S
+        from .tasks import calculer_sans_source
+        batch = self.get_object()
+        if request.method == "GET":
+            return Response(S.etat(batch))
+        try:
+            batch = S.demander(batch.pk, request.user)
+        except S.Refus as e:
+            return Response({"detail": str(e)}, status=status.HTTP_409_CONFLICT)
+        calculer_sans_source.delay(batch.pk, request.user.pk)
+        return Response(S.etat(batch), status=status.HTTP_202_ACCEPTED)
+
     @action(methods=["get"], detail=False, url_path="justesse")
     def justesse(self, request):
         """Calcul en vigueur et nouveau calcul face aux factures certifiées, mois par mois. Lecture seule."""

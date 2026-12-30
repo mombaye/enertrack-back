@@ -28,6 +28,7 @@ from core.models import Site
 from .models import FinancialFeeRule, FinancialEvaluation, SiteMonthlyLoad
 from billing.models import MonthlySynthesis as BillingMonthlySynthesis
 from financial.services.conso_service import FinancialConsoService, ConsoMonthData
+from financial.services.loads import PROVISOIRES
 
 
 from django.db import transaction
@@ -1075,11 +1076,10 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
     # ─────────────────────────────────────────────────────────────
     # 1) Loads mensuels
     # ─────────────────────────────────────────────────────────────
-    load_map: dict[int, int] = dict(
-        SiteMonthlyLoad.objects
-        .filter(year=year, month=month)
-        .values_list("site_id", "load_w")
-    )
+    # Load importé, sinon mesuré par le Fuel, sinon dernier connu : l'origine est gardée et signalée (financial/services/loads.py).
+    from .services.loads import CONFIRMES, avertissement, loads_du_mois
+
+    loads = loads_du_mois({link.site_id: link.site for link in links}.values(), year, month)
 
     # ─────────────────────────────────────────────────────────────
     # 2) Factures PAID / UNPAID / BRUTES
@@ -1157,6 +1157,7 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
         "ok": 0,
         "nok": 0,
         "no_load": 0,
+        "load_provisoire": 0,
         "no_fee_rule": 0,
         "no_data": 0,
         "official_paid": 0,
@@ -1203,7 +1204,8 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
             stats["raw_invoice_available"] += 1
 
         # ── Load ─────────────────────────────────────────────────
-        load_w = load_map.get(site.pk) or site.analysis_load
+        load = loads.get(site.pk)
+        load_w = load["w"] if load else None
         if not load_w:
             stats["no_load"] += 1
             load_w = None
@@ -1303,6 +1305,13 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
                 "Aucune facture payée, aucune facture brute et aucune estimation disponible."
             )
 
+        # Load pas encore confirmé : la redevance, donc la marge, est provisoire même avec une facture payée.
+        if load and load["origine"] not in CONFIRMES:
+            is_provisional = True
+            stats["load_provisoire"] += 1
+            if redevance is not None:
+                warning = " ".join(x for x in (avertissement(load), warning) if x)[:255]
+
         # ── Calcul marge principale ──────────────────────────────
         if periode_courte and montant_base_calcul is not None and calculation_source in (
             FinancialEvaluation.CalculationSource.PAID_INVOICE,
@@ -1328,6 +1337,8 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
             "month": month,
 
             "load_w": load_w,
+            "load_origine": load["origine"] if load else None,
+            "load_mois": load["mois"] if load else None,
             "typology": typo,
             "configuration": conf,
 
@@ -1495,6 +1506,24 @@ class FinancialEvaluationStatsView(APIView):
 class FinancialEvaluationListView(APIView):
     permission_classes = [IsAuthenticated]
 
+    @staticmethod
+    def _redevances_facturees(evaluations) -> dict:
+        """{id de l'évaluation: redevance facturée par Aktivco (mois entier), écart et cause} des lignes affichées."""
+        from financial.services.facture_aktivco import comparer, factures_du_mois
+
+        par_mois, out = {}, {}
+        for o in evaluations:
+            par_mois.setdefault((o.year, o.month), []).append(o)
+        for (y, m), lignes in par_mois.items():
+            f = factures_du_mois(y, m, [o.site.site_id for o in lignes])
+            for o in lignes:
+                x = f["sites"].get(o.site.site_id.strip().upper())
+                c = comparer({"redevance": o.redevance, "typology": o.typology, "configuration": o.configuration, "load_w": o.load_w}, x)
+                out[o.id] = {"redevance_facturee": str(x["mois_entier"]) if x and x["mois_entier"] is not None else None,
+                             "ecart_redevance": str(c["ecart"]) if c["ecart"] is not None else None,
+                             "ecart_cause": c["cause"] if f["date_facture"] else None, "facture_aktivco": f["date_facture"]}
+        return out
+
     def get(self, request):
         qs = FinancialEvaluation.objects.select_related("site", "fee_rule").order_by(
             "-year", "-month", "marge"
@@ -1543,7 +1572,7 @@ class FinancialEvaluationListView(APIView):
                 "Site ID", "Site Name", "Zone", "Année", "Mois",
                 "Typologie", "Configuration", "Load (W)",
                 "Redevance (FCFA)", "Montant HT (FCFA)", "Marge (FCFA)", "Statut",
-                "Hors Catalogue", "Période courte", "Nb jours", "Récurrence",
+                "Hors Catalogue", "Période courte", "Nb jours", "Récurrence", "Origine du load",
             ])
             for o in qs:
                 w.writerow([
@@ -1563,6 +1592,7 @@ class FinancialEvaluationListView(APIView):
                     "OUI" if o.periode_courte else "",
                     o.nb_jours_factures or "",
                     o.recurrence_type or "",
+                    o.load_origine or "",
                 ])
 
             if month:
@@ -1584,7 +1614,8 @@ class FinancialEvaluationListView(APIView):
             page, page_size = 1, 100
 
         offset = (page - 1) * page_size
-        qs_page = qs[offset: offset + page_size]
+        qs_page = list(qs[offset: offset + page_size])
+        facturees = self._redevances_facturees(qs_page)
 
         data = [
             {
@@ -1595,6 +1626,9 @@ class FinancialEvaluationListView(APIView):
                 "year": o.year,
                 "month": o.month,
                 "load_w": o.load_w,
+                "load_origine": o.load_origine,
+                "load_mois": o.load_mois,
+                **facturees[o.id],
                 "typology": o.typology,
                 "configuration": o.configuration,
 
@@ -1640,6 +1674,55 @@ class FinancialEvaluationListView(APIView):
             "pages": (total + page_size - 1) // page_size,
             "results": data,
         })
+
+
+
+class EcartsRedevanceView(APIView):
+    """
+    GET /financial/ecarts-redevance/?year=2026&month=12[&export=csv]
+    Redevance de l'Évaluation financière face à celle facturée par Aktivco, site par site (financial/services/facture_aktivco.py).
+    """
+    permission_classes = [IsAuthenticated]
+
+    LIBELLES = {"LOAD": "Load différent", "TYPOLOGIE": "Typologie ou configuration différente", "LES_DEUX": "Load et typologie différents",
+                "MONTANT": "Mêmes données, montant différent", "EGAL": "Même redevance", "NON_FACTURE": "Non facturé pour le Grid",
+                "ABSENT_FACTURE": "Absent de la facture", "SANS_REDEVANCE": "Facturé, sans redevance dans EnerTrack"}
+
+    def get(self, request):
+        from financial.services.facture_aktivco import ecarts_du_mois
+
+        try:
+            year, month = int(request.query_params["year"]), int(request.query_params["month"])
+            if not 1 <= month <= 12:
+                raise ValueError
+        except (KeyError, ValueError):
+            return Response({"detail": "year et month requis (month de 1 à 12)."}, status=400)
+        r = ecarts_du_mois(year, month)
+        if request.query_params.get("export") != "csv":
+            return Response(r)
+
+        import csv
+        import io as _io
+
+        from django.http import HttpResponse
+
+        buf = _io.StringIO()
+        w = csv.writer(buf)
+        champs = ("redevance", "typologie", "configuration", "load_w")
+        w.writerow(["Site ID", "Nom", "Zone", "Redevance EnerTrack (FCFA)", "Redevance facturée, mois entier (FCFA)", "Écart (FCFA)", "Cause",
+                    "Typologie EnerTrack", "Configuration EnerTrack", "Load EnerTrack (W)", "Origine du load", "Typologie facturée",
+                    "Configuration facturée", "Puissance facturée (W)", "Prorata Grid", "Montant de la facture (FCFA)", "Cible facturée (kWh/mois)"])
+        vide = lambda v: "" if v is None else v  # noqa: E731
+        for l in r["lignes"]:
+            e, a = l["enertrack"] or {}, l["aktivco"] or {}
+            w.writerow([vide(v) for v in (
+                l["site_id"], l["site_name"], l["zone"], e.get("redevance"), a.get("mois_entier"), l["ecart"], self.LIBELLES[l["cause"]],
+                *(e.get(c) for c in champs[1:]), e.get("load_origine"), *(a.get(c) for c in champs[1:]), a.get("prorata"), a.get("redevance"),
+                a.get("cible_kwh"))])
+        resp = HttpResponse(buf.getvalue(), content_type="text/csv; charset=utf-8-sig")
+        resp["Content-Disposition"] = f'attachment; filename="ecarts_redevance_{r["periode"]}.csv"'
+        return resp
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DASHBOARDS
@@ -2180,8 +2263,8 @@ class SuiviConsoView(APIView):
     @staticmethod
     def _cibles_de_repli(cles, mois, evaluations) -> dict:
         """
-        {(site, année, mois): cible} des sites Aktivco avec redevance Grid dont l'évaluation du mois n'a pas de load : load du mois,
-        sinon référentiel, sinon dernier load connu, puis catalogue (estimation/services/cibles.py, la même lecture que l'estimation).
+        {(site, année, mois): cible} des sites Aktivco avec redevance Grid dont l'évaluation du mois n'a pas de load : load du site pour
+        ce mois (financial/services/loads.py), puis catalogue (estimation/services/cibles.py, la même lecture que l'estimation).
         """
         from estimation.services.cibles import cibles
 
@@ -2538,6 +2621,8 @@ class SuiviConsoView(APIView):
                     "month",
                     "typology",
                     "load_w",
+                    "load_origine",
+                    "load_mois",
                     "redevance",
                     "marge",
                     "marge_statut",
@@ -2558,8 +2643,8 @@ class SuiviConsoView(APIView):
         # 4) eFMS / ACM / Grid / Solar
         # ─────────────────────────────────────────────────────────────
         efms_index = {}
-        # Load du mois absent : dernier load connu (12 mois au plus), signalé sur la ligne (règle validée le 30/12/2026).
-        # L'évaluation financière (redevance, marge) et l'estimation ne changent pas.
+        # Load du mois pas importé : load mesuré par le Fuel, sinon dernier connu, sinon facturé ; signalé sur la ligne. Même load que
+        # l'évaluation financière quand elle est calculée ; ici les sites×mois pas encore évalués.
         repli_index = self._cibles_de_repli(all_keys, months, eval_index)
 
         if site_ids_in_result:
@@ -2625,6 +2710,7 @@ class SuiviConsoView(APIView):
             if repli:
                 conso_target = fmt(repli["kwh"])
                 typo_val, load_val = repli["typologie"] or typo_val, repli["load_w"]
+            load_origine, load_mois = (repli["origine"], repli["load_mois"]) if repli else (ev.get("load_origine"), ev.get("load_mois"))
             solar_target = _compute_solar_target(typo_val, load_val, int(nb_jours or 30))
 
             # Coût moyen énergie facturée
@@ -2704,7 +2790,8 @@ class SuiviConsoView(APIView):
                 "typology": typo_val or None,
                 "load_w": load_val,
                 "target_origine": None if conso_target is None else repli["origine"] if repli else "EVALUATION",
-                "load_repris_de": repli["load_mois"] if repli and repli["origine"] == "DERNIER_CONNU" else None,
+                "load_repris_de": load_mois if load_origine in ("DERNIER_CONNU", "FACTURE") else None,
+                "load_origine": load_origine,
                 "redevance": fmt(ev.get("redevance")),
                 "marge": fmt(ev.get("marge")),
                 "marge_statut": ev.get("marge_statut"),
@@ -2767,6 +2854,7 @@ class SuiviConsoView(APIView):
                 ("fms_grid_ramene", "Grid ramené au mois entier"),
                 ("fms_acm_motif", "ACM : motif si vide"),
                 ("load_repris_de", "Load repris du mois"),
+                ("load_origine", "Origine du load"),
             ]
             DEFAULT_EXPORT_KEYS = [
                 "site_id", "site_name", "zone", "year", "month", "nb_jours",
@@ -2774,7 +2862,7 @@ class SuiviConsoView(APIView):
                 "fms_grid_kwh", "fms_acm_kwh", "solar_kwh", "solar_target",
                 "montant_ht", "montant_estime", "marge_statut", "recurrence_type",
                 "hors_catalogue", "typology", "load_w",
-                "fms_grid_jours", "fms_grid_ramene", "fms_acm_motif", "load_repris_de",
+                "fms_grid_jours", "fms_grid_ramene", "fms_acm_motif", "load_repris_de", "load_origine",
             ]
 
             valid_keys = {k for k, _ in EXPORT_COLUMNS}
@@ -2897,6 +2985,8 @@ class MargeDashboardDataView(APIView):
         data["meta"]["available_periods"] = [{"year": y, "month": m} for y, m in available_periods] or [{"year": year, "month": month}]
         data["meta"]["reelle_year"] = year
         data["meta"]["reelle_month"] = month
+        data["meta"]["load_provisoire"] = FinancialEvaluation.objects.filter(
+            year=year, month=month, calculation_source__in=self.REAL_INVOICE_SOURCES, load_origine__in=PROVISOIRES).count()
         return Response(data)
 
 

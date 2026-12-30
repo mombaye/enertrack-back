@@ -498,14 +498,14 @@ def calibrer_s_mois(sites, year: int, month: int, params: dict) -> dict:
 # TÂCHE 1 — Estimation d'UN site
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _mesure_site(batch, site, debut: date, fin: date, params: dict) -> dict:
+def _mesure_site(batch, site, debut: date, fin: date, params: dict, data: dict | None = None) -> dict:
     """
     Mesures FMS du site pour le mois, paires facture / compteur de ses dernières périodes (grid et AC) et load DC du mois :
-    cache du batch, sinon lecture ponctuelle. {"mesure", "k_paires", "acm_paires", "load", "erreur"}.
+    ``data`` (lire_groupe) ou cache du batch, sinon lecture ponctuelle. {"mesure", "k_paires", "acm_paires", "load", "erreur"}.
     """
     from .services.nouveau_calcul import paires_acm
 
-    data, sid = cache.get(_cache_key(batch.id)), site.site_id
+    data, sid = data or cache.get(_cache_key(batch.id)), site.site_id
     if data is not None and not data.get("erreur"):
         return {"mesure": data["mesures"].get(sid) or {}, "k_paires": data.get("k_paires", {}).get(sid) or [],
                 "acm_paires": data.get("acm_paires", {}).get(sid) or [], "load": data.get("loads", {}).get(sid), "erreur": None}
@@ -529,8 +529,8 @@ def _lire_loads(sites, debut: date, fin: date) -> tuple[dict, str]:
         return {}, f"Load DC non lu sur Snowflake ({type(e).__name__})"
 
 
-def estimer_site(result: EstimationResult) -> EstimationResult:
-    """Applique la cascade v1.0 à un résultat et le chiffre (sans sauvegarde)."""
+def estimer_site(result: EstimationResult, data: dict | None = None) -> EstimationResult:
+    """Applique la cascade v1.0 à un résultat et le chiffre (sans sauvegarde). ``data`` : lectures déjà faites par lire_groupe."""
     batch, site = result.batch, result.site
     year, month = batch.year, batch.month
     nb_j = _nb_jours_mois(year, month)
@@ -539,7 +539,7 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
     k = batch.k_reseau if batch.k_reseau is not None else Decimal("1.00")
     s = batch.s_saison if batch.s_saison is not None else Decimal("1.00")
 
-    lu = _mesure_site(batch, site, debut, fin, params)
+    lu = _mesure_site(batch, site, debut, fin, params, data)
     mesure, k_paires, err_fms = lu["mesure"], lu["k_paires"], lu["erreur"]
     factures = _factures_site(site, debut)
     cible = _cible_site(site, year, month)
@@ -548,8 +548,8 @@ def estimer_site(result: EstimationResult) -> EstimationResult:
         mesure_delta_kwh=mesure.get("grid_kwh"), mesure_jours=mesure.get("grid_jours") or 0,
         acm_delta_kwh=mesure.get("acm_kwh"), acm_jours=mesure.get("acm_jours") or 0,
         factures=[(f["conso_facturee"], _jours_facture(f)) for f in factures],
-        # Dernier load connu (mois sans load importé) : cible montrée et signalée, pas utilisée tant que la règle n'est pas validée.
-        cible_kwh=cible["kwh"] if cible["origine"] != "DERNIER_CONNU" else None,
+        # Load ni importé ni au référentiel (mesuré, dernier connu, facturé) : cible montrée, pas utilisée tant que la règle n'est pas validée.
+        cible_kwh=cible["kwh"] if cible["origine"] in ("MOIS", "REFERENTIEL") else None,
         charge_w=site.analysis_load,
         k_paires=[(c, f) for c, f, *_ in k_paires],
         loads=_loads_site(site, year, month, lu["load"]),
@@ -898,6 +898,27 @@ def lire_entrees(sites, year: int, month: int, params: dict) -> dict:
     return {"paires_k": paires_k, "periodes": periodes, "mesures": mesures, "erreur": erreur}
 
 
+def _par_site(lu: dict, loads: dict, debut: date, fin: date, params: dict) -> dict:
+    """Lectures de ``lire_entrees`` rangées par site, telles que ``_mesure_site`` les attend."""
+    from .services.nouveau_calcul import paires_acm
+
+    periodes, mesures = lu["periodes"], lu["mesures"]
+    return {
+        "erreur": lu["erreur"],
+        "mesures": {sid: v for (sid, d1, d2), v in mesures.items() if d1 == debut and d2 == fin},
+        "k_paires": {sid: _k_paires_dates(lst, sid, mesures, params) for sid, lst in periodes.items()},
+        "acm_paires": {sid: paires_acm(lst, sid, mesures, params) for sid, lst in periodes.items()},
+        "loads": loads,
+    }
+
+
+def lire_groupe(sites, year: int, month: int, params: dict) -> dict:
+    """Lectures de quelques sites en une passe, pour les estimer hors du lancement d'un lot (services/sans_source.py)."""
+    debut, fin = _periode_mois(year, month)
+    lu = lire_entrees(sites, year, month, params)
+    return _par_site(lu, {} if lu["erreur"] else _lire_loads(sites, debut, fin)[0], debut, fin, params)
+
+
 def preparer_batch(batch: EstimationBatch, sites) -> None:
     """
     Lit les mesures FMS du mois et des périodes N−1 (une passe groupée,
@@ -911,7 +932,7 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
     debut, fin = _periode_mois(year, month)
     params = _params(debut)
     lu = lire_entrees(sites, year, month, params)
-    paires_k, periodes, mesures, erreur = lu["paires_k"], lu["periodes"], lu["mesures"], lu["erreur"]
+    paires_k, mesures, erreur = lu["paires_k"], lu["mesures"], lu["erreur"]
     if erreur:
         logger.warning("[estimation] batch #%s %s", batch.id, erreur)
     loads, err_load = ({}, "") if erreur else _lire_loads(sites, debut, fin)
@@ -929,20 +950,14 @@ def preparer_batch(batch: EstimationBatch, sites) -> None:
     batch.s_saison, batch.s_nb_sites, batch.s_origine = s, s_n, s_orig
     batch.version_algo, batch.version_moteur = algo_v1.ALGO_VERSION, ENGINE_VERSION
     batch.fms_erreur = erreur
-    from .services.nouveau_calcul import factures_m1, paires_acm
+    from .services.nouveau_calcul import factures_m1
     batch.rapport = {**(EstimationBatch.objects.values_list("rapport", flat=True).get(pk=batch.pk) or {}),
                      "loads_snowflake": {"sites": len(loads), "sur": len(sites), "erreur": err_load or None},
                      "factures_m1": factures_m1([s.pk for s in sites], year, month)}
     batch.save(update_fields=["k_reseau", "k_nb_sites", "k_origine", "s_saison", "s_nb_sites", "s_origine",
                               "version_algo", "version_moteur", "fms_erreur", "f_facteurs",
                               "s_brut", "s_periode", "s_hors_bornes", "rapport"])
-    cache.set(_cache_key(batch.id), {
-        "erreur": erreur,
-        "mesures": {sid: v for (sid, d1, d2), v in mesures.items() if d1 == debut and d2 == fin},
-        "k_paires": {sid: _k_paires_dates(lst, sid, mesures, params) for sid, lst in periodes.items()},
-        "acm_paires": {sid: paires_acm(lst, sid, mesures, params) for sid, lst in periodes.items()},
-        "loads": loads,
-    }, timeout=CACHE_TTL)
+    cache.set(_cache_key(batch.id), _par_site(lu, loads, debut, fin, params), timeout=CACHE_TTL)
     logger.info("[estimation] batch #%s : K=%s (%s, %d sites) S=%s (%s, %d sites)",
                 batch.id, k, k_orig, k_n, s, s_orig, s_n)
 
@@ -1060,6 +1075,19 @@ def launch_estimation_batch(batch_id: int) -> None:
 def lancer_batch_mensuel() -> dict:
     from .services.batch_auto import lancer_batch_mensuel as lancer
     return lancer()
+
+
+@shared_task(name="estimation.calculer_sans_source", soft_time_limit=540, time_limit=600)
+def calculer_sans_source(batch_id: int, user_id: int | None = None) -> dict:
+    """Sites « Aucune source disponible » d'un lot terminé : règles en vigueur rejouées, puis proposition (services/sans_source.py)."""
+    from django.contrib.auth import get_user_model
+    from .services import sans_source
+    try:
+        return sans_source.calculer(batch_id, get_user_model().objects.filter(pk=user_id).first())
+    except Exception:
+        logger.exception("[estimation] sites sans source du lot #%s : calcul en échec", batch_id)
+        sans_source.echec(batch_id, "Le calcul a échoué : rien n'a été changé.")
+        raise
 
 
 @shared_task(name="estimation.surveiller_batchs_auto", soft_time_limit=240, time_limit=300)

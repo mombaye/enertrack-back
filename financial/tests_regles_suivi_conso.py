@@ -134,8 +134,8 @@ class EcranSuiviConso(TestCase):
     def test_export(self):
         FinancialConsoMonthly.objects.create(site=self.site, year=2026, month=11, fms_grid_kwh=930, grid_mode="extrapol", grid_jours_conso=25, acm_reculs=1)
         lignes = self.lire(export="csv").content.decode("utf-8-sig").splitlines()
-        self.assertTrue(lignes[0].endswith("Hors Cat.,Grid : jours mesurés,Grid ramené au mois entier,ACM : motif si vide,Load repris du mois"), lignes[0])
-        self.assertRegex(lignes[1], r",25,OUI,.*revenu en arrière 1 fois.*,2026-09$")
+        self.assertTrue(lignes[0].endswith("Hors Cat.,Grid : jours mesurés,Grid ramené au mois entier,ACM : motif si vide,Load repris du mois,Origine du load"), lignes[0])
+        self.assertRegex(lignes[1], r",25,OUI,.*revenu en arrière 1 fois.*,2026-09,DERNIER_CONNU$")
 
     def test_synthese_et_vague_d_efficacite(self):
         FinancialConsoMonthly.objects.create(site=self.site, year=2026, month=11, fms_grid_kwh=930, grid_mode="exact")

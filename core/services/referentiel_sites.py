@@ -7,6 +7,10 @@ On prend ce qui est commun, puis ce que l'une a et que l'autre n'a pas, et inver
      depuis l'autre partie. Exception : un nom de remplacement « Remplace_Old_… » est remplacé par le nom de la Configuration Fuel.
      (L'audit prod du 21/12 a montré que la source la plus récente n'est pas toujours la bonne : Snowflake est recopié chaque jour
      mais écrit les noms autrement et se trompe sur 189 GE ; le périmètre GE inverse DBL_1304 / DBL_1305.)
+     Typologie facturée et configuration (Indoor / Outdoor) : le dernier fichier Base GE fait foi pour TOUS les sites (décision du
+     30/12/2026, « c'est le fichier qui est à jour »), sauf champ corrigé à la main ; case vide → valeur d'avant gardée. Ces deux
+     champs donnent la redevance et la cible Aktivco : la typologie est écrite comme dans le catalogue (« A_Ax_GG_S0 » → « A_Ax_GG S0 »).
+     Le load n'est pas dans ce fichier (sa « Puissance contractuelle » est autre chose) : il vient des loads mensuels.
   3. Champs propres à une partie : toujours la dernière valeur de cette partie —
        Pilotage GRID : tarif, tension, puissance souscrite, porteur de la facture (« ND », « Non renseigné », 0 kW = non connu) ;
        Configuration Fuel : raccordement réseau (Snowflake), nombre et capacité des cuves, Fuel Sensor, gardiennage.
@@ -35,9 +39,10 @@ PILOTAGE_JOURS_FACTURE = 365   # un site connu du seul Pilotage GRID n'est cré�
 SRC = {
     "gestion": "Gestion des sites", "perimetre": "Périmètre GE (Fuel)", "inventaire": "Inventaire Snowflake (Fuel)",
     "cloture": "Clôture / bilans (Fuel)", "cuves": "Base cuves (Fuel)", "genset": "Base GE (Fuel)", "garde": "Gardiennage (Fuel)",
-    "pilotage": "Pilotage GRID", "contrats": "Liens contrats (GRID)", "prefixe": "Préfixe du code site",
+    "base_ge": "Base GE (Fuel)", "pilotage": "Pilotage GRID", "contrats": "Liens contrats (GRID)", "prefixe": "Préfixe du code site",
 }
-COMMUNS = ("name", "zone", "billing_typology", "installed_typology", "contract_number")
+COMMUNS = ("name", "zone", "billing_typology", "installed_typology", "contract_number", "site_type")
+CONFIGURATIONS = {"INDOOR", "OUTDOOR"}
 PROPRES = ("tarif_senelec", "tension", "puissance_souscrite_kw", "porteur_facture", "raccordement_grid", "nb_cuves",
            "capacite_cuves_l", "fuel_sensor", "gardiennage")
 
@@ -72,14 +77,52 @@ def _pg(x):
     return None if v is None or str(v).strip().upper() in PILOTAGE_VIDE else v
 
 
+def configuration(x) -> str | None:
+    """« Indoor », « Out door », « OUTDOOR »… → INDOOR / OUTDOOR ; toute autre valeur → None (jamais devinée)."""
+    v = re.sub(r"[\s_-]+", "", str(x or "")).upper()
+    return v if v in CONFIGURATIONS else None
+
+
+def _cle_typologie(x) -> str:
+    return re.sub(r"[\s_]+", " ", str(x or "")).strip().upper()
+
+
+def orthographe(valeurs, catalogue) -> dict[str, str]:
+    """
+    {typologie du fichier: écriture à retenir} : la même typologie est écrite de plusieurs façons (« A_AX_GG », « A_Ax_GG_S0 »), et le
+    catalogue se lit à l'écriture exacte. On prend celle du catalogue, sinon la plus fréquente du fichier. Casse, espaces et tirets bas
+    seulement : deux typologies différentes ne sont jamais rapprochées.
+    """
+    cat: dict = defaultdict(set)
+    for t in catalogue:
+        cat[_cle_typologie(t)].add(t)
+    n = Counter(valeurs)
+    frequente: dict = {}
+    for t, _ in sorted(n.items(), key=lambda x: (-x[1], x[0])):
+        frequente.setdefault(_cle_typologie(t), t)
+    out = {}
+    for t in n:
+        c = cat.get(_cle_typologie(t), set())
+        out[t] = t if t in c else max(c, key=lambda x: (n[x], x)) if c else frequente[_cle_typologie(t)]
+    return out
+
+
 def lire() -> dict:
     """Ce que chaque partie sait de chaque site : {SID: {source: {champ: valeur}}} (lecture seule)."""
     from billing.models import ContractSiteLink
+    from financial.models import FinancialFeeRule
     from fuel_tracking.models import (FuelGenset, FuelGuardScope, FuelSiteInventory, FuelSiteScope, FuelStockBalance,
                                       FuelTankMaster)
+    from fuel_tracking.services.base_ge import latest_inventaire
     from pilotage_grid.models import PgSite
 
     S: dict = defaultdict(dict)
+    base, _ = latest_inventaire()
+    typos = {sid: str(i["typologie_facturee"]).strip() for sid, i in base.items() if _v(i.get("typologie_facturee")) is not None}
+    ecriture = orthographe(typos.values(), FinancialFeeRule.objects.values_list("typology", flat=True).distinct())
+    for sid, i in base.items():
+        S[_sid(sid)]["base_ge"] = {"billing_typology": ecriture.get(typos.get(sid)),
+                                   "site_type": configuration(i.get("indoor_outdoor"))}
     for p in FuelSiteScope.objects.all().iterator():
         # catalogue_typology (« PS », « HS- SX ») n'a pas le format des typologies de Gestion des sites : pas reprise.
         S[_sid(p.site_id)]["perimetre"] = {"name": _v(p.site_name), "billing_typology": _v(p.billing_typology)}
@@ -155,9 +198,16 @@ def cible(sid: str, srcs: dict, actuel: dict | None) -> dict:
             v, s = premier("zone", ("pilotage",))
             if v:
                 out["zone"] = (v, s)
+    # Typologie facturée et configuration : le fichier Base GE fait foi (30/12/2026) ; case vide → suite des règles.
+    typo, _ = premier("billing_typology", ("base_ge",))
+    if typo:
+        out["billing_typology"] = (typo, "base_ge")
+    conf, _ = premier("site_type", ("base_ge",))
+    if conf and configuration(a.get("site_type")) != conf:
+        out["site_type"] = (conf, "base_ge")
     for champ, ordre in (("billing_typology", ("perimetre", "cloture")),
                          ("contract_number", ("contrats",))):
-        if _v(a.get(champ)) is None:
+        if champ not in out and _v(a.get(champ)) is None:
             v, s = premier(champ, ordre)
             if v:
                 out[champ] = (v, s)

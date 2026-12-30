@@ -133,6 +133,9 @@ def ecran_target(r: dict):
     return ("OK" if ref <= cible else "NOK"), (ref / cible - 1) * 100
 
 
+LOAD_PROVISOIRE = {"MESURE": "load mesuré", "DERNIER_CONNU": "dernier load connu", "FACTURE": "puissance facturée"}
+
+
 class Command(BaseCommand):
     help = "Audit en lecture seule de Conso & estimation : données Snowflake et calculs refaits, comparés à l'écran."
 
@@ -383,6 +386,7 @@ class Command(BaseCommand):
         from billing.models import SonatelInvoice
         from estimation.models import EstimationResult
         from financial.models import FinancialConsoMonthly, FinancialEvaluation, FinancialFeeRule, SiteMonthlyLoad
+        from financial.services.loads import CONFIRMES
 
         lib, nb_j = f"{an}-{m:02d}", jours_du_mois(an, m)
         self.titre(f"C. Calculs affichés, {lib}")
@@ -470,6 +474,11 @@ class Command(BaseCommand):
         if not nb_load:
             d = SiteMonthlyLoad.objects.filter(akt).order_by("-year", "-month").first()
             self.note("KO", "loads du mois non importés ; " + (f"dernier mois disponible : {d.year}-{d.month:02d}" if d else "aucun load en base"))
+        provisoires = Counter(FinancialEvaluation.objects.filter(year=an, month=m).exclude(load_origine=None)
+                              .exclude(load_origine__in=CONFIRMES).values_list("load_origine", flat=True))
+        if provisoires:
+            self.note("À VOIR", f"{sum(provisoires.values())} site(s) évalués avec un load provisoire, signalé à l'écran : "
+                      + ", ".join(f"{LOAD_PROVISOIRE[k]} {n}" for k, n in sorted(provisoires.items())))
         self.verdict(soleil, sum(r["solar_target"] is not None for r in lignes.values()), "target solaire = min(load ; onduleur) × 24 h × jours")
 
         # Estimée : refaite selon l'étape de chaque site, puis comparée à l'écran
@@ -513,9 +522,12 @@ class Command(BaseCommand):
                           f"écart moyen {f'{sum(ecarts) / len(ecarts):+.1f} %' if ecarts else 'n.d.'}")
 
     def loads_repris(self, an, m, lignes, codes, cible, soleil, sans_regle) -> int:
-        """`codes` : {site: typologie de l'évaluation} des sites sans load dans l'évaluation : load du mois, sinon référentiel, sinon dernier load connu (12 mois), et signalé à l'écran."""
+        """`codes` : {site: typologie de l'évaluation} des sites sans load dans l'évaluation : load du mois, sinon référentiel, sinon load mesuré
+        (Fuel), sinon dernier load connu (12 mois), sinon puissance facturée ; un load d'un autre mois est signalé à l'écran."""
         from core.models import Site
         from financial.models import SiteMonthlyLoad
+        from financial.services.facture_aktivco import factures_du_mois
+        from financial.services.loads import loads_mesures, mesure_retenue
         from financial.views import _norm_config
 
         lib, nb_j, rang = f"{an}-{m:02d}", jours_du_mois(an, m), an * 12 + m
@@ -524,13 +536,18 @@ class Command(BaseCommand):
             if rang - 12 <= a * 12 + mo <= rang:
                 loads[s][a * 12 + mo] = w
         faux, nb, repris = [], 0, []
+        mesures, factures = loads_mesures(codes, an, m), factures_du_mois(an, m, codes)
         for x in Site.objects.filter(site_id__in=codes, invoice_payment__iexact="Aktivco", grid_fee=True).values(
                 "site_id", "analysis_load", "billing_typology", "installed_typology", "ordered_typology", "site_type"):
             s, r = x["site_id"], lignes[x["site_id"]]
             typo, conf = x["billing_typology"] or x["installed_typology"] or x["ordered_typology"], _norm_config(x["site_type"])
             dernier = max(loads[s], default=None)
-            load = loads[s].get(rang) or x["analysis_load"] or (loads[s][dernier] if dernier else None)
-            ancien = f"{(dernier - 1) // 12}-{(dernier - 1) % 12 + 1:02d}" if dernier and dernier != rang and not x["analysis_load"] else None
+            load, ancien = loads[s].get(rang) or x["analysis_load"], None
+            load = load or mesure_retenue(mesures.get(s.strip().upper()), loads[s][dernier] if dernier else None)
+            if not load and dernier:
+                load, ancien = loads[s][dernier], f"{(dernier - 1) // 12}-{(dernier - 1) % 12 + 1:02d}"
+            elif not load and (factures["sites"].get(s.strip().upper()) or {}).get("load_w"):
+                load, ancien = factures["sites"][s.strip().upper()]["load_w"], factures["date_facture"].strftime("%Y-%m")
             manque = [n for n, v in (("load", load), ("typologie", typo), ("configuration", conf)) if not v]
             att = None if manque else cible(typo, conf, load)
             if att is None:
@@ -544,7 +561,7 @@ class Command(BaseCommand):
             if not pareil(f(r["solar_target"]), soleil_att, 0.01):
                 soleil.append((s, lib, f"écran {_n(r['solar_target'])}, recalculé {_n(soleil_att)} kWh"))
         if faux or nb:
-            self.verdict(faux, nb, "target sans load dans l'évaluation = catalogue avec le dernier load connu")
+            self.verdict(faux, nb, "target sans load dans l'évaluation = catalogue avec le load mesuré, sinon le dernier load connu")
         if repris:
             self.note("À VOIR", f"{len(repris)} site(s) avec le load d'un mois précédent, signalé à l'écran : importer les loads du mois", repris)
         return nb

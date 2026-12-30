@@ -107,7 +107,7 @@ class CiblesTests(Base):
         url = f"/api/estimation/batches/{b.id}/sources/"
         self.assertIn(api.get(url).status_code, (401, 403))
         api.force_authenticate(get_user_model().objects.create_user(username="a", email="a@a.sn", password="x"))
-        with self.assertNumQueries(6):
+        with self.assertNumQueries(8):
             d = api.get(url).json()
         self.assertEqual(d["sites"], 3)
         self.assertEqual(d["acm"], {"donnees": 1, "utilises": 0, "confirme": 0, "theorique": 1})

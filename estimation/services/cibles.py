@@ -4,9 +4,9 @@ Cible de consommation d'un site pour un mois : catalogue « Redevance et Cible A
 Suivi Conso. Avant le 30/12/2026 l'estimation cherchait dans GridTargetRule (par bande de load), où aucun site ne correspondait :
 aucune cible sur 9 954 résultats de juillet à novembre 2026.
 
-Ordre : règle déjà retenue par l'Évaluation financière du mois (celle qu'affiche Suivi Conso), sinon catalogue avec le load du mois,
-sinon le load du référentiel (même ordre que l'Évaluation), sinon le dernier load connu avant le mois (12 mois au plus). Ce dernier
-cas est montré et signalé, mais l'estimation ne s'en sert pas tant que la règle n'est pas validée (tasks.estimer_site).
+Ordre : règle déjà retenue par l'Évaluation financière du mois (celle qu'affiche Suivi Conso), sinon catalogue avec le load du site
+pour ce mois (financial/services/loads.py, le même que l'Évaluation). Un load ni importé ni au référentiel (mesuré, dernier connu,
+facturé) donne une cible montrée et signalée, mais l'estimation ne s'en sert pas tant que la règle n'est pas validée (tasks.estimer_site).
 Lecture seule. Une cible absente a toujours un motif.
 """
 from __future__ import annotations
@@ -16,8 +16,9 @@ from bisect import bisect_left
 from collections import Counter, defaultdict
 from decimal import Decimal
 
+from financial.services.loads import CONFIRMES, loads_du_mois
+
 Q3 = Decimal("0.001")
-LOAD_MAX_MOIS = 12
 
 
 def _kwh(par_jour, fixe, nb_j: int):
@@ -25,24 +26,12 @@ def _kwh(par_jour, fixe, nb_j: int):
     return v.quantize(Q3) if v is not None and v > 0 else None
 
 
-def _loads(pks: list, year: int, month: int) -> dict:
-    """{pk: (load W, "AAAA-MM")} : load du mois, sinon le plus récent des 12 mois d'avant."""
-    from financial.models import SiteMonthlyLoad
-
-    rang = year * 12 + month
-    out: dict = {}
-    for pk, y, m, w in (SiteMonthlyLoad.objects.filter(site_id__in=pks, year__gte=year - 1, year__lte=year, load_w__gt=0)
-                        .values_list("site_id", "year", "month", "load_w")):
-        r = y * 12 + m
-        if rang - LOAD_MAX_MOIS <= r <= rang and (pk not in out or r > out[pk][0]):
-            out[pk] = (r, w, f"{y}-{m:02d}")
-    return {pk: (w, mois) for pk, (_, w, mois) in out.items()}
-
-
-def cibles(sites, year: int, month: int) -> dict:
+def cibles(sites, year: int, month: int, evaluations: bool = True) -> dict:
     """
+    evaluations=False : la cible déjà retenue par l'Évaluation financière est ignorée, tout est relu dans le catalogue avec la
+    typologie et la configuration du site (sync_referentiel_sites : effet d'un changement avant de l'écrire).
     {pk du site: {"kwh", "load_w", "origine", "load_mois", "typologie", "configuration", "motif", "load_catalogue"}}.
-    origine : MOIS, REFERENTIEL ou DERNIER_CONNU. motif (cible absente) : SANS_LOAD, SANS_TYPOLOGIE, SANS_CONFIGURATION,
+    origine : MOIS, REFERENTIEL, MESURE, DERNIER_CONNU ou FACTURE. motif (cible absente) : SANS_LOAD, SANS_TYPOLOGIE, SANS_CONFIGURATION,
     HORS_CATALOGUE.
     """
     from financial.models import FinancialEvaluation, FinancialFeeRule
@@ -50,18 +39,14 @@ def cibles(sites, year: int, month: int) -> dict:
 
     sites, nb_j, du_mois = list(sites), calendar.monthrange(year, month)[1], f"{year}-{month:02d}"
     pks = [s.pk for s in sites]
-    evalue = {e["site_id"]: e for e in FinancialEvaluation.objects.filter(site_id__in=pks, year=year, month=month, fee_rule__isnull=False)
-              .values("site_id", "load_w", "typology", "configuration", "fee_rule__cible_kwh_j", "fee_rule__cible_kwh")}
-    loads = _loads(pks, year, month)
+    evalue = {e["site_id"]: e for e in FinancialEvaluation.objects.filter(site_id__in=pks if evaluations else [], year=year, month=month,
+                                                                         fee_rule__isnull=False)
+              .values("site_id", "load_w", "load_origine", "load_mois", "typology", "configuration", "fee_rule__cible_kwh_j", "fee_rule__cible_kwh")}
+    loads = loads_du_mois(sites, year, month)
     infos = {}
     for s in sites:
-        w, mois = loads.get(s.pk, (None, None))
-        origine = "MOIS" if mois == du_mois else None
-        if origine is None and s.analysis_load:
-            w, mois, origine = s.analysis_load, None, "REFERENTIEL"
-        elif origine is None and w:
-            origine = "DERNIER_CONNU"
-        infos[s.pk] = {"kwh": None, "load_w": w, "origine": origine, "load_mois": mois,
+        load = loads.get(s.pk) or {}
+        infos[s.pk] = {"kwh": None, "load_w": load.get("w"), "origine": load.get("origine"), "load_mois": load.get("mois"),
                        "typologie": s.billing_typology or s.installed_typology or s.ordered_typology or None,
                        "configuration": _norm_config(s.site_type) or None, "motif": None, "load_catalogue": None}
 
@@ -73,7 +58,9 @@ def cibles(sites, year: int, month: int) -> dict:
     for pk, i in infos.items():
         e = evalue.get(pk)
         if e is not None:
-            if e["load_w"] != i["load_w"] or i["origine"] == "DERNIER_CONNU":   # load du calcul financier, remplacé depuis
+            if e["load_origine"]:
+                i.update(load_w=e["load_w"], origine=e["load_origine"], load_mois=e["load_mois"])
+            elif e["load_w"] != i["load_w"] or i["origine"] not in CONFIRMES:   # calcul d'avant l'origine du load : il venait d'un import
                 i.update(load_w=e["load_w"], origine="MOIS", load_mois=du_mois)
             i.update(typologie=e["typology"], configuration=e["configuration"], kwh=_kwh(e["fee_rule__cible_kwh_j"], e["fee_rule__cible_kwh"], nb_j))
         elif not i["load_w"]:

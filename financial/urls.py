@@ -17,6 +17,8 @@ urlpatterns = [
     path("evaluations/stats/",                 views.FinancialEvaluationStatsView.as_view(),name="evaluation-stats"),
     path("evaluations/<str:site_id>/detail/",  views.SiteMargeDetailView.as_view(),         name="evaluation-detail"),
 
+    path("ecarts-redevance/", views.EcartsRedevanceView.as_view(), name="ecarts-redevance"),
+
     # ── Dashboards ───────────────────────────────────────────────────────────
     path("dashboard/factures-vs-redevances/", views.DashboardFacturesRedevancesView.as_view(), name="dashboard-factures"),
     path("dashboard/marge-par-site/",         views.DashboardMargeParSiteView.as_view(),        name="dashboard-marge"),

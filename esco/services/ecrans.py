@@ -285,6 +285,7 @@ def candidats_efficacite(limite: int = 15) -> dict:
 def conso_synthese(periode: tuple[int, int] | None, zone: str = "", limite: int = 30) -> dict:
     """Indicateurs et exceptions du mois, calculés sur les lignes mêmes de l'écran Suivi Conso (aucun second calcul)."""
     from billing.models import MonthlySynthesis as MS
+    from financial.services.loads import PROVISOIRES
 
     periodes = [_per(y, m) for y, m in MS.objects.filter(**SITES_FACTURES, source__payment_status__in=("PAID", "UNPAID"))
                 .values_list("year", "month").distinct()   # mêmes factures que le Suivi Conso
@@ -331,7 +332,7 @@ def conso_synthese(periode: tuple[int, int] | None, zone: str = "", limite: int 
         "nb_sites": len(rows), "facturee_kwh": v("fac"), "nb_facturee": tot["fac"][1], "efms_kwh": v("fms"), "nb_efms": tot["fms"][1],
         "solaire_kwh": v("sol"), "nb_solaire": tot["sol"][1], "solaire_cible_kwh": v("sol_cible"),
         "hors_target": hors if evalues else None, "au_dessus": dessus, "evalues_target": evalues,
-        "sans_target": sans, "sans_target_pct": _pct(sans, len(rows)), "target_load_repris": sum(1 for r in rows if r["conso_target"] and r["load_repris_de"])},
+        "sans_target": sans, "sans_target_pct": _pct(sans, len(rows)), "target_load_repris": sum(1 for r in rows if r["conso_target"] and r["load_origine"] in PROVISOIRES)},
         "exceptions": exc[:limite], "nb_exceptions": len(exc)}
 
 

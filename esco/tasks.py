@@ -16,10 +16,15 @@ def pilotage_esco_nuit(aujourd_hui=None):
     from django.utils import timezone
 
     from esco.services.tickets import generer_tickets
+    from financial.services.facture_aktivco import synchroniser
     from financial.views import _run_financial_evaluation
 
     aujourd_hui = aujourd_hui or timezone.localdate()
     evals = {}
+    try:   # redevances facturées par Aktivco, dans les fichiers importés côté Fuel depuis la veille
+        synchroniser()
+    except Exception:
+        logger.exception("Lecture des redevances facturées en échec")
     for y, m in mois_a_recalculer(aujourd_hui):
         try:
             r = _run_financial_evaluation(y, m)

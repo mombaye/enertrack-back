@@ -24,6 +24,25 @@ class CibleTests(SimpleTestCase):
         c = R.cible("DBL_0426", {"perimetre": {"name": "DBL11"}}, {"name": "Remplace_Old_DBL11"})
         self.assertEqual(c["name"], ("DBL11", "perimetre"))
 
+    def test_base_ge_fait_foi_pour_la_typologie_et_la_configuration(self):
+        srcs = {"base_ge": {"billing_typology": "A_Ax_GG S0", "site_type": "OUTDOOR"}, "perimetre": {"billing_typology": "A_Ax_PS"}}
+        c = R.cible("KLD_2751", srcs, {"name": "X", "zone": "KLD", "billing_typology": "A_Ax_S1", "site_type": "INDOOR"})
+        self.assertEqual((c["billing_typology"], c["site_type"]), (("A_Ax_GG S0", "base_ge"), ("OUTDOOR", "base_ge")))
+        # case vide : rien n'est effacé ; même configuration écrite autrement : pas un changement
+        c = R.cible("KLD_2751", {"base_ge": {"billing_typology": None, "site_type": "OUTDOOR"}},
+                    {"name": "X", "zone": "KLD", "billing_typology": "A_Ax_S1", "site_type": "Outdoor"})
+        self.assertNotIn("billing_typology", c)
+        self.assertNotIn("site_type", c)
+        # absent du fichier : les autres sources comblent toujours un vide
+        self.assertEqual(R.cible("KLD_2751", {"perimetre": {"billing_typology": "A_Ax_PS"}}, {"name": "X"})["billing_typology"],
+                         ("A_Ax_PS", "perimetre"))
+
+    def test_orthographe_du_catalogue(self):
+        o = R.orthographe(["A_Ax_GG_S0", "A_AX_GG", "A_Ax_GG", "A_Ax_S6", "D2_GG_S9", "D2_GG S9", "D2_GG S9"], {"A_Ax_GG S0", "A_Ax_GG"})
+        self.assertEqual(o, {"A_Ax_GG_S0": "A_Ax_GG S0", "A_AX_GG": "A_Ax_GG", "A_Ax_GG": "A_Ax_GG", "A_Ax_S6": "A_Ax_S6",
+                             "D2_GG_S9": "D2_GG S9", "D2_GG S9": "D2_GG S9"})   # hors catalogue : l'écriture la plus fréquente
+        self.assertEqual([R.configuration(x) for x in ("Indoor", "OUT DOOR", "Rooftop", None)], ["INDOOR", "OUTDOOR", None, None])
+
     def test_origine_des_sites_a_creer(self):
         self.assertEqual(R.origine({"inventaire": {}}), "FUEL")
         self.assertEqual(R.origine({"pilotage": {"derniere_facture": date.today().isoformat()}}), "PILOTAGE_GRID")
@@ -121,3 +140,64 @@ class SynchroTests(TestCase):
         call_command("sync_referentiel_sites", stdout=out)
         self.assertIn("ESSAI À BLANC", out.getvalue())
         self.assertIn("Rien n'a été modifié", out.getvalue())
+
+
+class BaseGeReferenceTests(TestCase):
+    """Fichier Base GE importé → typologie facturée et configuration de tous les sites, puis cibles (décision du 30/12/2026)."""
+
+    def setUp(self):
+        from core.models import Site
+        from financial.models import FinancialFeeRule, SiteMonthlyLoad
+        from fuel_tracking.models import FuelImportBatch as B, FuelImportRow as Row
+
+        for typo, w, kj in (("A_Ax_GG S0", 2000, 40), ("A_Ax_GG S1", 2000, 30)):
+            FinancialFeeRule.objects.create(typology=typo, configuration="OUTDOOR", load_w=w, redevance=100000, cible_kwh=kj * 30, cible_kwh_j=kj)
+        for sid, typo, conf, manuels in (("DBL_2782", "A_Ax_GG_S0", None, []), ("KLD_2751", "A_Ax_GG S1", "OUTDOOR", []),
+                                         ("KDG_2763", None, None, []), ("THS_0001", "A_Ax_GG S1", "OUTDOOR", ["billing_typology"]),
+                                         ("THS_0002", "A_Ax_GG S1", "OUTDOOR", []), ("THS_0003", "A_Ax_GG S1", "OUTDOOR", [])):
+            s = Site.objects.create(site_id=sid, name=sid, zone=sid[:3], billing_typology=typo, site_type=conf, invoice_payment="Aktivco",
+                                    grid_fee=True, referentiel_champs_manuels=manuels)
+            SiteMonthlyLoad.objects.create(site=s, year=2026, month=10, load_w=2000)
+        b = B.objects.create(source_type="BASE_GE", file_name="Base_GE_VF8.xlsx", status="COMPLETED")
+        lignes = [("DBL_2782", "A_Ax_GG_S0", "Outdoor"), ("KLD_2751", "A_Ax_GG S0", "Outdoor"), ("KDG_2763", None, None),
+                  ("KDG_2763", "A_Ax_GG S0", "Outdoor"), ("THS_0001", "A_Ax_GG S0", "Outdoor"), ("THS_0002", None, None),
+                  (None, "A_Ax_GG S0", "Outdoor")]
+        for n, (sid, typo, conf) in enumerate(lignes):
+            Row.objects.create(batch=b, row_number=n, site_id_raw=sid or "INCONNU_1", site_id_resolved=sid, validation_status="ACCEPTED",
+                               raw_payload={"inventaire": {"typologie_facturee": typo, "indoor_outdoor": conf, "statut_facture_ge": "x"}})
+
+    def _site(self, sid):
+        from core.models import Site
+
+        s = Site.objects.get(site_id=sid)
+        return s.billing_typology, s.site_type
+
+    def test_tous_les_sites_repris(self):
+        from core.models import Site, SiteReferentielChange
+
+        R.synchroniser(appliquer=True)
+        self.assertEqual(self._site("DBL_2782"), ("A_Ax_GG S0", "OUTDOOR"))   # écriture du catalogue, configuration ajoutée
+        self.assertEqual(self._site("KLD_2751"), ("A_Ax_GG S0", "OUTDOOR"))   # le fichier l'emporte
+        self.assertEqual(self._site("KDG_2763"), ("A_Ax_GG S0", "OUTDOOR"))   # écrit deux fois : la ligne remplie
+        self.assertEqual(self._site("THS_0001"), ("A_Ax_GG S1", "OUTDOOR"))   # corrigé à la main : gardé
+        self.assertEqual(self._site("THS_0002"), ("A_Ax_GG S1", "OUTDOOR"))   # cases vides : gardé
+        self.assertEqual(self._site("THS_0003"), ("A_Ax_GG S1", "OUTDOOR"))   # absent du fichier : gardé
+        self.assertEqual(Site.objects.count(), 6)                             # aucun site créé depuis ce fichier
+        self.assertEqual(Site.objects.get(site_id="KLD_2751").referentiel_sources["billing_typology"]["source"], "Base GE (Fuel)")
+        self.assertTrue(SiteReferentielChange.objects.filter(site_id="KLD_2751", ancien="A_Ax_GG S1", nouveau="A_Ax_GG S0").exists())
+        self.assertEqual(R.synchroniser(appliquer=True)["sites_mis_a_jour"], 0)
+
+    def test_effet_sur_les_cibles_affiche_sans_ecrire(self):
+        out = io.StringIO()
+        call_command("sync_referentiel_sites", "--mois", "2026-10", stdout=out)
+        t = out.getvalue()
+        self.assertIn("Base_GE_VF8.xlsx — 5 sites", t)
+        self.assertIn("avec cible : 4 → 6", t)
+        self.assertIn("gagnent une cible : 2 — DBL_2782, KDG_2763", t)
+        self.assertIn("cible différente : 1 — KLD_2751 (930 → 1240 kWh)", t)
+        self.assertIn("absents du fichier Base GE : 1 — THS_0003", t)
+        self.assertEqual(self._site("KLD_2751"), ("A_Ax_GG S1", "OUTDOOR"))   # essai à blanc
+        out = io.StringIO()
+        call_command("sync_referentiel_sites", "--appliquer", "--mois", "2026-10", stdout=out)
+        self.assertIn("avec cible : 4 → 6", out.getvalue())                   # l'avant est lu avant l'écriture
+        self.assertEqual(self._site("KLD_2751"), ("A_Ax_GG S0", "OUTDOOR"))

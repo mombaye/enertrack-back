@@ -101,17 +101,21 @@ def _mois_evalues(nb: int = 2) -> list[tuple[int, int]]:
 
 
 def anomalies_marge(mois: list[tuple[int, int]]) -> dict[str, dict]:
-    """Sites en marge GRID négative sur factures réelles (payées, sinon non payées) : jamais sur une estimation seule."""
+    """Sites en marge GRID négative sur factures réelles (payées, sinon non payées) : jamais sur une estimation seule, ni sur un load pas
+    encore confirmé (mesuré, dernier connu ou facturé) : la redevance peut encore changer à l'import des loads du mois."""
+    from django.db.models import Q
+
     from bo_analysis.models import BOMarginSnapshot
     from financial.models import FinancialEvaluation as FE
+    from financial.services.loads import CONFIRMES
 
     reels = (FE.CalculationSource.PAID_INVOICE, FE.CalculationSource.RAW_UNPAID_INVOICE)
     owners = dict(BOMarginSnapshot.objects.exclude(action_owner="").exclude(site__isnull=True)
                   .values_list("site__site_id", "action_owner"))
     out = {}
     for y, m in mois:
-        for ev in (FE.objects.select_related("site").filter(year=y, month=m, marge_statut=FE.MargeStatut.NOK,
-                                                            calculation_source__in=reels)):
+        for ev in (FE.objects.select_related("site").filter(Q(load_origine__isnull=True) | Q(load_origine__in=CONFIRMES), year=y, month=m,
+                                                            marge_statut=FE.MargeStatut.NOK, calculation_source__in=reels)):
             s = ev.site
             per = f"{y:04d}-{m:02d}"
             rec = f" — {ev.recurrence_mois_nok} mois NOK consécutifs" if (ev.recurrence_mois_nok or 0) >= 3 else ""

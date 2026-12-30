@@ -111,6 +111,9 @@ class FinancialEvaluation(models.Model):
 
     # ── Données d'entrée snapshotées au moment du calcul ─────────────────────
     load_w        = models.IntegerField(null=True, blank=True)
+    # D'où vient load_w (financial/services/loads.py) : MOIS, REFERENTIEL, ou provisoire MESURE, DERNIER_CONNU, FACTURE. Vide avant le 30/12/2026.
+    load_origine  = models.CharField(max_length=16, null=True, blank=True)
+    load_mois     = models.CharField(max_length=7, null=True, blank=True)
     typology      = models.CharField(max_length=100, null=True, blank=True)
     configuration = models.CharField(max_length=20, null=True, blank=True)
 
@@ -252,6 +255,29 @@ class FinancialEvaluation(models.Model):
             f"{self.site.site_id} {self.year}-{self.month:02d} "
             f"→ marge={self.marge} [{self.marge_statut}]"
         )
+
+
+class RedevanceFacturee(models.Model):
+    """
+    Redevance Grid facturée par Aktivco à un site : une ligne de l'onglet « Akt Inv. Senegal » d'un fichier importé dans la partie Fuel
+    (financial/services/facture_aktivco.py). Montant tel qu'écrit dans le fichier, prorata du mois compris. 0 = non facturé.
+    """
+
+    date_facture  = models.DateField()
+    site_code     = models.CharField(max_length=64)
+    lot           = models.ForeignKey("fuel_tracking.FuelImportBatch", on_delete=models.CASCADE, related_name="+")
+    typologie     = models.CharField(max_length=100, null=True, blank=True)
+    configuration = models.CharField(max_length=32, null=True, blank=True)
+    load_w        = models.IntegerField(null=True, blank=True)
+    prorata       = models.DecimalField(max_digits=8, decimal_places=6, null=True, blank=True)
+    redevance     = models.DecimalField(**DEC)
+    cible_kwh     = models.DecimalField(**DEC)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["date_facture", "site_code"], name="uniq_redevance_facturee")]
+
+    def __str__(self):
+        return f"{self.site_code} {self.date_facture} : {self.redevance}"
 
 
 class FinancialConsoMonthly(models.Model):

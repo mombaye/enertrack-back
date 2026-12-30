@@ -1,0 +1,287 @@
+"""Load du mois pris dans la partie Fuel quand il n'est pas importé, et écart avec la redevance facturée par Aktivco (30/12/2026)."""
+import tempfile
+from datetime import date, datetime, timedelta
+from decimal import Decimal as D
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.test import SimpleTestCase, TestCase
+from rest_framework.test import APIClient
+
+from core.models import Site
+from financial.models import FinancialEvaluation, FinancialFeeRule, RedevanceFacturee, SiteMonthlyLoad
+from financial.services import facture_aktivco as FA
+from financial.services.loads import loads_du_mois
+from financial.views import _run_financial_evaluation
+from fuel_tracking.models import FuelImportBatch, FuelSiteDailyFacts
+
+
+def mesurer(code, w, y, m, jours, data_id=1):
+    FuelSiteDailyFacts.objects.bulk_create([FuelSiteDailyFacts(country="Senegal", data_id=data_id, site_id=code, date=date(y, m, 1) + timedelta(days=i),
+                                                               load_dc_w=w) for i in range(jours)])
+
+
+def lot(nom="targets.xlsx", statut="ACCEPTED", type_="TARGET_FUEL", **k):
+    return FuelImportBatch.objects.create(source_type=type_, file_name=nom, file_hash=nom, status=statut, **k)
+
+
+def facture(jour, **sites):
+    b = lot(f"facture_{jour}.xlsx")
+    for code, v in sites.items():
+        RedevanceFacturee.objects.create(date_facture=jour, site_code=code, lot=b, **{"typologie": "A_Ax_GG", "configuration": "Outdoor",
+                                                                                     "prorata": 1, "redevance": 200000, **v})
+    return b
+
+
+ENTETE = ["Site ID", "Typologie facturée", "Configuration", "Puissance Facturée", "Prorata\nGrid", "Grid", "Reference Monthly Grid Targets"]
+
+
+def onglet(*lignes, jour=datetime(2026, 10, 1)):
+    return [[1, 2, 3], ["Nbr de sites", len(lignes)], ["Date Facture", jour], [], ENTETE, *map(list, lignes)]
+
+
+class LireOnglet(SimpleTestCase):
+    def test_lecture(self):
+        jour, s = FA.lire_onglet(onglet(("dkr_0001 ", "A_Ax_GG S1", "Outdoor", 2000.0, 0.5, 100000.25, 900), ("DKR_0002", "", None, "", None, 0, ""),
+                                        ("DKR_0001", "doublon", "Indoor", 1, 1, 1, 1), ("Total", None, None, None, None, 5, None)))
+        self.assertEqual(jour, date(2026, 10, 1))
+        self.assertEqual(s, {"DKR_0001": {"typologie": "A_Ax_GG S1", "configuration": "Outdoor", "load_w": D("2000.0"), "prorata": D("0.5"),
+                                          "redevance": D("100000.25"), "cible_kwh": D("900")},
+                             "DKR_0002": {"typologie": None, "configuration": None, "load_w": None, "prorata": None, "redevance": D("0"), "cible_kwh": None}})
+
+    def test_onglet_inutilisable(self):
+        self.assertEqual(FA.lire_onglet([["rien"]]), (None, {}))
+        self.assertEqual(FA.lire_onglet(onglet(jour=None)), (None, {}))
+        self.assertEqual(FA.lire_onglet([r if r != ENTETE else ENTETE[:5] for r in onglet(("DKR_0001",))]), (None, {}))
+
+
+class Base(TestCase):
+    def setUp(self):
+        self.site = self.creer("DKR_0001")
+        for conf, w, r in (("OUTDOOR", 2000, 200000), ("OUTDOOR", 2500, 250000), ("OUTDOOR", 3000, 300000), ("INDOOR", 2000, 180000)):
+            FinancialFeeRule.objects.create(typology="A_Ax_GG", configuration=conf, load_w=w, redevance=r, cible_kwh_j=D(w) / 100)
+        self.api = APIClient()
+        self.api.force_authenticate(get_user_model().objects.create_user(username="u", email="u@x.test", password="x"))
+
+    def creer(self, code, **k):
+        from billing.models import ContractSiteLink
+
+        s = Site.objects.create(**{"site_id": code, "name": code, "zone": "DKR", "invoice_payment": "Aktivco", "grid_fee": True,
+                                   "billing_typology": "A_Ax_GG", "site_type": "OUTDOOR", **k})
+        ContractSiteLink.objects.create(numero_compte_contrat=f"C{code}", site=s)
+        return s
+
+    def load(self, m, w, y=2026):
+        SiteMonthlyLoad.objects.create(site=self.site, year=y, month=m, load_w=w)
+
+    def un(self, m=11):
+        x = loads_du_mois([self.site], 2026, m).get(self.site.pk)
+        return x and (x["w"], x["origine"], x["mois"])
+
+
+class LoadsDuMois(Base):
+    def test_ordre(self):
+        self.assertIsNone(self.un())
+        facture(date(2026, 10, 1), DKR_0001={"load_w": 3000})
+        self.assertEqual(self.un(), (3000, "FACTURE", "2026-10"))
+        self.assertIsNone(self.un(9))                                           # facture d'octobre : rien à dire de septembre
+        self.load(8, 2000)
+        self.assertEqual(self.un(), (2000, "DERNIER_CONNU", "2026-08"))
+        mesurer("DKR_0001", 2100, 2026, 11, 20)
+        self.assertEqual(self.un(), (2500, "MESURE", "2026-11"))
+        self.site.analysis_load = 1800
+        self.assertEqual(self.un(), (1800, "REFERENTIEL", None))                # inchangé
+        self.load(11, 3000)
+        self.assertEqual(self.un(), (3000, "MOIS", "2026-11"))                  # le load importé l'emporte toujours
+
+    def test_mesure_ecartee(self):
+        self.load(8, 2000)
+        mesurer("DKR_0001", 2100, 2026, 9, 9)                                   # 9 jours : trop peu
+        mesurer("DKR_0001", 900, 2026, 10, 31)                                  # deux fois plus bas que le dernier load : capteur douteux
+        mesurer("DKR_0001", 2100, 2026, 11, 20)
+        mesurer("DKR_0001", 2900, 2026, 11, 20, data_id=2)                      # deux identifiants Snowflake pour le même code
+        self.assertEqual([self.un(m)[1] for m in (9, 10, 11)], ["DERNIER_CONNU"] * 3)
+        SiteMonthlyLoad.objects.all().delete()
+        self.assertEqual(self.un(10), (1000, "MESURE", "2026-10"))              # aucun load connu : rien à comparer
+
+    def test_code_en_minuscules(self):
+        self.site = self.creer("klk_1052")
+        mesurer("KLK_1052", 2400, 2026, 11, 30)
+        self.assertEqual(self.un(), (2500, "MESURE", "2026-11"))
+
+
+class Evaluation(Base):
+    def evaluer(self):
+        r = _run_financial_evaluation(2026, 11)
+        return r, FinancialEvaluation.objects.get(site=self.site)
+
+    def test_redevance_provisoire_puis_confirmee(self):
+        mesurer("DKR_0001", 2100, 2026, 11, 24)
+        r, e = self.evaluer()
+        self.assertEqual((e.load_w, e.load_origine, e.load_mois, e.redevance, e.is_provisional), (2500, "MESURE", "2026-11", D("250000"), True))
+        self.assertIn("load mesuré sur 24 jours", e.calculation_warning)
+        self.assertEqual((r["load_provisoire"], r["no_load"]), (1, 0))
+        self.load(11, 3000)
+        r, e = self.evaluer()
+        self.assertEqual((e.load_w, e.load_origine, e.redevance), (3000, "MOIS", D("300000")))
+        self.assertNotIn("Load", e.calculation_warning)
+        self.assertEqual(r["load_provisoire"], 0)
+
+    def test_sans_aucun_load(self):
+        r, e = self.evaluer()
+        self.assertEqual((e.load_w, e.load_origine, e.redevance, r["no_load"]), (None, None, None, 1))
+
+    def payee(self):
+        from billing.models import ImportBatch, MonthlySynthesis, SonatelInvoice
+
+        f = SonatelInvoice.objects.create(batch=ImportBatch.objects.create(source_filename="f.xlsx"), site=self.site, numero_compte_contrat="CDKR_0001", numero_facture="F1", payment_status="PAID",
+                                          date_debut_periode=date(2026, 11, 1), date_fin_periode=date(2026, 11, 30))
+        MonthlySynthesis.objects.create(source=f, numero_compte_contrat="CDKR_0001", numero_facture="F1", year=2026, month=11, montant_hors_tva=400000,
+                                        period_start=date(2026, 11, 1), period_end=date(2026, 11, 30), period_total_days=30, days_covered=30, conso=1000)
+
+    def test_pas_de_ticket_sur_un_load_provisoire(self):
+        from esco.services.accueil import bloc_marge
+        from esco.services.tickets import anomalies_marge
+
+        self.payee()
+        mesurer("DKR_0001", 2100, 2026, 11, 24)
+        _, e = self.evaluer()
+        self.assertEqual((e.calculation_source, e.marge_statut, e.is_provisional), ("PAID_INVOICE", "NOK", True))
+        self.assertEqual(anomalies_marge([(2026, 11)]), {})
+        m = bloc_marge(2026, 11)
+        self.assertEqual((m["marge_grid"], m["nb_load_provisoire"]), (-150000.0, 1))
+        self.load(11, 3000)
+        _, e = self.evaluer()
+        self.assertEqual((e.marge_statut, e.is_provisional), ("NOK", False))
+        self.assertEqual(list(anomalies_marge([(2026, 11)])), ["DKR_0001:2026-11"])
+
+    def test_suivi_conso_signale_l_origine(self):
+        def ligne():
+            r = self.api.get("/api/financial/suivi-conso/", {"year_start": 2026, "month_start": 11, "year_end": 2026, "month_end": 11})
+            x = r.data["results"][0]
+            return x["load_w"], x["load_origine"], x["load_repris_de"], x["conso_target"]
+
+        mesurer("DKR_0001", 2100, 2026, 11, 24)
+        attendu = (2500, "MESURE", None, "750.000")
+        self.assertEqual(ligne(), attendu)                                      # pas encore évalué
+        self.evaluer()
+        self.assertEqual(ligne(), attendu)                                      # évalué : même load, même target
+        FuelSiteDailyFacts.objects.all().delete()
+        self.load(9, 2000)
+        self.evaluer()
+        self.assertEqual(ligne(), (2000, "DERNIER_CONNU", "2026-09", "600.000"))
+
+    def test_estimation_inchangee(self):
+        """La cible issue d'un load provisoire est montrée, jamais utilisée pour estimer, même quand le mois est évalué."""
+        from estimation.models import EstimationBatch, EstimationResult
+        from estimation.tasks import estimer_site, preparer_batch
+
+        mesurer("DKR_0001", 2100, 2026, 11, 24)
+        self.evaluer()
+        b = EstimationBatch.objects.create(year=2026, month=11, status="DONE")
+        with mock.patch("estimation.services.fms_v1.lire_mesures", return_value={}), mock.patch("estimation.services.fms_v1.lire_loads", return_value={}):
+            preparer_batch(b, [self.site])
+            r = EstimationResult.objects.create(batch=b, site=self.site)
+            estimer_site(r)
+        self.assertEqual((r.source_utilisee, r.conso_estimee_kwh, r.diagnostic["cible"]["origine"]), ("NC", None, "MESURE"))
+        self.assertEqual(r.diagnostic["cible"]["kwh"], 750.0)
+
+
+class Ecarts(Base):
+    def setUp(self):
+        super().setUp()
+        self.load(11, 2500)
+        for code, k in (("DKR_0002", {}), ("DKR_0003", {}), ("DKR_0004", {}), ("DKR_0005", {}), ("DKR_0006", {"billing_typology": "INCONNUE"})):
+            SiteMonthlyLoad.objects.create(site=self.creer(code, **k), year=2026, month=11, load_w=2000)
+        facture(date(2026, 10, 1), DKR_0001={"load_w": 2000}, DKR_0002={"load_w": 2000, "prorata": D("0.5"), "redevance": 100000},
+                DKR_0003={"load_w": 2000, "configuration": "Indoor", "redevance": 180000}, DKR_0004={"load_w": 2000, "redevance": 0},
+                DKR_0006={"load_w": 2000}, DKR_0099={"load_w": 2000}, DKR_0098={"redevance": 0})
+        _run_financial_evaluation(2026, 11)
+
+    def test_ecart_et_cause_par_site(self):
+        r = FA.ecarts_du_mois(2026, 11)
+        self.assertEqual({l["site_id"]: (l["ecart"], l["cause"]) for l in r["lignes"]}, {
+            "DKR_0001": (D("50000"), "LOAD"), "DKR_0002": (D("0"), "EGAL"), "DKR_0003": (D("20000"), "TYPOLOGIE"), "DKR_0004": (None, "NON_FACTURE"),
+            "DKR_0005": (None, "ABSENT_FACTURE"), "DKR_0006": (None, "SANS_REDEVANCE"), "DKR_0099": (None, "SANS_REDEVANCE")})
+        self.assertEqual((r["sites_compares"], r["sites_en_ecart"], r["redevance_enertrack"], r["redevance_facturee"], r["ecart_plus"], r["ecart_moins"]),
+                         (3, 2, D("650000"), D("580000"), D("70000"), D("0")))
+        self.assertEqual((r["date_facture"], r["loads"]), (date(2026, 10, 1), {"MOIS": 6}))
+        self.assertEqual([l["site_id"] for l in r["lignes"][:2]], ["DKR_0001", "DKR_0003"])        # les plus gros écarts d'abord
+
+    def test_api_liste_et_export(self):
+        url = "/api/financial/ecarts-redevance/"
+        self.assertEqual(self.api.get(url, {"year": 2026, "month": 13}).status_code, 400)
+        self.assertEqual(self.api.get(url, {"year": 2026}).status_code, 400)
+        self.assertEqual(self.api.get(url, {"year": 2026, "month": 11}).json()["sites_en_ecart"], 2)
+        csv = self.api.get(url, {"year": 2026, "month": 11, "export": "csv"}).content.decode("utf-8-sig")
+        self.assertIn("DKR_0001,DKR_0001,DKR,250000.000,200000.000,50000.000,Load différent,A_Ax_GG,OUTDOOR,2500,MOIS,A_Ax_GG,Outdoor,2000", csv)
+        r = self.api.get(url, {"year": 2026, "month": 9}).json()                                     # aucune facture à cette date
+        self.assertEqual((r["date_facture"], r["lignes"]), (None, []))
+        l = {x["site_id"]: x for x in self.api.get("/api/financial/evaluations/", {"year": 2026, "month": 11}).json()["results"]}
+        self.assertEqual([l["DKR_0002"][k] for k in ("redevance_facturee", "ecart_redevance", "ecart_cause", "facture_aktivco")], ["200000.000", "0", "EGAL", "2026-10-01"])
+        self.assertEqual([l["DKR_0005"][k] for k in ("redevance_facturee", "ecart_redevance", "ecart_cause")], [None, None, "ABSENT_FACTURE"])
+        self.assertEqual(APIClient().get(url, {"year": 2026, "month": 11}).status_code, 401)
+
+    def test_facture_la_plus_recente_avant_la_fin_du_mois(self):
+        facture(date(2026, 11, 30), DKR_0001={"load_w": 2500, "redevance": 250000})
+        facture(date(2026, 12, 1), DKR_0001={"load_w": 3000, "redevance": 300000})
+        self.assertEqual(FA.factures_du_mois(2026, 11)["date_facture"], date(2026, 11, 30))
+        self.assertEqual(FA.factures_du_mois(2026, 12)["date_facture"], date(2026, 12, 1))
+        self.assertEqual(FA.factures_du_mois(2026, 10)["date_facture"], date(2026, 10, 1))
+
+
+class Synchronisation(TestCase):
+    def fichier(self, nom, rows, **k):
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Akt Inv. Senegal"
+        for r in rows:
+            ws.append(r)
+        chemin = Path(self.dossier.name) / nom
+        wb.save(chemin)
+        return lot(nom, archive_path=str(chemin), **k)
+
+    def setUp(self):
+        self.dossier = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dossier.cleanup)
+
+    def valeurs(self):
+        return list(RedevanceFacturee.objects.order_by("date_facture").values_list("date_facture", "redevance"))
+
+    def test_lecture_remplacement_et_retrait(self):
+        ligne = ("DKR_0001", "A_Ax_GG", "Outdoor", 2000, 1, 200000, 900)
+        a = self.fichier("a.xlsx", onglet(ligne), summary={"format": "x"})
+        self.fichier("refuse.xlsx", onglet(ligne, jour=datetime(2026, 11, 1)), statut="REJECTED")
+        lot("perdu.xlsx", archive_path="/nulle/part.xlsx", type_="CLOSING")
+        r = {x["fichier"]: x for x in FA.synchroniser()}
+        self.assertEqual((r["a.xlsx"]["sites"], r["perdu.xlsx"]["erreur"], len(r)), (1, "fichier introuvable sur le serveur", 2))
+        self.assertEqual(self.valeurs(), [(date(2026, 10, 1), D("200000"))])
+        a.refresh_from_db()
+        self.assertEqual((a.summary["format"], a.summary[FA.MARQUE]["sites"]), ("x", 1))             # le résumé du Fuel est gardé
+        self.assertEqual([x["fichier"] for x in FA.synchroniser()], ["perdu.xlsx"])                  # déjà lu : pas relu
+        b = self.fichier("b.xlsx", onglet((*ligne[:5], 210000, 900)))
+        FA.synchroniser()
+        self.assertEqual(self.valeurs(), [(date(2026, 10, 1), D("210000"))])                         # même date : le dernier reçu l'emporte
+        b.status = "REJECTED"
+        b.save()
+        FA.synchroniser()
+        self.assertEqual(self.valeurs(), [(date(2026, 10, 1), D("200000"))])                         # fichier retiré : le précédent revient
+
+    def test_fichier_illisible_et_commande(self):
+        chemin = Path(self.dossier.name) / "casse.xlsx"
+        chemin.write_bytes(b"pas un classeur")
+        lot("casse.xlsx", archive_path=str(chemin))
+        self.fichier("a.xlsx", onglet(("DKR_0001", "A_Ax_GG", "Outdoor", 2000, 1, 200000, 900)))
+        out = StringIO()
+        with self.assertLogs("financial.services.facture_aktivco", "ERROR"):
+            call_command("sync_redevances_facturees", "--mois", "2026-09,2026-11", stdout=out)
+        t = out.getvalue()
+        self.assertIn("casse.xlsx : lecture impossible", t)
+        self.assertIn("a.xlsx : facture du 01/10/2026, 1 sites, dont 1 facturés pour le Grid", t)
+        self.assertIn("2026-09 : aucune facture Aktivco", t)
+        self.assertIn("Facturé, sans redevance dans EnerTrack", t)
