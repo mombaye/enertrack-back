@@ -108,12 +108,16 @@ class GeMobilesHorsEsco(Base):
         ticket("VIEUX", "PS_AJ", valide=D(2026, 12, 3), approuve=100, statut="validated")
         ticket("CT", "PS_AJ", "TOTAL_CARD", reel_le=D(2026, 12, 11), reel=60, approuve=60)
         ticket("SEUL", "PS_RT", "PONCTION", reel_le=D(2026, 12, 20), reel=80, approuve=80, typ="PONCTION_RETRAIT")
+        ticket("ZERO", "PS_AJ", "PONCTION", reel_le=D(2026, 12, 22), reel=0, approuve=30, typ="PONCTION")
+        EQ.objects.filter(pk=ticket("NOVE", "PS_AJ", "PONCTION", valide=D(2026, 12, 2), reel_le=D(2026, 11, 29), reel=40, approuve=40, typ="PONCTION").pk).update(raw_status="validated")
         self.parc("PS_AJ", "PS_RT")
         x = {r["site_id"]: r for r in self.conso()["rows"]}
         rv, b = x["PS_AJ"]["ravitaillement"], x["PS_AJ"]["boost"]
         self.assertEqual([rv[k] for k in ("eydon_l", "carte_total_l", "ajout_l", "retrait_l")], [0, 60, 250, 50])
-        self.assertEqual((b["conso"]["conso_boost_l"], b["recu_l"]), (260, 410))
-        self.assertEqual([(t["ref"], t["litres"]) for t in b["tickets_non_comptes"]], [("VIEUX", 100)])
+        self.assertEqual((b["conso"]["conso_boost_l"], b["recu_l"]), (260, 480))
+        self.assertEqual([(t["ref"], t["litres"]) for t in b["tickets_non_comptes"]], [("VIEUX", 100), ("ZERO", 30), ("NOVE", 40)])
+        self.assertEqual([t["motif"] for t in b["tickets_non_comptes"]][1:], ["0 L réalisé dans ENOC (quantité approuvée affichée)", "réalisé le 29/11/2026, hors de la période"])
+        self.assertLessEqual({t for t in b["tickets"]}, {"AJ", "AJ2", "RT", "CT", "VIEUX", "ZERO", "NOVE"})
         self.assertRegex(x["PS_AJ"]["analyse_variation"]["alerte_detail"], r"Non compté : VIEUX, 100 L, validé depuis \d+ jours sans clôture")
         self.assertNotIn("PS_RT", x)              # a seulement donné du carburant : pas un site boosté
 
@@ -167,7 +171,7 @@ class GeMobilesHorsEsco(Base):
         with mock.patch.object(timezone, "localdate", side_effect=lambda *a, **k: AU), mock.patch.object(MU, "carburant_boost", side_effect=perdu), self.assertRaises(SystemExit):
             call_command("verifier_version6", stdout=s)
         self.assertRegex(s.getvalue(), r"\[KO  \] FM1  Les 7 sites cités")
-        self.assertRegex(s.getvalue(), r"\[KO  \] FM1  Chaque ticket reçu dans le mois[^\n]+\n +NDM_1069 : NOV ni compté ni expliqué")
+        self.assertRegex(s.getvalue(), r"\[KO  \] FM1  Chaque ticket reçu dans le mois[^\n]+\n +NDM_1069 : NOV ni compté ni expliqué[^\n]*\n +NDM_1069, NOV : statut done, TRUCK, validé le 2026-12-02, réalisé le 2026-12-02")
 
     def test_base_ge_absente_rien_n_est_suppose(self):
         demarrage("NDM_1069", ck=200, cm=200, sans_cuve=True)

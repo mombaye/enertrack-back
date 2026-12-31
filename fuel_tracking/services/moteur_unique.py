@@ -467,11 +467,16 @@ def carburant_boost(sites: set[str], d1: date, d2: date) -> dict[str, dict]:
     refs = {s: {mo.ref for mo in v["mouvements"]} for s, v in out.items()}
     for s, m, t in CC.tickets_enoc(sites):
         brut = " ".join(str(m["raw_status"] or "").lower().split())
-        q, j = t.realise_l if t.realise_l is not None else t.approuve_l, t.realise_le or t.valide_le
-        if s not in out or t.ref in refs[s] or not q or j is None or not d1 <= j <= d2 or brut not in CC.TICKET_TERMINE | CC.TICKET_VALIDE:
+        q, j = t.realise_l or t.approuve_l, t.realise_le or t.valide_le
+        if (s not in out or t.ref in refs[s] or not q or not any(x and d1 <= x <= d2 for x in (j, t.valide_le))
+                or brut not in CC.TICKET_TERMINE | CC.TICKET_VALIDE):
             continue
         mv, _do, motif = cs.lire_ticket(t, gel, CC.age_max_ticket())
-        if mv is not None:
+        if not d1 <= j <= d2:
+            motif = f"réalisé le {j:%d/%m/%Y}, hors de la période"
+        elif t.realise_l == 0:
+            motif = "0 L réalisé dans ENOC (quantité approuvée affichée)"
+        elif mv is not None:
             motif = "doublon probable d'une livraison clôturée" if t.ref else "ticket sans numéro de demande"
         elif t.statut == "AUTRE":
             motif = CAUSE_LABEL.get(m["non_integration_cause"] or "", motif)

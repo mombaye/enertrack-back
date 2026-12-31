@@ -154,8 +154,10 @@ class Command(BaseCommand):
         self.dire(None if autres else True, "FM1", "Autres sites sans GE ni cuve encore dans la conso ESCO (pas Pure Solar : à trancher)" if autres else
                   "Aucun autre site sans GE ni cuve dans la conso ESCO", " ; ".join(f"{s} : {_l(esco(s))}, stock de clôture {_l(float(dems[s].stock_fige_l or 0))}" for s in autres[:20]))
 
+        fiche = "".join(f"\n             {s}, {t.ref} : statut {q['raw_status']}, {q['type_family']}, validé le {t.valide_le or 'n.d.'}, réalisé le {t.realise_le or 'n.d.'}, "
+                        f"approuvé {t.approuve_l} L, réalisé {t.realise_l} L" for s, q, t in CC.tickets_enoc(set(manque)) if t.ref and f"{t.ref} ni" in manque[s]) if manque else ""
         self.dire(not manque, "FM1", "Chaque ticket reçu dans le mois par un site boosté est compté sur la ligne GE mobiles, ou écarté avec un motif",
-                  " ; ".join(f"{s} : {v}" for s, v in sorted(manque.items())[:15]) if manque else f"{len(boostes)} sites, {_l(sum(boost(s) or 0 for s in boostes))}")
+                  " ; ".join(f"{s} : {v}" for s, v in sorted(manque.items())[:15]) + fiche if manque else f"{len(boostes)} sites, {_l(sum(boost(s) or 0 for s in boostes))}")
         if motifs:
             tous = [f"{s} : {t['ref'] or 'sans numéro'}, {_l(t['litres'])}, {t['motif']}" for s, v in sorted(motifs.items()) for t in v]
             self.dire(None, "FM1", f"Tickets de sites boostés non comptés, avec leur motif : {_l(sum(t['litres'] for v in motifs.values() for t in v))} sur {len(motifs)} site(s)",
