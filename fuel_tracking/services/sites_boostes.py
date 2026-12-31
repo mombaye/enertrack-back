@@ -119,13 +119,15 @@ def pure_solar_sans_ge() -> set[str]:
 
 def carburant_recu(d_from: date, d_to: date, sites: set[str] | None = None) -> dict[str, dict]:
     """site (MAJUSCULES) → carburant reçu sur [d_from 00:00 ; d_to 23:59:59], mêmes règles de comptage que le tableau :
-    livraisons clôturées (date de l'opération), tickets validés non clôturés (règle G, date de validation), ponctions reçues."""
+    livraisons clôturées (date de l'opération), tickets validés non clôturés (règle G, date de validation), ponctions reçues.
+    À partir de décembre 2026, une ponction retrait n'est pas du carburant reçu (demande à part dans ENOC, sur le site d'où part le carburant)."""
     from django.db.models import Q
     from django.utils import timezone
 
     from fuel_tracking.models import FuelEnocQualifiedMovement as EQ
-    from fuel_tracking.services import stock_initial_sources as S
+    from fuel_tracking.services import moteur_unique as MU, stock_initial_sources as S
 
+    sans_retrait = MU.concerne(d_to)
     tz = timezone.get_current_timezone()
     a = timezone.make_aware(datetime.combine(d_from, datetime.min.time()), tz)
     b = timezone.make_aware(datetime.combine(d_to + timedelta(days=1), datetime.min.time()), tz)
@@ -138,11 +140,11 @@ def carburant_recu(d_from: date, d_to: date, sites: set[str] | None = None) -> d
           .exclude(site_id_resolved__isnull=True).exclude(site_id_resolved=""))
     if sites is not None:
         qs = qs.filter(site_id_resolved__in=sorted(sites | {s.lower() for s in sites}))
-    for sid, fam, st, op_at, appr_at, qa, qi, qp, qr, ref in qs.values_list(
+    for sid, fam, st, op_at, appr_at, qa, qi, qp, qr, ref, typ in qs.values_list(
             "site_id_resolved", "type_family", "raw_status", "actual_operation_at", "approved_at", "actual_quantity_l",
-            "integrated_quantity_l", "approved_quantity_l", "requested_quantity_l", "enoc_reference"):
+            "integrated_quantity_l", "approved_quantity_l", "requested_quantity_l", "enoc_reference", "raw_movement_type"):
         st = str(st or "").strip().lower()
-        if st in S.REFUEL_REJECTED:
+        if st in S.REFUEL_REJECTED or (sans_retrait and fam == "PONCTION" and "RETRAIT" in str(typ or "").upper()):
             continue
         ferme = st in S.PONCTION_FAITE
         if ferme:
@@ -252,6 +254,8 @@ def analyse(r: dict) -> dict | None:
     c = conso_boost(r)
     bo["conso"] = c
     l0 = lambda v: f"{round(v):,} L".replace(",", " ")  # noqa: E731
+    nc = bo.get("tickets_non_comptes") or []
+    ecartes = " Non compté : " + " ; ".join(f"{x['ref'] or 'sans numéro'}, {l0(x['litres'])}, {x['motif']}" for x in nc) + "." if nc else ""
     theo_motif = THEO_MOTIF.format(sp=(bo.get("sous_palier") or "site boosté").lower())
     return {"conso_theorique_retenue_l": None, "conso_theorique_motif": theo_motif,
             "variation_l": None, "variation_motif": VAR_MOTIF, "variation_source": None, "variation_formule": None,
@@ -260,7 +264,7 @@ def analyse(r: dict) -> dict | None:
             "seuil_code": None, "alerte": None, "alerte_motif": VAR_MOTIF,
             "alerte_detail": (f"Site sans GE fixe ({bo.get('sous_palier') or 'boosté'}) : conso boost {l0(c['conso_boost_l'])} = carburant entré "
                               f"{l0(c['fuel_entre_l'])} − carburant laissé (non renseigné). Classée « {CLASSEMENT} », hors total de variation "
-                              "et hors des 3 analyses."),
+                              f"et hors des 3 analyses.{ecartes}"),
             "site_booste": True, "conso_boost_l": c["conso_boost_l"]}
 
 

@@ -450,6 +450,56 @@ def _livraisons(v: dict, type_: str | None, d1: date, d2: date) -> list[dict]:
             and m["statut"] != "déclarée en novembre" and not str(m["statut"]).startswith(REGULARISEE)]
 
 
+def carburant_boost(sites: set[str], d1: date, d2: date) -> dict[str, dict]:
+    """Site boosté → {"mouvements": flux comptés, "non_comptes": [{ref, litres, motif}]}, du 1er au dernier jour affiché. Mêmes règles de tickets que
+    les chaînes de stock (31/12/2026) : avant, la ligne GE mobiles gardait la fenêtre d'un ancien bilan et perdait les ponctions sans site d'origine."""
+    from django.utils import timezone
+
+    from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services.enoc_canonical import CAUSE_LABEL
+
+    if not sites:
+        return {}
+    mois = d2.strftime("%Y-%m")
+    gel = CC.gel_de(mois) if CC.L_fige(mois) else max(timezone.localdate(), CC.gel_de(mois))
+    mvts = CC._mouvements(sites, d1, d2, gel)
+    out = {s: {"mouvements": [mo for mo, _pk, _v in mvts.get(s, ()) if mo.nature in (cs.LIVRAISON, cs.RAJOUT, cs.RETRAIT)], "non_comptes": []} for s in sites}
+    refs = {s: {mo.ref for mo in v["mouvements"]} for s, v in out.items()}
+    for s, m, t in CC.tickets_enoc(sites):
+        brut = " ".join(str(m["raw_status"] or "").lower().split())
+        q, j = t.realise_l if t.realise_l is not None else t.approuve_l, t.realise_le or t.valide_le
+        if s not in out or t.ref in refs[s] or not q or j is None or not d1 <= j <= d2 or brut not in CC.TICKET_TERMINE | CC.TICKET_VALIDE:
+            continue
+        mv, _do, motif = cs.lire_ticket(t, gel, CC.age_max_ticket())
+        if mv is not None:
+            motif = "doublon probable d'une livraison clôturée" if t.ref else "ticket sans numéro de demande"
+        elif t.statut == "AUTRE":
+            motif = CAUSE_LABEL.get(m["non_integration_cause"] or "", motif)
+        out[s]["non_comptes"].append({"ref": t.ref or None, "litres": round(abs(float(q)), 3), "motif": motif})
+    return out
+
+
+def poser_boosts(rows: list[dict], d1: date, d2: date) -> None:
+    """Colonnes de ravitaillement et conso boost des sites boostés, sur la période affichée."""
+    from fuel_tracking.services.sites_boostes import analyse
+
+    lus = carburant_boost({str(r.get("site_id") or "").upper() for r in rows}, d1, d2)
+    cartes = _refs_carte({mo.ref for v in lus.values() for mo in v["mouvements"] if mo.nature == cs.LIVRAISON and mo.ref})
+    for r in rows:
+        v = lus[str(r.get("site_id") or "").upper()]
+        som = lambda ok, xs=v["mouvements"]: round(sum(mo.litres for mo in xs if ok(mo)), 3)  # noqa: E731
+        rv, valides = r.setdefault("ravitaillement", {}), [mo for mo in v["mouvements"] if mo.nature == cs.LIVRAISON and not mo.confirmee]
+        for k in ("dont_validees_non_cloturees_l", "nb_validees_non_cloturees", "validees_doublons_ecartees_l", "validees_doublons_refs"):
+            rv.pop(k, None)
+        if valides:
+            rv.update(dont_validees_non_cloturees_l=round(sum(mo.litres for mo in valides), 3), nb_validees_non_cloturees=len(valides))
+        rv.update(carte_total_l=som(lambda mo: mo.nature == cs.LIVRAISON and mo.ref in cartes), source="ENOC", nb_mouvements_enoc=len(v["mouvements"]),
+                  eydon_l=som(lambda mo: mo.nature == cs.LIVRAISON and mo.ref not in cartes), ajout_l=som(lambda mo: mo.nature == cs.RAJOUT),
+                  retrait_l=som(lambda mo: mo.nature == cs.RETRAIT), debut=d1.isoformat(), fin=d2.isoformat())
+        r["boost"]["tickets_non_comptes"] = v["non_comptes"]
+        r["analyse_variation"] = analyse(r)
+
+
 def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
     """Remplace, dans chaque ligne enrichie, les stocks, les flux et la conso théorique par ceux du moteur unique. Renvoie False
     (rien n'est changé) quand la période relève encore de l'ancien calcul (novembre 2026 et avant)."""
@@ -467,6 +517,7 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
 
     vols = CC.vols_declares(d1, d2)["par_site"]        # déclarés, pas encore validés : la liste « à instruire » dit les mêmes litres que le total
     cartes = _refs_carte({m["ref"] for v in r["sites"].values() for m in v.get("mouvements") or [] if m["nature"] == cs.LIVRAISON and m["ref"]})
+    poser_boosts([x for x in rows if x.get("boost")], d1, d2)
     for row in rows:
         if row.get("boost"):
             row.setdefault("stock", {})["action"] = AUCUNE_ACTION       # sans GE fixe : hors du bilan, rien à relever ni à qualifier

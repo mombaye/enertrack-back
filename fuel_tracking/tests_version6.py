@@ -9,7 +9,8 @@ from django.core.cache import cache
 from django.test import override_settings
 from django.utils import timezone
 
-from fuel_tracking.models import BilanTerrain, FuelEnocQualifiedMovement as EQ, FuelImportRow, FuelSiteInventory, LigneFinanceSite as L, RegleCertification as Regle
+from fuel_tracking.models import (BilanTerrain, FuelEnocQualifiedMovement as EQ, FuelImportRow, FuelSiteInventory, FuelStockBalance, LigneFinanceSite as L,
+                                  RegleCertification as Regle)
 from fuel_tracking.services import certification_terrain as CT
 from fuel_tracking.services import chaine_comptable as CC
 from fuel_tracking.services import chaines_stock as cs
@@ -19,6 +20,7 @@ from fuel_tracking.services import demandes_enoc as DE
 from fuel_tracking.services import moteur_unique as MU
 from fuel_tracking.services import reprise_tickets as RT
 from fuel_tracking.services import stock_initial_sources as S
+from fuel_tracking.services.period_utils import day_bounds
 from fuel_tracking.tests_chaine_comptable import demarrage
 from fuel_tracking.tests_corrections_decembre import dt, ticket
 from fuel_tracking.tests_corrections_restantes import D
@@ -39,7 +41,7 @@ class Base(_Base):
 
 class GeMobilesHorsEsco(Base):
     """Réponse du Fuel Manager du 31/12/2026 : la conso d'un Pure Solar boosté est sur la ligne GE mobiles, jamais dans la conso ESCO."""
-    def parc(self):
+    def parc(self, *solaires):
         demarrage("KLD_2742", ck=0, cm=0, sans_cuve=True)
         ticket("LIV", "KLD_2742", reel_le=D(2026, 12, 12), reel=40, approuve=40)
         demarrage("NDM_1069", ce=D(2026, 12, 4), ck=200, cm=200, posterieur=True, sans_cuve=True)      # 230 L du 02/12 : déjà dans la clôture
@@ -47,9 +49,9 @@ class GeMobilesHorsEsco(Base):
         demarrage("GG", ck=300, cm=300, sans_cuve=True)
         demarrage("AVEC", ck=600, cm=600)
         self.rythme.update(NDM_1069=5, GG=5, AVEC=5)
-        self.base_ge("KLD_2742", "NDM_1069", "GG", "AVEC")
+        self.base_ge("KLD_2742", "NDM_1069", "GG", "AVEC", *solaires)
         inv = lambda st, d: {"nom": "X", "declare_ge": False, "inventaire": {"statut_facture_ge": st, "details_typologie_facturee_standard": d, "on_grid": "Off grid"}}  # noqa: E731
-        FuelImportRow.objects.filter(site_id_resolved__in=("KLD_2742", "NDM_1069")).update(raw_payload=inv("Site facturé sans GE", "Pure Solar "))
+        FuelImportRow.objects.filter(site_id_resolved__in=("KLD_2742", "NDM_1069", *solaires)).update(raw_payload=inv("Site facturé sans GE", "Pure Solar "))
         FuelImportRow.objects.filter(site_id_resolved="GG").update(raw_payload=inv("Site facturé sans GE", "Good Grid - Solar"))
         self.mois(au=AU)
         cache.clear()
@@ -76,6 +78,56 @@ class GeMobilesHorsEsco(Base):
         self.assertEqual((esco["valeur"], esco["partiel_l"], esco["sites_nd"]), (None, CC.resume(M)["totaux"]["conso_declaree_l"], 1))
         self.assertEqual(MU.action({"type": "MOIS", "hors_ge": True, "motif": self.ligne("NDM_1069")["phrase"]}, D(2026, 12, 1), D(2026, 12, 31)), MU.AUCUNE_ACTION)
 
+    def bilan_ancien(self, s, debut, fin):
+        """Ancien bilan de stock du mois, encore en base : ses relevés ne sont pas au 1er et au dernier jour du mois."""
+        a, b = day_bounds(D(2026, 12, 1), D(2026, 12, 31))
+        FuelStockBalance.objects.create(site_id=s, observation_start=a, observation_end=b, statut_bilan="PRET_A_CERTIFIER", stock_initial_l=200, stock_final_l=200,
+                                        date_stock_initial=dt(debut), date_stock_final=dt(fin))
+
+    def test_tout_le_carburant_du_mois_est_sur_la_ligne_ge_mobiles(self):
+        """Prod du 31/12/2026 : NDM_1069 avait reçu 430 L et montrait 0 L ; STL_2749 comptait en trop 200 L livrés avant le 1er décembre."""
+        ticket("DEC", "NDM_1069", reel_le=D(2026, 12, 15), reel=200, approuve=200)
+        ticket("AVANT", "KLD_2742", reel_le=D(2026, 11, 28), reel=200, approuve=200)
+        ticket("VEILLE", "SANS_BILAN", reel_le=D(2026, 11, 30), reel=70, approuve=70)          # la veille du 1er : novembre
+        ticket("DERNIER", "SANS_BILAN", reel_le=D(2026, 12, 31), reel=25, approuve=25)         # le dernier jour : décembre
+        self.bilan_ancien("NDM_1069", D(2026, 11, 30), D(2026, 12, 1))
+        self.bilan_ancien("KLD_2742", D(2026, 11, 25), D(2026, 12, 30))
+        self.parc("SANS_BILAN")
+        x = {r["site_id"]: r for r in self.conso()["rows"]}
+        for s, litres in (("NDM_1069", 430), ("KLD_2742", 40), ("SANS_BILAN", 25)):
+            with self.subTest(s):
+                self.assertEqual((x[s]["boost"]["recu_l"], x[s]["boost"]["conso"]["conso_boost_l"], x[s]["analyse_variation"]["conso_boost_l"]), (litres,) * 3)
+                self.assertEqual([x[s]["ravitaillement"][k] for k in ("debut", "fin", "source")], ["2026-12-01", "2026-12-31", "ENOC"])
+                self.assertEqual((x[s]["boost"]["tickets_non_comptes"], x[s]["analyse_variation"]["variation_l"]), ([], None))
+
+    def test_les_ponctions_suivent_la_regle_des_autres_sites(self):
+        """Ajout compté même sans site d'origine reconnu ; retrait déduit de son propre site ; ticket validé trop ancien cité avec son motif."""
+        ticket("AJ", "PS_AJ", "PONCTION", reel_le=D(2026, 12, 10), reel=230, approuve=230, typ="PONCTION")
+        ticket("AJ2", "PS_AJ", "PONCTION", valide=D(2026, 12, 28), approuve=20, statut="validated", typ="PONCTION")
+        ticket("RT", "PS_AJ", "PONCTION", reel_le=D(2026, 12, 20), reel=50, approuve=50, typ="PONCTION_RETRAIT")
+        ticket("VIEUX", "PS_AJ", valide=D(2026, 12, 3), approuve=100, statut="validated")
+        ticket("CT", "PS_AJ", "TOTAL_CARD", reel_le=D(2026, 12, 11), reel=60, approuve=60)
+        ticket("SEUL", "PS_RT", "PONCTION", reel_le=D(2026, 12, 20), reel=80, approuve=80, typ="PONCTION_RETRAIT")
+        self.parc("PS_AJ", "PS_RT")
+        x = {r["site_id"]: r for r in self.conso()["rows"]}
+        rv, b = x["PS_AJ"]["ravitaillement"], x["PS_AJ"]["boost"]
+        self.assertEqual([rv[k] for k in ("eydon_l", "carte_total_l", "ajout_l", "retrait_l")], [0, 60, 250, 50])
+        self.assertEqual((b["conso"]["conso_boost_l"], b["recu_l"]), (260, 410))
+        self.assertEqual([(t["ref"], t["litres"]) for t in b["tickets_non_comptes"]], [("VIEUX", 100)])
+        self.assertRegex(x["PS_AJ"]["analyse_variation"]["alerte_detail"], r"Non compté : VIEUX, 100 L, validé depuis \d+ jours sans clôture")
+        self.assertNotIn("PS_RT", x)              # a seulement donné du carburant : pas un site boosté
+
+    def test_novembre_garde_son_calcul(self):
+        from fuel_tracking.services import sites_boostes as SB
+
+        ticket("SEUL", "PS_RT", "PONCTION", reel_le=D(2026, 11, 20), reel=80, approuve=80, typ="PONCTION_RETRAIT")
+        self.parc("PS_RT")
+        self.assertEqual(SB.carburant_recu(D(2026, 11, 1), D(2026, 11, 30))["PS_RT"]["recu_l"], 80)
+        self.assertNotIn("PS_RT", SB.carburant_recu(D(2026, 12, 1), D(2026, 12, 31)))
+        with mock.patch.object(MU, "carburant_boost") as f:
+            self.assertFalse(MU.appliquer([{"site_id": "PS_RT", "boost": {}}], D(2026, 11, 1), D(2026, 11, 30)))
+        f.assert_not_called()
+
     def test_une_periode_libre_suit_la_meme_regle(self):
         from fuel_tracking.services import periode_chaines as PC
 
@@ -99,8 +151,23 @@ class GeMobilesHorsEsco(Base):
         self.assertIn("KLD_2742 : conso ESCO 0.0 L, GE mobiles 40.0 L", t)
         self.assertRegex(t, r"pas Pure Solar : à trancher\)\n +GG : [\d.]+ L, stock de clôture 300.0 L")
         self.assertIn("déjà comptés dans la clôture précédente : 230.0 L sur 1 site(s)", t)
+        self.assertRegex(t, r"\[OK  \] FM1  Chaque ticket reçu dans le mois par un site boosté est compté[^\n]+\n +2 sites, 270\.0 L")
         self.assertIn("Seuil de certification du mois : max(50 L ; 5 %)", t)
         self.assertEqual(list(L.objects.order_by("site_id").values_list("site_id", "calcule_le", "conso_declaree_l")), avant)
+
+    def test_le_controle_signale_un_ticket_perdu(self):
+        """Le contrôle disait OK alors que NDM_1069 avait 0 L sur la ligne GE mobiles : il ne regardait que la conso ESCO."""
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.parc()
+        s, vrai = StringIO(), MU.carburant_boost
+        perdu = lambda sites, *a: {k: {**v, "mouvements": [] if k == "NDM_1069" else v["mouvements"]} for k, v in vrai(sites, *a).items()}  # noqa: E731
+        with mock.patch.object(timezone, "localdate", side_effect=lambda *a, **k: AU), mock.patch.object(MU, "carburant_boost", side_effect=perdu), self.assertRaises(SystemExit):
+            call_command("verifier_version6", stdout=s)
+        self.assertRegex(s.getvalue(), r"\[KO  \] FM1  Les 7 sites cités")
+        self.assertRegex(s.getvalue(), r"\[KO  \] FM1  Chaque ticket reçu dans le mois[^\n]+\n +NDM_1069 : NOV ni compté ni expliqué")
 
     def test_base_ge_absente_rien_n_est_suppose(self):
         demarrage("NDM_1069", ck=200, cm=200, sans_cuve=True)

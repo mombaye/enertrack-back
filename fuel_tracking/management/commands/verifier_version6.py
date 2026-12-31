@@ -122,17 +122,30 @@ class Command(BaseCommand):
         self.dire(abs(tout - calc - part) <= 0.5, "D5", "Rajouts − retraits : tout le parc = sites calculés + sites non calculables", f"{_l(tout)} = {_l(calc)} + {_l(part)}")
 
     def ge_mobiles(self, mois):
-        """Réponse du Fuel Manager du 31/12/2026 : la conso des Pure Solar boostés est sur la ligne GE mobiles, jamais dans la conso ESCO."""
+        """Réponse du Fuel Manager du 31/12/2026 : la conso des Pure Solar boostés est sur la ligne GE mobiles, jamais dans la conso ESCO.
+        Tout le carburant reçu dans le mois doit y être ; un ticket non compté est cité avec son motif."""
         from fuel_tracking.models import DemarrageChaineStock as Dem
-        from fuel_tracking.services import chaine_comptable as CC
-        from fuel_tracking.services.sites_boostes import carburant_recu, pure_solar_sans_ge
+        from fuel_tracking.services import chaine_comptable as CC, moteur_unique as MU
+        from fuel_tracking.services.sites_boostes import pure_solar_sans_ge
 
         li = {x["site_id"]: x for x in self.ch["lignes"]}
         esco = lambda s: (li.get(s) or {}).get("conso_declaree_l") or 0  # noqa: E731
         boost = lambda s: (((self.r.get(s) or {}).get("boost") or {}).get("conso") or {}).get("conso_boost_l")  # noqa: E731
         kp = ((self.d.get("kpis_closing") or {}).get("kpis") or {}).get("ge_mobiles_l") or {}
-        self.dire(not any(esco(s) for s in D6_SITES), "FM1", "Les 7 sites cités : 0 L dans la conso ESCO, leur conso est sur la ligne GE mobiles",
-                  "\n         ".join(f"{s} : conso ESCO {_l(esco(s))}, GE mobiles {_l(boost(s))}" for s in D6_SITES) + f"\n         ligne « GE mobiles » de tout le parc : {_l(kp.get('valeur'))}")
+        a, m = map(int, mois.split("-"))
+        d1, fin = date(a, m, 1), cs.dernier_jour(a, m)
+        boostes = {s: x["boost"] for s, x in self.r.items() if x.get("boost")}
+        lus, manque, motifs = MU.carburant_boost(set(boostes), d1, fin), {}, {}
+        for s, b in boostes.items():
+            nc = b.get("tickets_non_comptes") or []
+            motifs.update({s: nc} if nc else {})
+            connus = {mo.ref for mo in lus[s]["mouvements"]} | {t["ref"] for t in nc}
+            ecart = (boost(s) or 0) - sum(mo.signe for mo in lus[s]["mouvements"])
+            pb = [f"{r} ni compté ni expliqué" for r in b.get("tickets") or [] if r and r not in connus] + ([f"{_l(ecart)} d'écart avec ses tickets"] if abs(ecart) > 0.5 else [])
+            manque.update({s: ", ".join(pb)} if pb else {})
+        cite = lambda s: "".join(f"\n             non compté : {t['ref'] or 'sans numéro'}, {_l(t['litres'])}, {t['motif']}" for t in motifs.get(s, ()))  # noqa: E731
+        self.dire(not any(esco(s) or s in manque for s in D6_SITES), "FM1", "Les 7 sites cités : 0 L dans la conso ESCO, leur conso est sur la ligne GE mobiles",
+                  "\n         ".join(f"{s} : conso ESCO {_l(esco(s))}, GE mobiles {_l(boost(s))}{cite(s)}" for s in D6_SITES) + f"\n         ligne « GE mobiles » de tout le parc : {_l(kp.get('valeur'))}")
         sol, ge = pure_solar_sans_ge(), CC.sites_base_ge()
         dems = {x.site_id: x for x in Dem.objects.filter(sans_cuve=True) if CC.hors_ge(x, ge)}
         dedans = [s for s in sorted(dems) if s in sol and esco(s)]
@@ -141,22 +154,22 @@ class Command(BaseCommand):
         self.dire(None if autres else True, "FM1", "Autres sites sans GE ni cuve encore dans la conso ESCO (pas Pure Solar : à trancher)" if autres else
                   "Aucun autre site sans GE ni cuve dans la conso ESCO", " ; ".join(f"{s} : {_l(esco(s))}, stock de clôture {_l(float(dems[s].stock_fige_l or 0))}" for s in autres[:20]))
 
-        # Mesure seule, à trancher par le Fuel Manager : livraison du 1er à la date du relevé de clôture, déjà dans la clôture de novembre
-        a, m = map(int, mois.split("-"))
-        d1, fin = date(a, m, 1), cs.dernier_jour(a, m)
-        double = {}
-        for x in Dem.objects.filter(releve_posterieur=True, date_releve__range=(d1, fin)):
-            r = self.r.get(x.site_id) or {}
-            deb = (r.get("ravitaillement") or {}).get("debut")
-            if r.get("boost") and deb and deb < d1.isoformat():      # fenêtre du mois entier ; sinon elle part déjà du relevé
-                double.setdefault(x.date_releve, set()).add(x.site_id)
-        deux = {s: v["recu_l"] for ce, sites in double.items() for s, v in carburant_recu(d1, ce, sites).items()}
+        self.dire(not manque, "FM1", "Chaque ticket reçu dans le mois par un site boosté est compté sur la ligne GE mobiles, ou écarté avec un motif",
+                  " ; ".join(f"{s} : {v}" for s, v in sorted(manque.items())[:15]) if manque else f"{len(boostes)} sites, {_l(sum(boost(s) or 0 for s in boostes))}")
+        if motifs:
+            tous = [f"{s} : {t['ref'] or 'sans numéro'}, {_l(t['litres'])}, {t['motif']}" for s, v in sorted(motifs.items()) for t in v]
+            self.dire(None, "FM1", f"Tickets de sites boostés non comptés, avec leur motif : {_l(sum(t['litres'] for v in motifs.values() for t in v))} sur {len(motifs)} site(s)",
+                      "\n         ".join(tous[:25] + ([f"et {len(tous) - 25} autre(s)"] if len(tous) > 25 else [])))
+        negatifs = {s: boost(s) for s in boostes if (boost(s) or 0) < -0.5}
+        if negatifs:
+            self.dire(None, "FM1", "Conso boost négative : plus de carburant retiré que reçu dans le mois", " ; ".join(f"{s} : {_l(v)}" for s, v in sorted(negatifs.items())))
+
+        # Mesure seule, à trancher par le Fuel Manager : tickets du 1er à la date du relevé de clôture, déjà dans la clôture de novembre
+        ce = {x.site_id: x.date_releve for x in Dem.objects.filter(releve_posterieur=True, date_releve__range=(d1, fin), site_id__in=list(boostes))}
+        deux = {s: sum(mo.signe for mo in lus[s]["mouvements"] if mo.jour <= j) for s, j in ce.items()}
+        deux = {s: v for s, v in deux.items() if abs(v) > 0.5}
         self.dire(None, "FM1", f"Ligne GE mobiles, litres déjà comptés dans la clôture précédente : {_l(sum(deux.values()))} sur {len(deux)} site(s)",
                   " ; ".join(f"{s} : {_l(v)}" for s, v in sorted(deux.items(), key=lambda y: -y[1])[:15]))
-        part = {s: (x["boost"].get("recu_l") or 0) - (boost(s) or 0) for s, x in self.r.items() if x.get("boost")}
-        ecarts = {s: v for s, v in part.items() if abs(v) > 0.5}
-        self.dire(None, "FM1", f"Ligne GE mobiles, carburant reçu dans le mois mais pas dans la conso boost : {_l(sum(ecarts.values()))} sur {len(ecarts)} site(s)",
-                  " ; ".join(f"{s} : {_l(v)}" for s, v in sorted(ecarts.items(), key=lambda y: -abs(y[1]))[:15]))
 
     def regle_du_mois(self, mois):
         from fuel_tracking.services import regle_certification as RC
