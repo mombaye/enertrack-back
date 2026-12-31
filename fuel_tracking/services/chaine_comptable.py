@@ -680,8 +680,7 @@ def theorique_hcph(fenetres: dict[str, tuple[date, date]]) -> dict[str, dict]:
         return {}
     with MU.sans_moteur():
         S.enrich(rows, fetch=False)
-    src = {k: x for k, _, x in S.TM_SOURCES}
-    vus = {src[k]: f"{k}_jours" for k in ("tm_dg_on", "tm_rectifier", "tm_index_fms", "tm_controleur")}      # relevé de terrain : période entière
+    vus = {k: f"{k}_jours" for k in ("tm_dg_on", "tm_rectifier", "tm_index_fms", "tm_controleur")}      # relevé de terrain : période entière
     out = {}
     for r in rows:
         s, e = str(r["site_id"]).upper(), r.get("estimation_theorique") or {}
@@ -689,7 +688,7 @@ def theorique_hcph(fenetres: dict[str, tuple[date, date]]) -> dict[str, dict]:
         n = (fin - deb).days + 1
         v, h, terrain = e.get("conso_theorique_l"), e.get("tm_retenu_h"), e.get("tm_terrain_h")
         out[s] = {"litres": None if v is None else float(v), "heures": h, "source": e.get("tm_source"), "cph_l_h": e.get("cph_l_h"),
-                  "jours": n, "jours_vus": min(e.get(vus.get(e.get("tm_source"), "")) or n, n), "du": deb.isoformat(), "au": fin.isoformat(),
+                  "jours": n, "jours_vus": min(e.get(vus.get(S.cle_source(e.get("tm_source")), "")) or n, n), "du": deb.isoformat(), "au": fin.isoformat(),
                   "motif": None if v is not None else (e.get("conso_theorique_motif") or ("temps de marche n.d." if h is None else "CPH n.d.")),
                   "reserve": e.get("tm_retenu_reserve_motif") if e.get("tm_retenu_reserve") else None, "alerte": e.get("tm_alerte_plafond"),
                   "arret_confirme": v == 0 and terrain is not None and terrain < MARCHE_MIN_H}      # le compteur lu sur site n'a pas avancé
@@ -918,6 +917,22 @@ def hors_ge(dem, base_ge: set[str]) -> bool:
     return bool(dem.sans_cuve) and dem.site_id not in base_ge
 
 
+MOTIF_GE_MOBILE = "Pure Solar sans GE ni cuve : carburant de GE mobile, hors conso ESCO"
+
+
+def motif_ecarte(dem, base_ge: set[str], solaires: set[str], recu: float) -> str | None:
+    """Pourquoi un site sans GE ni cuve sort de la conso ESCO ; None : il y reste. Livré dans la période : A7. Pas livré, mais avec un stock dans la
+    clôture (NDM_1069 : 200 L) : son stock partait en conso ESCO par projection. Réponse du Fuel Manager du 31/12/2026 : la conso d'un Pure Solar
+    boosté est sur la ligne GE mobiles, jamais dans la conso ESCO. `solaires` : `sites_boostes.pure_solar_sans_ge`."""
+    if not hors_ge(dem, base_ge):
+        return None
+    if recu > 0:
+        return f"{MOTIF_HORS_GE} : {cs._fmt(recu)} reçus"
+    if dem.site_id in solaires and not sans_cuve(dem):
+        return f"{MOTIF_GE_MOBILE} ; stock de {cs._fmt(float(dem.stock_fige_l or 0))} dans la clôture, compté à part"
+    return None
+
+
 def marquer_declarees(mo: cs.Mouvement, dem, jdem: date) -> cs.Mouvement:
     """§ 4.7, P1-12, C4 : entrée ou ponction du 1er du mois suivant à CE. Le stock de clôture (CM) est lu à CE, donc après elle :
     elle est déjà dans la clôture de démarrage et ne compte pas une seconde fois."""
@@ -1002,7 +1017,9 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
     d0 = min([d.date_releve for d in dems.values()] + [x[0].debut.jour for x in hist.values() if x] or [j0])
     d0 = max(min(d0, j0), j - timedelta(days=360))   # calcul d'un seul site relevé après le 1er : ses flux depuis le 1er comptent aussi
     d1 = min(j + timedelta(days=cs.FENETRE_APRES_J), au)
-    base_ge = sites_base_ge()
+    from fuel_tracking.services.sites_boostes import pure_solar_sans_ge
+
+    base_ge, solaires = sites_base_ge(), pure_solar_sans_ge()
     actifs = {s for s, d in dems.items() if not sans_cuve(d) or s in base_ge}
     entier = persister and site_ids is None        # calcul du parc entier ; une décision sur un site n'attend pas ENOC
     non_lues: set[str] = set()
@@ -1086,7 +1103,7 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
         livre = ctx.recu(j0, j)
         # A7 : site « sans GE et sans cuve » livré ; calculé seulement si la Base GE en vigueur confirme un GE
         ctx.sans_cuve = sans_cuve(dem) and not (livre > 0 and sid in base_ge)
-        ecarte = livre > 0 and hors_ge(dem, base_ge)
+        ecarte = motif_ecarte(dem, base_ge, solaires, livre)
         depart = borne_depart(dem)
         bilans = [] if ecarte else chaine(sid, ctx, depart)
         cs.etat_theorique(bilans, ctx, j0, fin_th)         # bilan encore ouvert : sa théorique est demandée aussi, pour l'audit
@@ -1113,9 +1130,9 @@ def calculer_mois(mois: str, site_ids=None, au: date | None = None, persister: b
                                      () if ctx.sans_cuve else cs.regul_livraisons(ctx, gelees.get(sid, ()), comptees.get(sid, {})),
                                      donnees.get(sid, ()))
         if ecarte:
-            ligne = cs.ecarter(ligne, f"{MOTIF_HORS_GE} : {cs._fmt(livre)} reçus, non certifié, hors conso déclarée tant que la Base GE "
-                                      "ne confirme pas un GE ou une cuve")
-        ligne["terrain"] = ({"initial": cs.bloc_vide(MOTIF_HORS_GE), "final": cs.bloc_vide(MOTIF_HORS_GE), "tickets_refuses": {"motif_nd": MOTIF_HORS_GE}}
+            ligne = cs.ecarter(ligne, f"{ecarte}, non certifié, hors conso déclarée tant que la Base GE ne confirme pas un GE ou une cuve")
+        motif_t = MOTIF_GE_MOBILE if ecarte and livre <= 0 else MOTIF_HORS_GE
+        ligne["terrain"] = ({"initial": cs.bloc_vide(motif_t), "final": cs.bloc_vide(motif_t), "tickets_refuses": {"motif_nd": motif_t}}
                             if ecarte or ctx.sans_cuve else cs.vue_terrain(a, m, bilans, depart, donnees.get(sid, ()), caps.get(sid), au))
         ligne["certification"] = cs.vue_certification(a, m, bilans, ligne, au) if sf_prec is not None else {"statut": None}
         ligne.update(site_id=sid, site_name=dem.site_name, region=dem.region, pertes_ids=ids_pertes_mois)
@@ -1388,7 +1405,7 @@ def mouvements_du_mois(x: dict) -> list[dict]:
 def synthese_hors_ge(lignes: list[dict]) -> dict:
     """A7 : carburant livré sur des sites sans GE ni cuve, un seul chiffre sur tous les écrans. `litres_avec_stock` : part déjà comprise dans les
     livraisons du mois (sites qui portent un stock, non calculables)."""
-    ls = [x for x in lignes if x.get("hors_ge")]
+    ls = [x for x in lignes if litres_hors_ge(x) > 0]      # un site mis à part sans livraison n'est pas un site livré
     a_stock = [x for x in ls if x.get("statut_stock") != cs.PAS_DE_BILAN]
     return {"sites": len(ls), "litres": round(sum(litres_hors_ge(x) for x in ls), 1), "avec_stock": len(a_stock),
             "litres_avec_stock": round(sum(litres_hors_ge(x) for x in a_stock), 1)}
@@ -1405,6 +1422,7 @@ def livraisons_hors_ge(mois: list[str], site_ids: set[str] | None = None) -> dic
     qs = L.objects.filter(mois__in=mois, detail__hors_ge=True)
     ls = [_ligne_db(o) for o in (qs if site_ids is None else qs.filter(site_id__in=site_ids))]
     r = synthese_hors_ge(ls)
+    ls = [x for x in ls if litres_hors_ge(x) > 0]
     return {**r, "sites": len({x["site_id"] for x in ls}), "avec_stock": len({x["site_id"] for x in ls if x.get("statut_stock") != cs.PAS_DE_BILAN})}
 
 

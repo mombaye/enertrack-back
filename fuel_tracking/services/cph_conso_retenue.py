@@ -41,7 +41,7 @@ def _heures_ramenees(e: dict, det: dict, heures, jours_periode: int | None) -> t
         return None, None, jours_periode
     vus = det.get("jours_vus")
     if vus is None:
-        cle = next((k for k, _, lib in S.TM_SOURCES if lib == e.get("tm_source")), None)
+        cle = S.cle_source(e.get("tm_source"))
         if cle is None:
             return None, None, jours_periode
         vus = e.get(f"{cle}_jours") or jours_periode          # relevé de terrain : période entière

@@ -37,6 +37,78 @@ class Base(_Base):
         return CC._ligne_db(L.objects.get(mois=M, site_id=s))
 
 
+class GeMobilesHorsEsco(Base):
+    """Réponse du Fuel Manager du 31/12/2026 : la conso d'un Pure Solar boosté est sur la ligne GE mobiles, jamais dans la conso ESCO."""
+    def parc(self):
+        demarrage("KLD_2742", ck=0, cm=0, sans_cuve=True)
+        ticket("LIV", "KLD_2742", reel_le=D(2026, 12, 12), reel=40, approuve=40)
+        demarrage("NDM_1069", ce=D(2026, 12, 4), ck=200, cm=200, posterieur=True, sans_cuve=True)      # 230 L du 02/12 : déjà dans la clôture
+        ticket("NOV", "NDM_1069", reel_le=D(2026, 12, 2), reel=230, approuve=230)
+        demarrage("GG", ck=300, cm=300, sans_cuve=True)
+        demarrage("AVEC", ck=600, cm=600)
+        self.rythme.update(NDM_1069=5, GG=5, AVEC=5)
+        self.base_ge("KLD_2742", "NDM_1069", "GG", "AVEC")
+        inv = lambda st, d: {"nom": "X", "declare_ge": False, "inventaire": {"statut_facture_ge": st, "details_typologie_facturee_standard": d, "on_grid": "Off grid"}}  # noqa: E731
+        FuelImportRow.objects.filter(site_id_resolved__in=("KLD_2742", "NDM_1069")).update(raw_payload=inv("Site facturé sans GE", "Pure Solar "))
+        FuelImportRow.objects.filter(site_id_resolved="GG").update(raw_payload=inv("Site facturé sans GE", "Good Grid - Solar"))
+        self.mois(au=AU)
+        cache.clear()
+
+    def test_le_stock_de_cloture_d_un_pure_solar_ne_part_pas_en_conso_esco(self):
+        self.parc()
+        n, r = self.ligne("NDM_1069"), CC.resume(M)
+        self.assertEqual((n["conso_declaree_l"], n["statut_stock"], n["hors_ge"], n["stock_debut_l"]), (None, cs.NON_CALCULABLE, True, 200))
+        self.assertIn("Pure Solar sans GE ni cuve : carburant de GE mobile, hors conso ESCO ; stock de 200 L", n["phrase"])
+        self.assertNotIn("livraison sur un site", n["phrase"])
+        self.assertEqual(r["totaux"]["conso_declaree_l"], self.ligne("AVEC")["conso_declaree_l"] + self.ligne("GG")["conso_declaree_l"])
+        self.assertGreater(self.ligne("GG")["conso_declaree_l"], 0)                                 # pas Pure Solar : règle inchangée
+        self.assertEqual((r["non_calculables"]["sites"], r["non_calculables"]["stock_debut_l"]), (1, 200))      # les 200 L restent visibles, à part
+        self.assertEqual(r["sites_hors_ge"], {"sites": 1, "litres": 40, "avec_stock": 0, "litres_avec_stock": 0})      # KLD_2742 seul a été livré
+        self.assertFalse(r["bloquant"])
+
+    def test_l_ecran_la_met_sur_la_ligne_ge_mobiles(self):
+        self.parc()
+        d = self.conso()
+        x, k = {r["site_id"]: r for r in d["rows"]}, d["kpis_closing"]["kpis"]
+        self.assertEqual((x["KLD_2742"]["boost"]["conso"]["conso_boost_l"], x["KLD_2742"]["boost"]["sous_palier"]), (40, "Pure Solar boosté"))
+        self.assertEqual(k["ge_mobiles_l"]["valeur"], sum(r["boost"]["conso"]["conso_boost_l"] for r in d["rows"] if r.get("boost")))
+        esco = k["estimation_conso_mois_l"]      # total n.d. tant qu'un site est non calculable (P1-11), somme partielle sans NDM_1069
+        self.assertEqual((esco["valeur"], esco["partiel_l"], esco["sites_nd"]), (None, CC.resume(M)["totaux"]["conso_declaree_l"], 1))
+        self.assertEqual(MU.action({"type": "MOIS", "hors_ge": True, "motif": self.ligne("NDM_1069")["phrase"]}, D(2026, 12, 1), D(2026, 12, 31)), MU.AUCUNE_ACTION)
+
+    def test_une_periode_libre_suit_la_meme_regle(self):
+        from fuel_tracking.services import periode_chaines as PC
+
+        self.parc()
+        with mock.patch.object(timezone, "localdate", return_value=AU):
+            x = {s["site_id"]: s for s in PC.analyse(D(2026, 12, 5), D(2026, 12, 20))["lignes"]}
+        self.assertIn("GE mobile", x["NDM_1069"]["motif"])
+        self.assertIsNone(x["NDM_1069"].get("conso_l"))
+
+    def test_la_commande_de_controle_donne_les_chiffres(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.parc()
+        avant, s = list(L.objects.order_by("site_id").values_list("site_id", "calcule_le", "conso_declaree_l")), StringIO()
+        with mock.patch.object(timezone, "localdate", side_effect=lambda *a, **k: AU), self.assertRaises(SystemExit):      # D9 : aucun ticket du 30/12 ici
+            call_command("verifier_version6", stdout=s)
+        t = s.getvalue()
+        self.assertEqual([x[:12] for x in t.splitlines() if x.startswith("[KO")], ["[KO  ] D9   "], t)
+        self.assertIn("KLD_2742 : conso ESCO 0.0 L, GE mobiles 40.0 L", t)
+        self.assertRegex(t, r"pas Pure Solar : à trancher\)\n +GG : [\d.]+ L, stock de clôture 300.0 L")
+        self.assertIn("déjà comptés dans la clôture précédente : 230.0 L sur 1 site(s)", t)
+        self.assertIn("Seuil de certification du mois : max(50 L ; 5 %)", t)
+        self.assertEqual(list(L.objects.order_by("site_id").values_list("site_id", "calcule_le", "conso_declaree_l")), avant)
+
+    def test_base_ge_absente_rien_n_est_suppose(self):
+        demarrage("NDM_1069", ck=200, cm=200, sans_cuve=True)
+        self.rythme["NDM_1069"] = 5
+        self.mois(au=AU)
+        self.assertGreater(self.ligne("NDM_1069")["conso_declaree_l"], 0)      # aucun fichier ne dit « Pure Solar »
+
+
 class D9Tickets(Base):
     def depart(self, *sites, **k):
         for s in sites:
@@ -280,7 +352,7 @@ class D6RedresseurSurSecteur(_Heures):
         FuelImportRow.objects.filter(site_id_resolved="SECTEUR").update(raw_payload={"type_ge": "X", "declare_ge": True, "inventaire": {"on_grid": "On grid"}})
         self.mois(au=AU)
         x = {s: r["estimation_theorique"] for s, r in self.lignes().items()}
-        self.assertEqual(x["HORS"]["tm_retenu_h"], 28 * 22)
+        self.assertEqual((x["HORS"]["tm_retenu_h"], x["HORS"]["tm_source"]), (28 * 22, "temps redresseur (repli, site sans secteur)"))
         for s in ("SECTEUR", "SF_SECTEUR"):
             self.assertEqual((x[s]["tm_retenu_h"], x[s]["conso_theorique_l"], x[s]["tm_rectifier_h"]), (None, None, 28 * 22), s)
             self.assertIn("site avec secteur", x[s]["tm_rectifier_ecart_motif"], s)
@@ -313,6 +385,32 @@ class D11Simulation(Ecarts):
         self.assertTrue(r["moteur"]["certifie"])                                                           # 50 + 10 % × 580 = 108 L
         self.assertAlmostEqual(r["analyse_variation"]["seuil_certification_l"], 108, places=1)
         self.assertEqual(self.ligne("E79")["regle"]["version"], "ADDITIF")
+
+    def test_activation_pour_janvier_datee_et_signee(self):
+        """Réponse du Fuel Manager du 31/12/2026 : décembre reste à max(50 L ; 5 %), « 50 L + 10 % » à partir de janvier."""
+        from django.contrib.auth import get_user_model
+
+        from fuel_tracking.services import regle_certification as RC
+        from fuel_tracking.services.sources_fuel import regles_en_vigueur
+
+        self.assertIsNone(RC.suivante(D(2026, 12, 31)))
+        self.client.force_login(get_user_model().objects.create_superuser(username="saisie", email="s@example.com", password="x"))
+        url = "/admin/fuel_tracking/reglecertification/add/"
+        saisie = {"version": "R2-2027-01", "seuil_fixe_l": 50, "seuil_pct": 10, "seuil_additif": "on", "garde_fou_actif": "on", "garde_fou_theo_max_l": 100, "ratio_min": 0.5,
+                  "ratio_max": 1.5, "seuil_m1_l": 200, "seuil_target_l": 200, "en_vigueur_du": "2027-01-01", "auteur": "Fuel Manager"}
+        for manque in ("auteur", "en_vigueur_du"):                                     # la date et la personne sont obligatoires
+            self.assertEqual(self.client.post(url, {**saisie, manque: ""}).status_code, 200)
+        self.assertFalse(Regle.objects.filter(version="R2-2027-01").exists())
+        t = self.client.post(url, saisie, follow=True).content.decode()
+        self.assertIn("Règle 50 L + 10 %, décidée par Fuel Manager : appliquée aux mois à partir du 01/01/2027. Le mois d&#x27;avant garde max(50 L ; 5 %)", t)
+        self.assertEqual(Regle.objects.get(version="R2-2027-01").created_by, "saisie")
+        self.assertEqual((RC.formule_seuil(RC.regle_du_mois(2026, 12)), RC.formule_seuil(RC.regle_du_mois(2027, 1))), ("max(50 L ; 5 %)", "50 L + 10 %"))
+        self.assertEqual(RC.suivante(D(2026, 12, 31)), {"version": "R2-2027-01", "du": "2027-01-01", "formule": "50 L + 10 %", "auteur": "Fuel Manager"})
+        self.assertFalse(self.mesurer(E79=-79)["E79"]["moteur"]["certifie"])               # décembre : 79 L d'écart, toujours hors seuil
+        with mock.patch.object(timezone, "localdate", return_value=D(2026, 12, 31)):
+            r = regles_en_vigueur()
+        self.assertEqual((r["seuil_formule"], r["regle_suivante"]["du"]), ("max(50 L ; 5 %)", "2027-01-01"))
+        self.assertIn("Steve", r["regle_auteur"])
 
     def test_l_option_additive_est_prete_mais_pas_activee(self):
         self.mesurer(E79=-79)
@@ -364,7 +462,7 @@ class CommandeDeControle(Ecarts):
             call_command("verifier_version6", stdout=s)
         t = s.getvalue()
         self.assertNotIn("[KO", t, t)
-        self.assertEqual({r for r in ("D1", "D2", "D3", "D4", "D5", "D6", "D8", "D9", "D11") if f"] {r} " not in t}, set(), t)
+        self.assertEqual({r for r in ("D1", "D2", "D3", "D4", "D5", "D6", "D8", "D9", "D11", "FM1", "FM2") if f"] {r} " not in t}, set(), t)
         self.assertIn("Tickets du 30/12 repris : 1 sur 7", t)
         self.assertIn("TMB_0578 : écart 6.9 L", t)
         self.assertEqual(list(L.objects.order_by("site_id").values_list("site_id", "calcule_le", "conso_declaree_l")), avant)

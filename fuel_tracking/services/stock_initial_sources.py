@@ -3889,6 +3889,13 @@ TM_SOURCES = (("tm_index_fms", "Index Compteur FMS", "FMS"),
               ("tm_terrain", "relevé de terrain", "relevé de terrain"),
               ("tm_dg_on", "Alarme day_dg_on FMS", "Alarme day_dg_on FMS"),
               ("tm_rectifier", "Alarme day_rectifier_on FMS", "Alarme day_rectifier_on FMS"))
+# Réponse du Fuel Manager du 31/12/2026 : repli accepté sur un site sans secteur, et dit comme tel (décembre 2026 et après)
+SRC_REPLI_REDRESSEUR = "temps redresseur (repli, site sans secteur)"
+
+
+def cle_source(libelle: str | None) -> str | None:
+    """Clé `tm_…` de la source de temps de marche affichée ; None si le libellé n'en est pas une."""
+    return "tm_rectifier" if libelle == SRC_REPLI_REDRESSEUR else next((k for k, _, x in TM_SOURCES if x == libelle), None)
 
 
 def _kwh_ge(e: dict) -> float | None:
@@ -4044,6 +4051,8 @@ def retained_runtime(e: dict) -> dict:
     out["tm_retenu_h"], out["tm_source"] = keep[0] if keep else (None, None)
     if v5:
         out.update(_temps_v5(e, out, vis, bad, jours, redresseur, bool(keep)))
+        if cle_source(out["tm_source"]) == "tm_rectifier":
+            out["tm_source"] = SRC_REPLI_REDRESSEUR
     flagged = [label for k, label, _, _ in cands if bad.get(k)]
     out["tm_compteur_a_verifier"] = bool(flagged)
     out["tm_compteur_motif"] = (None if not flagged else

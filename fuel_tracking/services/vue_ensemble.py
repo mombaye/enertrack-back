@@ -163,10 +163,11 @@ def vue_ensemble(rows: list[dict], synth: dict, analyse: dict, d_from: date, d_t
         ncf = [r for r in ge if mu_(r).get("mesurable") and mu_(r).get("non_certifiable")]     # A2
         mes = [r for r in ge if mu_(r).get("mesurable") and not mu_(r).get("non_certifiable")]
         dans = sum(1 for r in mes if av(r).get("dans_seuil"))      # D1 : le verdict de la règle, jamais recalculé ici
-        rg_u = formule_seuil(MU.regle_affichee(ge, d_to))
+        rg_u, rg_m = formule_seuil(MU.regle_affichee(ge, d_to)), regle(d_to.replace(day=1))      # D11 : la règle du 1er vaut tout le mois
         certification.update(
             type=mu, motifs_nd=[{"motif": k, "sites": x} for k, x in sorted(mots.items(), key=lambda x: -x[1])],
             regle=f"|écart| ≤ {rg_u}, entre deux relevés réels (§ 15.3)", regle_version="v1.2.1", ancien_statut=None,
+            regle_auteur=rg_m.get("auteur"), regle_du=rg_m.get("en_vigueur_du"),
             analyse={"mesurables": len(mes), "dans_seuil": dans, "hors_seuil": len(mes) - dans, "non_certifiables": len(ncf),
                      "non_mesurables": sum(1 for r in ge if (r.get("moteur") or {}).get("conso_estimee")), "non_calculables": sum(mots.values())})
         if mu == "ANALYSE":

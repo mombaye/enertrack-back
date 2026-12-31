@@ -14,6 +14,7 @@ from datetime import date, timedelta
 
 from fuel_tracking.services import chaines_stock as cs
 from fuel_tracking.services import regle_certification as RC
+from fuel_tracking.services.sites_boostes import pure_solar_sans_ge
 
 MOIS, MOIS_MULTIPLES, ANALYSE = "MOIS", "MOIS_MULTIPLES", "ANALYSE"
 CERTIFIE_REPORTE, ESTIME = "CERTIFIE_REPORTE", "ESTIME"
@@ -340,7 +341,7 @@ def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) 
     th = CC._th(actifs, min(t0, d1.replace(day=1)), min(hi, au - timedelta(days=1)))
     cph = CC.cph_mois_sites(th, actifs, min(t0, d1), hi, au)
     caps, taux_prec = CC._capacites(actifs), CC.taux_mois_precedent(CC._mois(d2.year, d2.month), actifs)
-    base_ge = CC.sites_base_ge()
+    base_ge, solaires = CC.sites_base_ge(), pure_solar_sans_ge()
     theos = _theoriques(d1, d2, departs, au)
     out, regle = {}, RC.lecteur()
     for sid in actifs:
@@ -353,8 +354,9 @@ def analyser(d1: date, d2: date, departs: dict, dems: dict, bt: dict, au: date) 
             mv.append(CC.marquer_declarees(m, dems[sid], jdem))
         ctx = cs.Contexte(mouvements=mv, th=th.get(sid), capacite_l=caps.get(sid), cph_mois=cph.get(sid, {}), taux_prec=taux_prec.get(sid), regle=regle)
         recu = ctx.recu(max(d1, departs[sid].jour), d2)
-        if recu > 0 and CC.hors_ge(dems[sid], base_ge):     # A7
-            out[sid] = {"statut": cs.NON_CALCULABLE, "motif": f"{CC.MOTIF_HORS_GE} : {cs._fmt(recu)} reçus, hors conso", "hors_ge": True,
+        ecarte = CC.motif_ecarte(dems[sid], base_ge, solaires, recu)     # A7, et Pure Solar avec un stock de clôture
+        if ecarte:
+            out[sid] = {"statut": cs.NON_CALCULABLE, "motif": f"{ecarte}, hors conso", "hors_ge": True,
                         "mouvements": CC.detail_mouvements(mv, d1, d2)}
             continue
         bil = [CC._bilan_engine(b) for b in bt.get(sid, [])]

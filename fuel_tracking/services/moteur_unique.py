@@ -526,6 +526,7 @@ def action(mu: dict, d1: date, d2: date) -> str:
     from django.utils import timezone
 
     from fuel_tracking.services import certification_terrain as CT
+    from fuel_tracking.services import chaine_comptable as CC
 
     L_ = lambda x: cs._fmt(round(abs(x)))  # noqa: E731
     mois, cert, motif = mu.get("type") in ("MOIS", "MOIS_MULTIPLES"), mu.get("certification"), str(mu.get("motif") or "motif non précisé").rstrip(".")
@@ -537,6 +538,8 @@ def action(mu: dict, d1: date, d2: date) -> str:
     if mu.get("mois_bloque"):
         return f"En attente : {motif}"
     if mu.get("conso_l") is None:
+        if motif.startswith(CC.MOTIF_GE_MOBILE):
+            return AUCUNE_ACTION
         return f"Livraison à vérifier : {motif}" if mu.get("hors_ge") else f"Donnée manquante : {motif}"
     if mu.get("livraison_non_confirmee"):
         return _livraison_a_confirmer(mu, d1, d2)

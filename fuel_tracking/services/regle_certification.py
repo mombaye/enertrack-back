@@ -78,6 +78,19 @@ def regle_du_mois(annee: int, mois: int) -> dict:
     return regle(date(annee, mois, 1))
 
 
+def suivante(jour: date) -> dict | None:
+    """Règle déjà enregistrée pour un mois à venir : date d'effet, seuil et personne qui l'a décidée ; None s'il n'y en a pas."""
+    du = min((d for x in _versions() if (d := premier_mois(x["en_vigueur_du"])) > jour), default=None)
+    r = regle(du) if du else None
+    return r and {"version": r["version"], "du": du.isoformat(), "formule": formule_seuil(r), "auteur": r["auteur"]}
+
+
+def premier_mois(du: date | str) -> date:
+    """1er jour du premier mois où une règle datée du `du` s'applique (D11 : en cours de mois, elle vaut à partir du mois suivant)."""
+    d = du if isinstance(du, date) else date.fromisoformat(du[:10])
+    return d if d.day == 1 else date(d.year + d.month // 12, d.month % 12 + 1, 1)
+
+
 def lecteur():
     """`regle_du_mois` lue une fois par mois, pour un calcul de tout le parc."""
     lues: dict = {}

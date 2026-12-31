@@ -110,6 +110,13 @@ def base_ge_sites() -> tuple[dict, str | None]:
     return out, b.file_name
 
 
+def pure_solar_sans_ge() -> set[str]:
+    """Sites Pure Solar facturés sans GE, sans GE déclaré dans la Base GE en vigueur : alimentés par GE mobile. Vide si la règle est désactivée."""
+    if not actif():
+        return set()
+    return {k for k, v in base_ge_sites()[0].items() if sous_palier(palier(v["statut"]), v["details"], v["ge"], True) == SP_PS}
+
+
 def carburant_recu(d_from: date, d_to: date, sites: set[str] | None = None) -> dict[str, dict]:
     """site (MAJUSCULES) → carburant reçu sur [d_from 00:00 ; d_to 23:59:59], mêmes règles de comptage que le tableau :
     livraisons clôturées (date de l'opération), tickets validés non clôturés (règle G, date de validation), ponctions reçues."""

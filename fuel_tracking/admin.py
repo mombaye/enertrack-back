@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from django.contrib import admin
 
 from fuel_tracking.models import (
@@ -54,6 +56,16 @@ class RegleCertificationAdmin(admin.ModelAdmin):
     list_display = ("version", "en_vigueur_du", "seuil_fixe_l", "seuil_pct", "seuil_additif", "garde_fou_actif", "garde_fou_theo_max_l", "ratio_min",
                     "ratio_max", "auteur", "valide_par", "created_by", "created_at")
     readonly_fields = ("created_at", "created_by")
+    AIDE = {
+        "seuil_additif": "Coché : seuil = fixe + pourcentage (ex. 50 L + 10 %). Décoché : le plus grand des deux (ex. max(50 L ; 5 %)).",
+        "en_vigueur_du": "Mettre le 1er du premier mois concerné (ex. 01/01/2027 : janvier et les mois suivants). Les mois d'avant gardent leur règle.",
+    }
+
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        f = super().formfield_for_dbfield(db_field, request, **kwargs)
+        if f is not None and db_field.name in self.AIDE:
+            f.help_text = self.AIDE[db_field.name]
+        return f
 
     def get_readonly_fields(self, request, obj=None):
         if obj is not None:   # version enregistrée : figée
@@ -64,6 +76,13 @@ class RegleCertificationAdmin(admin.ModelAdmin):
         if not change:
             obj.created_by = getattr(request.user, "username", "") or ""
         super().save_model(request, obj, form, change)
+        if not change:
+            from .services import regle_certification as RC
+
+            du = RC.premier_mois(obj.en_vigueur_du)
+            avant = RC.regle(du - timedelta(days=1))
+            self.message_user(request, f"Règle {RC.formule_seuil(RC.regle(du))}, décidée par {obj.auteur} : appliquée aux mois à partir du {du:%d/%m/%Y}. "
+                                       f"Le mois d'avant garde {RC.formule_seuil(avant)} (règle {avant['version']}).")
 
     def has_delete_permission(self, request, obj=None):
         return False

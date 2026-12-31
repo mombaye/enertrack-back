@@ -420,7 +420,7 @@ class Command(BaseCommand):
         # C9
         e_ = lambda z: z.get("estimation_theorique") or {}  # noqa: E731
         trop = [s for s, z in rows.items() if e_(z).get("tm_retenu_h") is not None and e_(z).get("tm_fenetre_h") and e_(z)["tm_retenu_h"] > e_(z)["tm_fenetre_h"] + .01]
-        red = [s for s, z in rows.items() if e_(z).get("tm_dg_on_h") is not None and "rectifier" in str(e_(z).get("tm_source") or "").lower()]
+        red = [s for s, z in rows.items() if e_(z).get("tm_dg_on_h") is not None and S.cle_source(e_(z).get("tm_source")) == "tm_rectifier"]
         from fuel_tracking.services import donnees_manquantes as DM
 
         auj = timezone.localdate()

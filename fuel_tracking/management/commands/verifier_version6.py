@@ -1,4 +1,5 @@
-"""Rejoue sur la base réelle les tests de la version 6 de l'Energy Desk (30/12/2026, points D1 à D11). Lecture seule : lit les réponses de l'écran.
+"""Rejoue sur la base réelle les tests de la version 6 de l'Energy Desk (30/12/2026, points D1 à D11), et les réponses du Fuel Manager
+du 31/12/2026 (FM1 : GE mobiles, FM2 : seuil daté). Lecture seule : lit les réponses de l'écran.
 
     python manage.py verifier_version6 [--mois 2026-12]
 
@@ -6,11 +7,13 @@ Chaque ligne : OK / KO / INFO. INFO : le cas n'existe plus dans les données (re
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from fuel_tracking.services import chaines_stock as cs
+from fuel_tracking.services import stock_initial_sources as S
 
 D1_SITES = {"TMB_0578": "Non", "STL_0982": "Oui", "TMB_0115": "Oui", "ZIG_0215": "Oui", "NDM_1778": "Oui", "DBL_2123": "Oui"}
 D2_SITES = ("DBL_1530", "KDG_1008", "KLK_2446")
@@ -59,7 +62,8 @@ class Command(BaseCommand):
         self.r = {x["site_id"]: x for x in self.d["rows"]}
         self.ch = CC.resume(o["mois"])
         self.stdout.write(f"{len(self.r)} sites dans le tableau ; conso déclarée {_l(self.ch['totaux']['conso_declaree_l'])} ; calcul du {CC.date_du_calcul(self.ch['lignes']) or 'n.d.'}\n")
-        for f in (self.verdict, self.seuil, self.compteurs, self.rajouts, self.redresseur, self.attention, self.tickets, self.simulation):
+        for f in (self.verdict, self.seuil, self.compteurs, self.rajouts, self.redresseur, self.ge_mobiles, self.attention, self.tickets, self.simulation,
+                  self.regle_du_mois):
             try:
                 f(o["mois"])
             except Exception as e:  # noqa: BLE001 — un contrôle en erreur n'arrête pas les autres
@@ -117,10 +121,60 @@ class Command(BaseCommand):
         tout, calc, part = (self.ch[k]["rajouts_retraits_l"] or 0 for k in ("totaux_parc", "totaux", "non_calculables"))
         self.dire(abs(tout - calc - part) <= 0.5, "D5", "Rajouts − retraits : tout le parc = sites calculés + sites non calculables", f"{_l(tout)} = {_l(calc)} + {_l(part)}")
 
+    def ge_mobiles(self, mois):
+        """Réponse du Fuel Manager du 31/12/2026 : la conso des Pure Solar boostés est sur la ligne GE mobiles, jamais dans la conso ESCO."""
+        from fuel_tracking.models import DemarrageChaineStock as Dem
+        from fuel_tracking.services import chaine_comptable as CC
+        from fuel_tracking.services.sites_boostes import carburant_recu, pure_solar_sans_ge
+
+        li = {x["site_id"]: x for x in self.ch["lignes"]}
+        esco = lambda s: (li.get(s) or {}).get("conso_declaree_l") or 0  # noqa: E731
+        boost = lambda s: (((self.r.get(s) or {}).get("boost") or {}).get("conso") or {}).get("conso_boost_l")  # noqa: E731
+        kp = ((self.d.get("kpis_closing") or {}).get("kpis") or {}).get("ge_mobiles_l") or {}
+        self.dire(not any(esco(s) for s in D6_SITES), "FM1", "Les 7 sites cités : 0 L dans la conso ESCO, leur conso est sur la ligne GE mobiles",
+                  "\n         ".join(f"{s} : conso ESCO {_l(esco(s))}, GE mobiles {_l(boost(s))}" for s in D6_SITES) + f"\n         ligne « GE mobiles » de tout le parc : {_l(kp.get('valeur'))}")
+        sol, ge = pure_solar_sans_ge(), CC.sites_base_ge()
+        dems = {x.site_id: x for x in Dem.objects.filter(sans_cuve=True) if CC.hors_ge(x, ge)}
+        dedans = [s for s in sorted(dems) if s in sol and esco(s)]
+        self.dire(not dedans, "FM1", "Aucun Pure Solar sans GE ni cuve dans la conso ESCO", " ; ".join(f"{s} : {_l(esco(s))}" for s in dedans[:20]))
+        autres = [s for s in sorted(dems) if s not in sol and esco(s)]
+        self.dire(None if autres else True, "FM1", "Autres sites sans GE ni cuve encore dans la conso ESCO (pas Pure Solar : à trancher)" if autres else
+                  "Aucun autre site sans GE ni cuve dans la conso ESCO", " ; ".join(f"{s} : {_l(esco(s))}, stock de clôture {_l(float(dems[s].stock_fige_l or 0))}" for s in autres[:20]))
+
+        # Mesure seule, à trancher par le Fuel Manager : livraison du 1er à la date du relevé de clôture, déjà dans la clôture de novembre
+        a, m = map(int, mois.split("-"))
+        d1, fin = date(a, m, 1), cs.dernier_jour(a, m)
+        double = {}
+        for x in Dem.objects.filter(releve_posterieur=True, date_releve__range=(d1, fin)):
+            r = self.r.get(x.site_id) or {}
+            deb = (r.get("ravitaillement") or {}).get("debut")
+            if r.get("boost") and deb and deb < d1.isoformat():      # fenêtre du mois entier ; sinon elle part déjà du relevé
+                double.setdefault(x.date_releve, set()).add(x.site_id)
+        deux = {s: v["recu_l"] for ce, sites in double.items() for s, v in carburant_recu(d1, ce, sites).items()}
+        self.dire(None, "FM1", f"Ligne GE mobiles, litres déjà comptés dans la clôture précédente : {_l(sum(deux.values()))} sur {len(deux)} site(s)",
+                  " ; ".join(f"{s} : {_l(v)}" for s, v in sorted(deux.items(), key=lambda y: -y[1])[:15]))
+        part = {s: (x["boost"].get("recu_l") or 0) - (boost(s) or 0) for s, x in self.r.items() if x.get("boost")}
+        ecarts = {s: v for s, v in part.items() if abs(v) > 0.5}
+        self.dire(None, "FM1", f"Ligne GE mobiles, carburant reçu dans le mois mais pas dans la conso boost : {_l(sum(ecarts.values()))} sur {len(ecarts)} site(s)",
+                  " ; ".join(f"{s} : {_l(v)}" for s, v in sorted(ecarts.items(), key=lambda y: -abs(y[1]))[:15]))
+
+    def regle_du_mois(self, mois):
+        from fuel_tracking.services import regle_certification as RC
+
+        a, m = map(int, mois.split("-"))
+        r, s = RC.regle_du_mois(a, m), RC.suivante(cs.dernier_jour(a, m))
+        appliquees = {RC.formule_seuil(x["regle"]) for x in self.ch["lignes"] if x.get("regle")}
+        self.dire(appliquees <= {RC.formule_seuil(r)}, "FM2", f"Seuil de certification du mois : {RC.formule_seuil(r)}, le même pour toutes les lignes",
+                  f"règle {r['version']} du {r['en_vigueur_du']}, décidée par {r['auteur']}")
+        self.dire(None, "FM2", "Règle suivante", f"{s['formule']} à partir du {s['du']}, décidée par {s['auteur']}" if s else "aucune enregistrée : le seuil ne change pas")
+
     def redresseur(self, mois):
         e = {s: x.get("estimation_theorique") or {} for s, x in self.r.items()}
-        faux = [s for s, x in e.items() if x.get("tm_secteur") and "ectifier" in str(x.get("tm_source") or "")]
+        repli = {s for s, x in e.items() if S.cle_source(x.get("tm_source")) == "tm_rectifier"}
+        faux = [s for s in sorted(repli) if e[s].get("tm_secteur")]
         self.dire(not faux, "D6", "Aucun site avec secteur ne garde les heures du redresseur", " ; ".join(faux[:10]))
+        muets = [s for s in sorted(repli) if e[s]["tm_source"] != S.SRC_REPLI_REDRESSEUR]
+        self.dire(not muets, "D6", f"Repli sur le redresseur : la source affichée est « {S.SRC_REPLI_REDRESSEUR} »", f"{len(repli)} site(s) en repli" + (f" ; sans la mention : {', '.join(muets[:10])}" if muets else ""))
         self.dire(None, "D6", "Sites cités", "\n         ".join(
             f"{s} : {(self.r.get(s) or {}).get('inventaire', {}).get('on_grid') or 'réseau n.d.'}, retenu {'n.d.' if e.get(s, {}).get('tm_retenu_h') is None else str(e[s]['tm_retenu_h']) + ' h'}"
             f" ({e.get(s, {}).get('tm_source') or 'aucune source'})" for s in D6_SITES))
