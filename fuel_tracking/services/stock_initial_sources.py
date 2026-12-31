@@ -472,14 +472,14 @@ CERT_RATIO = (0.85, 1.15)      # contrôle 2 : hausse vue par le capteur ÷ quan
 CERT_LIV_ECART_L = 30.0        #   … ou écart ≤ 30 L (petites livraisons)
 CERT_LIV_MIN_L = 20.0          #   livraison < 20 L : trop petite pour juger
 CERT_JAUGE_PCT, CERT_JAUGE_MIN_L = 0.05, 50.0   # contrôle 3 : écart capteur − jauge ≤ max(5 % de la capacité, 50 L)
-CERT_LIBELLES = {"CERTIFIE": "Certifié", "PROBABLE": "Probable", "DECALE": "Décalé", "NON_CERTIFIE": "Non certifié",
+CERT_LIBELLES = {"CERTIFIE": "Certifié", "PROBABLE": "Probable", "DECALE": "Décalé", "NON_CERTIFIE": "Non fiable",      # F8 : à ne pas confondre avec la certification du site
                  "SANS_PREUVE": "Sans preuve"}
 CERT_REGLE = ("Statut calculé avec les données de cuve sur les 60 jours avant le relevé : "
               "1) niveau du capteur ≤ capacité de la cuve (fichier Base cuves) + 2 % ; "
               "2) à chaque livraison ENOC clôturée, hausse vue par le capteur = quantité livrée à ±15 % (ou ±30 L) ; "
               "3) niveau du capteur = jauge manuelle du même jour (sociétés de gardiennage, niveau après ENOC) à ±max(5 % de la capacité, 50 L). "
               "Certifié : fiabilité ≥ seuil, aucun contrôle en échec, au moins 2 livraisons confirmées. Probable : une seule preuve. "
-              "Décalé : livraisons justes mais écart constant avec la jauge. Non certifié : fiabilité < seuil ou un contrôle en échec. "
+              "Décalé : livraisons justes mais écart constant avec la jauge. Non fiable : fiabilité < seuil ou un contrôle en échec. "
               "Sans preuve : ni livraison ni jauge sur 60 jours.")
 
 

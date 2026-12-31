@@ -46,6 +46,7 @@ from fuel_tracking.views_stock import (
 from fuel_tracking.views_commande_cycle import (CommandeBonView, CommandeCloturerView, CommandeCycleCalculerView, CommandeCycleView,
                                                 CommandeGelerView, CommandeLigneView, CommandeValiderOpsView, CommandeAjustementsView)
 from fuel_tracking.views_comparison import ConsommationsExportView, ConsommationsPeriodesView, ConsommationsSanteView, ConsommationsSitesBoostesView, ConsommationsEvolutionView, ConsommationsValeursView, ConsommationsView, BilanMoisView
+from fuel_tracking.views_vues_tableau import VuesTableauView, VueTableauView
 from fuel_tracking.views_validation import (
     ValidationAuditView, ValidationExportView, ValidationForceView, ValidationLockView, ValidationParamsView, ValidationReplayView,
     ValidationRunDetailView, ValidationRunsView, ValidationSiteView,
@@ -147,6 +148,8 @@ urlpatterns = [
     path("consommations/sante/", ConsommationsSanteView.as_view(), name="fuel-consommations-sante"),
     path("consommations/periodes/", ConsommationsPeriodesView.as_view(), name="fuel-consommations-periodes"),
     path("consommations/valeurs/", ConsommationsValeursView.as_view(), name="fuel-consommations-valeurs"),
+    path("consommations/vues/", VuesTableauView.as_view(), name="fuel-consommations-vues"),
+    path("consommations/vues/<int:pk>/", VueTableauView.as_view(), name="fuel-consommations-vue"),
     path("consommations/export/<str:kind>/", ConsommationsExportView.as_view(), name="fuel-consommations-export"),
     path("cph/", CphPeriodView.as_view(), name="fuel-cph"),
     path("cph/health/", CphHealthView.as_view(), name="fuel-cph-health"),

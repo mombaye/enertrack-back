@@ -1067,6 +1067,9 @@ def bloc_vide(motif: str | None) -> dict:
             "jours_ouverts": None, "motif": motif}
 
 
+DEPART_SANS_SUITE = "relevé de départ : aucun relevé valable depuis"      # lu aussi par la vue prête « Relevés prioritaires »
+
+
 def dernier_releve(debut: Borne, fin: Borne | None, donnees: Iterable[Donnee], capacite_l: float | None, jusqu_au: date, ouvre: date, ferme: date) -> dict:
     """§ 3.4 : dernier relevé réel connu d'un site, à sa date, avec sa source ; pour information. Il ne ferme pas le mois et n'entre dans aucun
     calcul quand il est pris avant la fenêtre [`ouvre` ; `ferme`]. Une estimation ou un ticket refusé n'est pas un relevé réel."""
@@ -1074,7 +1077,7 @@ def dernier_releve(debut: Borne, fin: Borne | None, donnees: Iterable[Donnee], c
         b, remarque = fin, None
     else:
         rang = {s: i for i, s in enumerate(ordre_sources())}
-        b, remarque = debut, "relevé de départ : aucun relevé valable depuis"
+        b, remarque = debut, DEPART_SANS_SUITE
         for d in sorted((d for d in donnees if debut.jour < d.jour <= jusqu_au and not d.estimee), key=lambda d: (-d.jour.toordinal(), rang.get(d.source, 99), d.ref)):
             v, _motif = valeur_borne(d, capacite_l)
             if v is not None:

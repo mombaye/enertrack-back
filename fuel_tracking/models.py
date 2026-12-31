@@ -2508,3 +2508,21 @@ class JournalEstimationReleve(models.Model):
 
     def __str__(self):
         return f"Estimation {self.site_id} {self.mois} : écart {self.ecart_l} L"
+
+
+class VueTableauFuel(models.Model):
+    """F11 (note de l'Energy Desk du 31/12/2026) : vue du tableau « Sites à traiter » gardée par un utilisateur, pour lui seul. Des réglages
+    d'affichage (filtres, tri, blocs, recherche), jamais une donnée de site."""
+
+    utilisateur = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    nom = models.CharField(max_length=80)
+    etat = models.JSONField(default=dict, blank=True)
+    cree_le = models.DateTimeField(auto_now_add=True)
+    modifie_le = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["nom"]
+        constraints = [models.UniqueConstraint(fields=["utilisateur", "nom"], name="uniq_vue_tableau_fuel_utilisateur_nom")]
+
+    def __str__(self):
+        return self.nom
