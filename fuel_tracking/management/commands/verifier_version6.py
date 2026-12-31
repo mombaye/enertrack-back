@@ -71,13 +71,20 @@ class Command(BaseCommand):
     def av(self, s: str) -> dict:
         return (self.r.get(s) or {}).get("analyse_variation") or {}
 
+    def pourquoi(self, s: str) -> str:
+        """Statut du site et raison de l'absence de verdict, tels que l'écran les donne."""
+        mu, a = (self.r.get(s) or {}).get("moteur") or {}, self.av(s)
+        return "hors du tableau" if s not in self.r else f"{mu.get('certification_libelle') or 'sans statut'}, {a.get('alerte_motif') or a.get('motif') or mu.get('motif') or 'sans motif'}"
+
     def verdict(self, mois):
         lus = {s: a for s in self.r if (a := self.av(s)).get("grande_difference") and a.get("alerte") != "Variation négative"}
         faux = [s for s, a in lus.items() if (a["grande_difference"] == "Oui") != (a["alerte"] == "En écart")
                 or (a["grande_difference"] == "Oui" and str((self.r[s]["moteur"] or {}).get("certification")) == cs.CERTIFIE)]
         self.dire(not faux, "D1", f"Analyse n° 3, alerte et certification d'accord sur les {len(lus)} sites qui ont un verdict", " ; ".join(faux[:10]))
+        sans = [s for s, x in self.r.items() if (x.get("moteur") or {}).get("certification") in (cs.CERTIFIE, cs.A_QUALIFIER) and not self.av(s).get("grande_difference")]
+        self.dire(not sans, "D1", "Tout site certifié ou à qualifier a son verdict", " ; ".join(f"{s} : {self.pourquoi(s)}" for s in sans[:10]))
         cites = [f"{s} : écart {_l(self.av(s).get('delta_mesure_l'))}, seuil {_l(self.av(s).get('tolerance_l'))} → {self.av(s).get('grande_difference') or 'n.d.'} / {self.av(s).get('alerte') or 'n.d.'}"
-                 + ("" if self.av(s).get("grande_difference") == att else f" (attendu {att} le 30/12)") for s, att in D1_SITES.items()]
+                 + ("" if self.av(s).get("grande_difference") == att else f" (attendu {att} le 30/12 ; {self.pourquoi(s)})") for s, att in D1_SITES.items()]
         self.dire(None, "D1", "Sites cités", "\n         ".join(cites))
 
     def seuil(self, mois):
@@ -131,8 +138,13 @@ class Command(BaseCommand):
         vus = {t: li[t] for t in D9_TICKETS if t in li}
         attente = [f"{t} ({D9_TICKETS[t]}) : {x['motif']}" for t, x in vus.items() if x["decision"] != "Retenue"]
         self.dire(bool(vus) and not attente, "D9", f"Tickets du 30/12 repris : {len(vus) - len(attente)} sur {len(D9_TICKETS)}", " ; ".join(attente))
-        reste = [s for s in ("BKL_1173", "THS_1575") if s in ouverts]
-        self.dire(not reste, "D9", "BKL_1173 et THS_1575 ne sont plus en période ouverte", ", ".join(reste))
+        reste = [(t, s, str((vus.get(t) or {}).get("borne") or "aucun niveau")) for t, s in D9_TICKETS.items() if s in ouverts]
+        anormal = [x for x in reste if x[2].startswith("oui")]      # niveau valable, période ouverte : le défaut de D9 ; niveau refusé : la règle
+        self.dire(not anormal, "D9", "Aucune période ouverte sur un ticket du 30/12 au niveau valable", " ; ".join(f"{s} ({t}, niveau {b})" for t, s, b in anormal))
+        refus = {x["site_id"]: ((x.get("terrain") or {}).get("tickets_refuses") or {}).get("motifs") for x in self.ch["lignes"]}
+        autres = [x for x in reste if x not in anormal]
+        if autres:
+            self.dire(None, "D9", "Encore en période ouverte, niveau du ticket refusé par la règle", " ; ".join(f"{s} ({t}) : {b}" + (f" [{refus[s]}]" if refus.get(s) else "") for t, s, b in autres))
         motifs = Counter(x["motif"] for x in li.values() if x["decision"] != "Retenue" and x.get("motif"))
         self.dire(None, "D9", "Motifs des tickets non retenus", " | ".join(f"{m} : {n}" for m, n in motifs.most_common(8)))
         z = li.get("FUEL-261228-IP")

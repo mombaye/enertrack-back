@@ -322,6 +322,32 @@ class D11Simulation(Ecarts):
         self.assertEqual((r["analyse_variation"]["certifiable_avec_seuil"], bool(r["moteur"]["certifie"])), ("Oui", False))
 
 
+class VerdictSansConsoDeclaree(Ecarts):
+    """31/12/2026, NDM_1778 : bilan fermé entre deux relevés réels, mais conso du mois non calculable. Le verdict restait n.d."""
+    def test_le_verdict_suit_l_ecart_mesure(self):
+        self.mesurer(NDM_1778=-87, TMB_0578=6.9)
+        avant = {x.site_id: (x.conso_declaree_l, x.detail) for x in L.objects.filter(mois=M)}
+        for champ in ("conso_declaree_l", "conso_theorique_mois_l"):
+            with self.subTest(champ):
+                for s, (conso, detail) in avant.items():
+                    L.objects.filter(mois=M, site_id=s).update(**({"conso_declaree_l": None, "detail": detail} if champ == "conso_declaree_l" else
+                                                                  {"conso_declaree_l": conso, "detail": {**detail, champ: None}}))
+                cache.clear()
+                x = self.lignes()
+                av = x["NDM_1778"]["analyse_variation"]
+                self.assertEqual((av["grande_difference"], av["alerte"], av["dans_seuil"], av["certifiable_avec_seuil"]), ("Oui", "En écart", False, "Non"))
+                self.assertEqual(x["NDM_1778"]["moteur"]["certification"], cs.A_QUALIFIER)
+                self.assertIn("écart de 87 L, seuil 50 L", av["alerte_detail"])
+                self.assertEqual((x["TMB_0578"]["analyse_variation"]["grande_difference"], x["TMB_0578"]["analyse_variation"]["alerte"]), ("Non", "Conforme"))
+
+    def test_une_periode_ouverte_reste_sans_verdict(self):
+        demarrage("OUVERT", ck=600, cm=600)
+        self.base_ge("OUVERT")
+        self.mois(au=AU)
+        cache.clear()
+        self.assertIsNone(self.lignes()["OUVERT"]["analyse_variation"]["grande_difference"])
+
+
 class CommandeDeControle(Ecarts):
     def test_elle_lit_l_ecran_et_ne_modifie_rien(self):
         from io import StringIO
@@ -342,3 +368,21 @@ class CommandeDeControle(Ecarts):
         self.assertIn("Tickets du 30/12 repris : 1 sur 7", t)
         self.assertIn("TMB_0578 : écart 6.9 L", t)
         self.assertEqual(list(L.objects.order_by("site_id").values_list("site_id", "calcule_le", "conso_declaree_l")), avant)
+
+    def test_un_niveau_refuse_est_explique_et_n_est_pas_un_ko(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        demarrage("THS_1575", ck=600, cm=600)
+        demarrage("AUTRE", ck=600, cm=600)
+        ticket("FUEL-261229-CV", "THS_1575", reel_le=HIER, reel=200, approuve=200, av=80, ap=400)
+        self.base_ge("THS_1575", "AUTRE")
+        self.mois(au=AU)
+        cache.clear()
+        s = StringIO()
+        with mock.patch.object(timezone, "localdate", side_effect=lambda *a, **k: AU):
+            call_command("verifier_version6", stdout=s)
+        t = s.getvalue()
+        self.assertNotIn("[KO", t, t)
+        self.assertIn("THS_1575 (FUEL-261229-CV) : non : niveau après incohérent", t)

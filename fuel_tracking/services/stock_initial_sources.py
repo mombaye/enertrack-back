@@ -3155,7 +3155,10 @@ def _analyse_unique(r: dict, mu: dict, e: dict, theo: float | None, theo_motif: 
     formule = " ; ".join(_formule_regle(choisi, t) for t, _ in parts) if len(parts) > 1 else _formule_regle(choisi, base) if base is not None else None
     dedans = lambda rg: all(abs(d) <= seuil_litres(t, rg) for t, d in parts)  # noqa: E731
     negatif, non_cert = MU.variation_negative(mu), mu.get("non_certifiable")
-    lisible = bool(parts) and not non_cert and (mesurable or negatif)      # A2 : une borne ou une livraison estimée ne donne aucun verdict
+    # Un bilan fermé par deux relevés réels a son verdict, même si la conso déclarée ou la théorique du mois entier manque (NDM_1778, 31/12/2026) :
+    # c'est cet écart-là que lit la certification.
+    mesure_reelle = aff["delta_mesure_l"] is not None and MU.bilan_ferme(mu.get("statut_bilan"))
+    lisible = bool(parts) and not non_cert and (mesurable or negatif or mesure_reelle)      # A2 : une borne ou une livraison estimée ne donne aucun verdict
 
     alerte = alerte_motif = alerte_detail = grand = motif = dans = None
     if borne_est and var is not None:      # C8.4 : ni écart, ni verdict sur une borne estimée

@@ -206,7 +206,7 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date, au: date) -> dict
         affiche = CT.VARIATION_NEGATIVE if any(c and c["statut"] == CT.VARIATION_NEGATIVE for c in cert) else st
         conso, theo, fin = som("conso_declaree_l"), som("conso_theorique_mois_l"), z.get("stock_fin_l")
         estime = z.get("statut_stock") == cs.ESTIME_PROJETE and not (z.get("passage") or {}).get("bilans")
-        ferme = st in CT.CERTIFIES or st in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, CT.NON_CERTIFIE, CT.A_RECERTIFIER, cs.NON_CERTIFIABLE)
+        ferme = bilan_ferme(st)
         if len(mois) > 1 and (cert[-1] or {}).get("statut_bilan") == cs.PERIODE_OUVERTE:
             ferme = False                    # le dernier mois finit sur une estimation : rien n'est mesuré jusqu'à la fin de la période
         # C8.2, C8.4 : ce qui est mesuré, c'est la variation entre deux relevés réels ; sans elle, une borne au moins est estimée
@@ -266,6 +266,13 @@ def _mois_entiers(t: str, mois: list[str], d1: date, d2: date, au: date) -> dict
         v["ecart_l"] = round(v["conso_comparee_l"] - theo, 3) if v["mesurable"] else None
         vals[s] = v
     return {"type": t, "mois": mois, "sites": vals, "sans_cuve": sorted(sans_cuve)}
+
+
+def bilan_ferme(statut: str | None) -> bool:
+    """Statut d'un bilan fermé par un relevé (certifié, à qualifier…), par opposition à une période ouverte ou un bilan non calculable."""
+    from fuel_tracking.services import certification_terrain as CT
+
+    return statut in CT.CERTIFIES or statut in (cs.A_QUALIFIER, cs.A_VALIDER_RESERVE, CT.NON_CERTIFIE, CT.A_RECERTIFIER, cs.NON_CERTIFIABLE)
 
 
 def _terrain(ls: list[dict]) -> dict:

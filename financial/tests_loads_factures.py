@@ -296,6 +296,7 @@ class Synchronisation(TestCase):
         self.assertNotIn("archive absente", t)
         self.assertIn("2026-09 : aucune facture Aktivco", t)
         self.assertIn("Facturé, sans redevance dans EnerTrack", t)
+        self.assertRegex(t, r"sans redevance, (site inconnu dans EnerTrack|aucune évaluation ce mois-ci) : 1 sites, 200 000 F facturés \(DKR_0001\)")
 
     def test_fichier_disparu_renvoye(self):
         """Constat en production le 30/12/2026 : les copies d'archive des targets n'étaient plus sur le serveur."""

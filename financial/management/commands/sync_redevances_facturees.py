@@ -26,6 +26,20 @@ class Command(BaseCommand):
         p.add_argument("--exemples", type=int, default=10)
         p.add_argument("--tout", action="store_true")
 
+    def sans_redevance(self, lignes):
+        """Sites facturés par Aktivco qui n'ont pas de redevance dans EnerTrack : montant facturé et raison."""
+        par: dict[str, list] = {}
+        for l in lignes:
+            if l["cause"] != "SANS_REDEVANCE":
+                continue
+            e = l["enertrack"]
+            raison = ("site inconnu dans EnerTrack" if not l["connu"] else "aucune évaluation ce mois-ci" if not e else "typologie absente" if not e["typologie"]
+                      else "load absent" if not e["load_w"] else "combinaison absente du catalogue")
+            par.setdefault(raison, []).append(l)
+        for raison, ls in sorted(par.items(), key=lambda x: -len(x[1])):
+            self.stdout.write(f"      sans redevance, {raison} : {len(ls)} sites, {_nb(sum(l['aktivco']['mois_entier'] or 0 for l in ls))} F facturés "
+                              f"({', '.join(l['site_id'] for l in ls[:8])}{'…' if len(ls) > 8 else ''})")
+
     def handle(self, *a, **o):
         from financial.views import EcartsRedevanceView
 
@@ -64,6 +78,7 @@ class Command(BaseCommand):
               f"écart {_nb(total)} F ({_nb(r['ecart_plus'])} en plus, {_nb(r['ecart_moins'])} en moins) sur {r['sites_en_ecart']} sites")
             for k, v in sorted(r["causes"].items(), key=lambda c: -c[1]["sites"]):
                 w(f"      {EcartsRedevanceView.LIBELLES[k]:<42} {v['sites']:>5} sites" + (f"  {_nb(v['ecart'])} F" if v["ecart"] else ""))
+            self.sans_redevance(r["lignes"])
             w("   origine du load : " + ", ".join(f"{k} {n}" for k, n in sorted(r["loads"].items())) if r["loads"] else "   aucun load")
             for l in [l for l in r["lignes"] if l["ecart"]][:max(0, o["exemples"])]:
                 e, f = l["enertrack"], l["aktivco"]
