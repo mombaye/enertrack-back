@@ -144,7 +144,7 @@ class SourcesSnowflake(EcransBase):
             call_command("verifier_sources_grid", "--mois", "2026-10", "--liste", *a, stdout=out, stderr=StringIO())
             t = out.getvalue()
             self.assertTrue(t.startswith("\ufeffSite;"))
-            return {x["Site"]: x for x in csv.DictReader(StringIO(t[1:]), delimiter=";")}
+            return {x["Site"]: x for x in csv.DictReader(StringIO(t[1:]), delimiter=";") if x["Sujet"] == "Grid"}
 
         with mock.patch("certification.services.snowflake_service.SnowflakeService._connect") as conn:
             conn.return_value.cursor.return_value.fetchall.return_value = [(s, *c[3]) for s, c in cas.items() if c[3]]
@@ -155,7 +155,7 @@ class SourcesSnowflake(EcransBase):
         self.assertEqual(sorted(lignes), sorted(cas))                                                # le site mesuré n'y est pas
         for sid, c in cas.items():
             self.assertIn(c[4], lignes[sid]["Motif"], sid)
-        self.assertEqual((lignes["DKR_0203"]["Dernier mois mesuré"], lignes["DKR_0205"]["Dernier mois mesuré"]), ("2025-12", "jamais"))
+        self.assertEqual((lignes["DKR_0203"]["Dernier mois avec une valeur"], lignes["DKR_0205"]["Dernier mois avec une valeur"]), ("2025-12", "jamais"))
         self.assertEqual((lignes["DKR_0208"]["Index ACM revenu en arrière"], lignes["DKR_0208"]["Réseau (h/jour)"], lignes["DKR_0202"]["Réseau (h/jour)"]),
                          ("2 fois", "22,00", "n.d."))
         self.assertEqual(lignes["DKR_0201"]["Nom"], "Site; DKR_0201")
@@ -177,6 +177,24 @@ class SourcesSnowflake(EcransBase):
         self.assertIn("2 sites produisent, 1 affichés « n.d. »", t)                                   # DKR_0001 produit aussi
         self.assertIn("2 à 0 kWh avec une supervision", t)
         self.assertIn("1 de ces sites à 0 kWh ont un équipement solaire dans leur typologie : production à contrôler (DKR_0303)", t)
+
+        def liste():
+            out = StringIO()
+            call_command("verifier_sources_grid", "--mois", "2026-10", "--liste", "--sans-snowflake", stdout=out)
+            return list(csv.DictReader(StringIO(out.getvalue()[1:]), delimiter=";"))
+        s = Site.objects.get(site_id="DKR_0303")
+        x, = liste()                                                                                  # ni le n.d., ni le site sans équipement
+        self.assertEqual((x["Site"], x["Sujet"], x["Typologie"], x["Supervision solaire absente (h)"], x["Dernier mois avec une valeur"]),
+                         ("DKR_0303", "Solaire", "D2_GG S1", "10", "jamais"))
+        # un site sans mesure Grid ET sans production a une ligne par sujet, chacune avec son dernier mois
+        FinancialConsoMonthly.objects.create(site=s, year=2026, month=6, solar_kwh=40)
+        FinancialConsoMonthly.objects.create(site=s, year=2026, month=7, solar_kwh=0, fms_grid_kwh=12)
+        Site.objects.update(invoice_payment="Sonatel")
+        Site.objects.filter(pk=s.pk).update(invoice_payment="Aktivco", grid_fee=True)
+        lignes = liste()
+        self.assertTrue(all(None not in x and None not in x.values() for x in lignes))                 # autant de cases que de colonnes
+        self.assertEqual([(x["Site"], x["Sujet"], x["Dernier mois avec une valeur"]) for x in lignes],
+                         [("DKR_0303", "Grid", "2026-07"), ("DKR_0303", "Solaire", "2026-06")])
 
     def verifier(self, *a):
         out = StringIO()

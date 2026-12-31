@@ -3,7 +3,8 @@
     python manage.py verifier_sources_grid                       # dernier mois terminé
     python manage.py verifier_sources_grid --mois 2026-11 --factures 300 --sites 40
     python manage.py verifier_sources_grid --sans-snowflake      # base seulement
-    python manage.py verifier_sources_grid --liste > sites_sans_mesure.csv    # sites sans mesure, un motif par site, pour Excel
+    python manage.py verifier_sources_grid --liste > sites_sans_mesure.csv    # pour Excel : sites sans mesure Grid (un motif par
+                                                                              # site) et sites solaires à 0 kWh malgré un équipement
 
 OK / KO, et INFO pour ce qui est à savoir. Un mois sans aucune donnée est dit tel quel, jamais compté comme juste.
 Code de sortie 1 s'il reste un KO.
@@ -42,7 +43,7 @@ class Command(BaseCommand):
         parser.add_argument("--sites", type=int, default=40, help="sites relus dans le détail et la fiche 360")
         parser.add_argument("--factures", type=int, default=300, help="factures certifiées relues sur Snowflake")
         parser.add_argument("--sans-snowflake", action="store_true")
-        parser.add_argument("--liste", action="store_true", help="n'écrit que la liste des sites sans mesure, en CSV")
+        parser.add_argument("--liste", action="store_true", help="n'écrit que la liste des sites à contrôler (Grid et solaire), en CSV")
 
     def _l(self, etat, texte):
         self.n[etat] += 1
@@ -178,7 +179,6 @@ class Command(BaseCommand):
 
     def _sites_sans_mesure(self):
         from core.models import Site
-        from financial.models import FinancialConsoMonthly as FC
 
         conso = Q(fms_grid_kwh__isnull=False) | Q(fms_acm_kwh__isnull=False)
         sites = list(Site.objects.filter(invoice_payment__iexact="Aktivco", grid_fee=True).exclude(
@@ -186,13 +186,34 @@ class Command(BaseCommand):
         pks = [s["pk"] for s in sites]
         par = {m["site_id"]: m for m in self._mesures().filter(site_id__in=pks).values(
             "site_id", "grid_jours_mesures", "grid_dispo_h_jour", "grid_coupures", "acm_reculs")}
-        dernier = dict(FC.objects.filter(conso, site_id__in=pks).annotate(n=F("year") * 12 + F("month") - 1).order_by()
-                       .values_list("site_id").annotate(Max("n")))
+        dernier = self._dernier_mois(conso, pks)
         jours = self._jours_snowflake([s["site_id"] for s in sites])
         for s in sites:
             m, j = par.get(s["pk"]), None if jours is None else jours.get(s["site_id"], (0, 0, 0, 0))
-            n = dernier.get(s["pk"])
-            s.update(motif=self._motif(s, m, j), mesure=m or {}, jours=j, dernier=None if n is None else f"{n // 12}-{n % 12 + 1:02d}")
+            s.update(motif=self._motif(s, m, j), mesure=m or {}, jours=j, dernier=dernier.get(s["pk"]))
+        return sites
+
+    @staticmethod
+    def _dernier_mois(condition, pks):
+        """{site: « AAAA-MM »} du dernier mois qui remplit la condition."""
+        from financial.models import FinancialConsoMonthly as FC
+
+        n = FC.objects.filter(condition, site_id__in=pks).annotate(n=F("year") * 12 + F("month") - 1).order_by().values_list("site_id").annotate(Max("n"))
+        return {pk: f"{x // 12}-{x % 12 + 1:02d}" for pk, x in n}
+
+    def _solaire_a_zero(self):
+        """Sites à 0 kWh, supervision en marche, dont la typologie du mois prévoit un équipement solaire."""
+        from financial.models import FinancialEvaluation
+        from financial.services.conso_service import solaire_mesure
+        from financial.views import _compute_solar_target
+
+        typo = dict(FinancialEvaluation.objects.filter(year=self.an, month=self.mois).values_list("site_id", "typology"))
+        sites = [{**x, "typologie": typo.get(x["site_id"])} for x in self._mesures().filter(solar_kwh=0).order_by("site__site_id").values(
+                     "site_id", "site__site_id", "site__name", "site__zone", "site__raccordement_grid", "unavail_hours")
+                 if solaire_mesure(0, x["unavail_hours"])[0] is not None and _compute_solar_target(typo.get(x["site_id"]), None, 30) is not None]
+        dernier = self._dernier_mois(Q(solar_kwh__gt=0), [x["site_id"] for x in sites])
+        for x in sites:
+            x["dernier"] = dernier.get(x["site_id"])
         return sites
 
     def _sans_mesure(self):
@@ -210,30 +231,33 @@ class Command(BaseCommand):
     def _liste(self):
         out = io.StringIO()
         w = csv.writer(out, delimiter=";", lineterminator="\n")
-        w.writerow(["Site", "Nom", "Zone", "Mois", "Motif", "Raccordement", "Jours relevés", "Réseau (h/jour)", "Coupures",
-                    "Jours avec consommation", "Index ACM revenu en arrière", "Dernier mois mesuré"])
+        w.writerow(["Site", "Nom", "Zone", "Mois", "Sujet", "Motif", "Raccordement", "Jours relevés", "Réseau (h/jour)", "Coupures",
+                    "Jours avec consommation", "Index ACM revenu en arrière", "Typologie", "Supervision solaire absente (h)", "Dernier mois avec une valeur"])
+        v = lambda x: "n.d." if x is None else str(x).replace(".", ",")  # noqa: E731
         for s in self._sites_sans_mesure():
             m, j = s["mesure"], s["jours"]
-            v = lambda x: "n.d." if x is None else str(x).replace(".", ",")  # noqa: E731
-            w.writerow([s["site_id"], s["name"], s["zone"], self.per, s["motif"], s["raccordement_grid"] or "n.d.", v(m.get("grid_jours_mesures")),
+            w.writerow([s["site_id"], s["name"], s["zone"], self.per, "Grid", s["motif"], s["raccordement_grid"] or "n.d.", v(m.get("grid_jours_mesures")),
                         v(m.get("grid_dispo_h_jour")), v(m.get("grid_coupures")), v(None if j is None else j[2]),
-                        f"{m['acm_reculs']} fois" if m.get("acm_reculs") else "", s["dernier"] or "jamais"])
+                        f"{m['acm_reculs']} fois" if m.get("acm_reculs") else "", "", "", s["dernier"] or "jamais"])
+        for x in self._solaire_a_zero():
+            absence = x["unavail_hours"]
+            w.writerow([x["site__site_id"], x["site__name"], x["site__zone"], self.per, "Solaire",
+                        "Production à 0 kWh malgré un équipement solaire dans la typologie : production ou typologie à vérifier",
+                        x["site__raccordement_grid"] or "n.d.", "", "", "", "", "", x["typologie"], v(None if absence is None else round(absence)),
+                        x["dernier"] or "jamais"])
         self.stdout.write("\ufeff" + out.getvalue(), ending="")
 
     def _solaire(self):
-        from financial.models import FinancialEvaluation
         from financial.services.conso_service import solaire_mesure
-        from financial.views import _compute_solar_target
 
-        lignes = list(self._mesures().filter(solar_kwh__isnull=False).values_list("site_id", "site__site_id", "solar_kwh", "unavail_hours"))
+        lignes = list(self._mesures().filter(solar_kwh__isnull=False).values_list("solar_kwh", "unavail_hours"))
         if not lignes:
             return self._l("INFO", "aucune valeur solaire ce mois")
-        typo = dict(FinancialEvaluation.objects.filter(year=self.an, month=self.mois).values_list("site_id", "typology"))
-        nd = [s for _, s, k, h in lignes if solaire_mesure(k, h)[0] is None]
-        zero = [(pk, s) for pk, s, k, h in lignes if k == 0 and solaire_mesure(k, h)[0] is not None]
-        equipes = sorted(s for pk, s in zero if _compute_solar_target(typo.get(pk), None, 30) is not None)
-        self._l("OK", f"{len(lignes) - len(nd) - len(zero)} sites produisent, {len(nd)} affichés « n.d. » (supervision absente 25 jours ou plus), "
-                f"{len(zero)} à 0 kWh avec une supervision")
+        lus = [solaire_mesure(k, h)[0] for k, h in lignes]
+        nd, zero = sum(x is None for x in lus), sum(x == 0 for x in lus if x is not None)
+        equipes = [x["site__site_id"] for x in self._solaire_a_zero()]
+        self._l("OK", f"{len(lignes) - nd - zero} sites produisent, {nd} affichés « n.d. » (supervision absente 25 jours ou plus), "
+                f"{zero} à 0 kWh avec une supervision")
         if equipes:
             self._l("INFO", f"{len(equipes)} de ces sites à 0 kWh ont un équipement solaire dans leur typologie : production à contrôler "
                     f"({', '.join(equipes[:8])}{'…' if len(equipes) > 8 else ''})")
