@@ -1058,20 +1058,26 @@ def _fusionner_factures(bills: list) -> dict:
     return out
 
 
+def _motif_sans_contrat(site, contrats) -> str | None:
+    """Phrase affichée pour un site sans contrat Senelec lié ; None s'il en a un. Un lien sans aucun chiffre (« RAS », « Prepaid ») n'en est pas un."""
+    from core.site_sync import contract_key
+
+    if any(contract_key(c) for c in contrats):
+        return None
+    fiche = str(site.contract_number or "").strip()[:60]
+    return f"Aucun contrat Senelec lié (fiche : {f'« {fiche} »' if fiche else 'contrat non renseigné'}) : coût d'énergie non connu, marge n.d."
+
+
 def _run_financial_evaluation(year: int, month: int) -> dict:
     from django.db.models import Min
 
-    links = (
-        ContractSiteLink.objects
-        .select_related("site")
-        .filter(
-            site__invoice_payment__iexact="Aktivco",
-            site__grid_fee=True,
-        )
-    )
+    # Périmètre : sites payés par Aktivco avec redevance Grid. Un contrat Senelec lié n'est plus exigé (demande du 31/12/2026) : un site servi
+    # par un fournisseur tiers ou sans contrat doit sa redevance ; sans coût connu, sa marge reste vide (n.d.), jamais égale à la redevance.
+    perimetre = {s.pk: s for s in Site.objects.filter(invoice_payment__iexact="Aktivco", grid_fee=True)}
+    liens = list(ContractSiteLink.objects.filter(site_id__in=perimetre).values_list("site_id", "numero_compte_contrat"))
 
-    contract_ids = list(links.values_list("numero_compte_contrat", flat=True))
-    site_pks = list(links.values_list("site_id", flat=True))
+    contract_ids = [num for _, num in liens]
+    site_pks = list(perimetre)
 
     # ─────────────────────────────────────────────────────────────
     # 1) Loads mensuels
@@ -1079,7 +1085,7 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
     # Load importé, sinon dernier connu, sinon mesuré par le Fuel : l'origine est gardée et signalée (financial/services/loads.py).
     from .services.loads import CONFIRMES, avertissement, loads_du_mois
 
-    loads = loads_du_mois({link.site_id: link.site for link in links}.values(), year, month)
+    loads = loads_du_mois(perimetre.values(), year, month)
 
     # ─────────────────────────────────────────────────────────────
     # 2) Factures PAID / UNPAID / BRUTES
@@ -1167,6 +1173,7 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
         "estimation_available": 0,
         "hors_catalogue": 0,
         "periode_courte": 0,
+        "sans_contrat": 0,
     }
 
     # ─────────────────────────────────────────────────────────────
@@ -1174,9 +1181,9 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
     # ─────────────────────────────────────────────────────────────
     # Un site peut avoir plusieurs contrats Sénélec : ses factures du mois sont ADDITIONNÉES (21/12/2026). Avant, la boucle
     # parcourait les liens contrat→site et le dernier contrat traité écrasait les autres (update_or_create par site/mois).
-    contrats_par_site: dict = {}
-    for link in links:
-        contrats_par_site.setdefault(link.site_id, (link.site, []))[1].append(link.numero_compte_contrat)
+    contrats_par_site: dict = {pk: (site, []) for pk, site in perimetre.items()}
+    for pk, num in liens:
+        contrats_par_site[pk][1].append(num)
 
     for site, contrats in contrats_par_site.values():
         bill = _fusionner_factures([billing_map.get(acc) for acc in dict.fromkeys(contrats)])
@@ -1262,6 +1269,10 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
         if redevance is not None and montant_estime is not None:
             marge_estimee = _q3(_d(redevance) - _d(montant_estime))
 
+        sans_contrat = _motif_sans_contrat(site, contrats)
+        if sans_contrat:
+            stats["sans_contrat"] += 1
+
         # ── Choix du montant principal de calcul ─────────────────
         montant_base_calcul = None
         calculation_source = FinancialEvaluation.CalculationSource.NO_DATA
@@ -1304,6 +1315,8 @@ def _run_financial_evaluation(year: int, month: int) -> dict:
             warning = (
                 "Aucune facture payée, aucune facture brute et aucune estimation disponible."
             )
+            if sans_contrat:
+                warning = sans_contrat
 
         # Load pas encore confirmé : la redevance, donc la marge, est provisoire même avec une facture payée.
         if load and load["origine"] not in CONFIRMES:
@@ -1448,6 +1461,13 @@ class FinancialEvaluateView(APIView):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+# Redevance de sites dont le coût du mois n'est pas connu (ni facture, ni estimation) : elle est dans le total des redevances, pas dans la marge.
+SANS_COUT = {
+    "redevance_sans_cout": Sum("redevance", filter=Q(montant_base_calcul__isnull=True)),
+    "count_sans_cout": Count("id", filter=Q(montant_base_calcul__isnull=True, redevance__isnull=False)),
+}
+
+
 class FinancialEvaluationStatsView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -1474,9 +1494,12 @@ class FinancialEvaluationStatsView(APIView):
             count_paid_source=Count("id", filter=Q(calculation_source="PAID_INVOICE")),
             count_raw_source=Count("id", filter=Q(calculation_source="RAW_UNPAID_INVOICE")),
             count_estimation_source=Count("id", filter=Q(calculation_source="ESTIMATION_ONLY")),
+            **SANS_COUT,
         )
 
         return Response({
+            "redevance_sans_cout": str(_q3(_d(agg["redevance_sans_cout"]))),
+            "count_sans_cout": agg["count_sans_cout"] or 0,
             "total_redevance": str(_q3(_d(agg["total_redevance"]))),
             "total_facture": str(_q3(_d(agg["total_facture"]))),
             "total_marge": str(_q3(_d(agg["total_marge"]))),
@@ -1745,6 +1768,7 @@ class DashboardFacturesRedevancesView(APIView):
                 total_marge=Sum("marge"),
                 sites_ok=Count("id", filter=Q(marge_statut="OK")),
                 sites_nok=Count("id", filter=Q(marge_statut="NOK")),
+                **SANS_COUT,
             )
             .order_by("year", "month")
         )
@@ -1757,6 +1781,8 @@ class DashboardFacturesRedevancesView(APIView):
                 "total_marge": str(_q3(_d(r["total_marge"]))),
                 "sites_ok": r["sites_ok"],
                 "sites_nok": r["sites_nok"],
+                "redevance_sans_cout": str(_q3(_d(r["redevance_sans_cout"]))),
+                "count_sans_cout": r["count_sans_cout"],
             }
             for r in rows
         ])
@@ -2158,7 +2184,7 @@ class SiteMargeDetailView(APIView):
             "contract_id": contract_id,
             "current":     current,
             "summary": {
-                "total_marge":           str(total_marge),
+                "total_marge":           str(total_marge) if any(ev.marge is not None for ev in evals) else None,   # aucun coût connu : n.d., pas 0
                 "count_ok":              count_ok,
                 "count_nok":             count_nok,
                 "count_hors_catalogue":  hc_count,

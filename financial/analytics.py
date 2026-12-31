@@ -110,8 +110,9 @@ class MargeAnalytics:
             "count_total": agg["count_total"] or 0,
             "count_ok": agg["count_ok"] or 0,
             "count_nok": agg["count_nok"] or 0,
-            "taux_ok_pct": _pct(Decimal(agg["count_ok"] or 0), Decimal(agg["count_total"] or 1)),
-            "taux_nok_pct": _pct(Decimal(agg["count_nok"] or 0), Decimal(agg["count_total"] or 1)),
+            # sur les sites qui ont une marge, comme l'évolution mensuelle : un site sans coût connu n'est ni OK ni NOK
+            "taux_ok_pct": _pct(Decimal(agg["count_ok"] or 0), Decimal((agg["count_ok"] or 0) + (agg["count_nok"] or 0) or 1)),
+            "taux_nok_pct": _pct(Decimal(agg["count_nok"] or 0), Decimal((agg["count_ok"] or 0) + (agg["count_nok"] or 0) or 1)),
             "count_hc": agg["count_hc"] or 0,
             "count_pc": agg["count_pc"] or 0,
             "count_no_load": agg["count_no_load"] or 0,

@@ -224,20 +224,17 @@ def fichier_non_lu(year: int, month: int, jour: date | None) -> dict | None:
 
 def raisons_sans_evaluation(codes) -> dict[str, str]:
     """Pourquoi un site n'a pas d'évaluation financière : les conditions de `_run_financial_evaluation` qu'il ne remplit pas, avec les noms
-    de la Gestion des sites. 155 sites facturés étaient dans ce cas en octobre 2026 (constat du 31/12/2026)."""
-    from billing.models import ContractSiteLink
+    de la Gestion des sites. 155 sites facturés étaient dans ce cas en octobre 2026 ; un contrat Senelec n'est plus exigé depuis le 31/12/2026."""
     from core.models import Site
 
     if not codes:
         return {}
-    lies = {s.strip().upper() for s in ContractSiteLink.objects.values_list("site__site_id", flat=True)}
     out = {}
     for sid, payeur, grid in Site.objects.values_list("site_id", "invoice_payment", "grid_fee"):
         code, payeur = sid.strip().upper(), (payeur or "").strip()
         if code not in codes:
             continue
-        m = ([] if code in lies else ["aucun contrat Senelec lié"]) + (
-            [] if payeur.lower() == "aktivco" else [f"« Paiement facture » = {payeur}, pas Aktivco" if payeur else "« Paiement facture » non renseigné"]) + (
+        m = ([] if payeur.lower() == "aktivco" else [f"« Paiement facture » = {payeur}, pas Aktivco" if payeur else "« Paiement facture » non renseigné"]) + (
             [] if grid is True else ["« Redevance Grid » à Non" if grid is False else "« Redevance Grid » non renseignée"])
         out[code] = " ; ".join(m) or "évaluation du mois à relancer"
     return out

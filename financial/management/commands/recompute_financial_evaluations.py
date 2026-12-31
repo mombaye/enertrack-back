@@ -52,7 +52,7 @@ class Command(BaseCommand):
                 result = _run_financial_evaluation(year, month)
                 self.stdout.write(
                     f"  {year}-{month:02d} : {result['processed']} site(s) — "
-                    f"{result['ok']} OK / {result['nok']} NOK"
+                    f"{result['ok']} OK / {result['nok']} NOK, {result['sans_contrat']} sans contrat Senelec"
                 )
             except Exception as e:
                 self.stdout.write(self.style.WARNING(f"  {year}-{month:02d} : échec — {e}"))

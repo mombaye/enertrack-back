@@ -231,8 +231,59 @@ class Ecarts(Base):
         facture(date(2026, 10, 2), **{c: {"load_w": 2000} for c in ("DKR_0001", "DKR_0006", "DKR_0010", "DKR_0011", "DKR_0012", "DKR_0013", "DKR_0014", "DKR_0099")})
         self.assertEqual({l["site_id"]: l["raison"] for l in FA.ecarts_du_mois(2026, 11)["lignes"] if l["raison"]}, {
             "DKR_0006": "combinaison absente du catalogue", "DKR_0010": "« Paiement facture » = Sonatel, pas Aktivco", "DKR_0011": "« Redevance Grid » à Non",
-            "DKR_0012": "« Paiement facture » non renseigné ; « Redevance Grid » non renseignée", "DKR_0013": "aucun contrat Senelec lié",
+            "DKR_0012": "« Paiement facture » non renseigné ; « Redevance Grid » non renseignée", "DKR_0013": "évaluation du mois à relancer",
             "DKR_0014": "évaluation du mois à relancer", "DKR_0099": "site absent de la Gestion des sites"})
+
+    def test_site_sans_contrat_senelec_evalue_sans_marge(self):
+        """31/12/2026 : fournisseur tiers ou pas de contrat, la redevance est due ; sans coût connu la marge reste n.d. et ne gonfle aucun total."""
+        from billing.models import ContractSiteLink
+        from esco.services.accueil import bloc_marge
+
+        for code, fiche in (("DKR_0020", "Fournisseurs Tiers"), ("DKR_0021", None), ("DKR_0022", "Prepaid"), ("DKR_0023", "x"), ("DKR_0024", "x")):
+            s = self.creer(code, **({"invoice_payment": "Sonatel"} if code == "DKR_0023" else {"grid_fee": False} if code == "DKR_0024" else {}))
+            Site.objects.filter(pk=s.pk).update(contract_number=fiche)
+            SiteMonthlyLoad.objects.create(site=s, year=2026, month=11, load_w=2000)
+        ContractSiteLink.objects.filter(site__site_id__in=["DKR_0020", "DKR_0021", "DKR_0022", "DKR_0023", "DKR_0024"]).delete()
+        ContractSiteLink.objects.create(numero_compte_contrat="Prepaid", site=Site.objects.get(site_id="DKR_0022"))
+        avant, pilotage = self.api.get("/api/financial/evaluations/stats/", {"year": 2026, "month": 11}).json(), bloc_marge(2026, 11)
+        r = _run_financial_evaluation(2026, 11)
+        self.assertEqual(r["sans_contrat"], 3)
+        evs = {e.site.site_id: e for e in FinancialEvaluation.objects.select_related("site").filter(year=2026, month=11)}
+        self.assertFalse({"DKR_0023", "DKR_0024"} & set(evs))                          # Sonatel paie, ou pas de redevance Grid : toujours exclus
+        for code, dit in (("DKR_0020", "« Fournisseurs Tiers »"), ("DKR_0021", "contrat non renseigné"), ("DKR_0022", "« Prepaid »")):
+            e = evs[code]
+            self.assertEqual((e.redevance, e.montant_base_calcul, e.marge, e.marge_statut, e.calculation_source, e.is_provisional),
+                             (D("200000"), None, None, None, "NO_DATA", True))
+            self.assertIn(dit, e.calculation_warning)
+            self.assertIn("marge n.d.", e.calculation_warning)
+        self.assertNotIn("contrat", evs["DKR_0001"].calculation_warning)
+        fiche = self.api.get("/api/financial/evaluations/DKR_0020/detail/", {"year": 2026, "month": 11}).json()
+        self.assertEqual((fiche["summary"]["total_marge"], fiche["history"][0]["marge"], D(fiche["history"][0]["redevance"])), (None, None, D("200000")))
+        apres = self.api.get("/api/financial/evaluations/stats/", {"year": 2026, "month": 11}).json()
+        self.assertEqual([apres[k] for k in ("total_marge", "total_facture", "count_ok", "count_nok")], [avant[k] for k in ("total_marge", "total_facture", "count_ok", "count_nok")])
+        self.assertEqual((D(apres["total_redevance"]) - D(avant["total_redevance"]), D(apres["redevance_sans_cout"]) - D(avant["redevance_sans_cout"]),
+                          apres["count_sans_cout"] - avant["count_sans_cout"]), (D("600000"), D("600000"), 3))
+        p = bloc_marge(2026, 11)
+        self.assertEqual([p[k] for k in ("redevance_grid", "cout_grid_ht", "marge_grid")], [pilotage[k] for k in ("redevance_grid", "cout_grid_ht", "marge_grid")])
+        m = self.api.get("/api/financial/dashboard/factures-vs-redevances/", {"year": 2026, "month": 11}).json()[0]
+        self.assertEqual((m["redevance_sans_cout"], m["count_sans_cout"]), (apres["redevance_sans_cout"], apres["count_sans_cout"]))
+        facture(date(2026, 10, 2), DKR_0001={"load_w": 2000}, DKR_0020={"load_w": 2000}, DKR_0021={"load_w": 2000, "redevance": 0})
+        out = StringIO()
+        call_command("sync_redevances_facturees", mois="2026-11", stdout=out)
+        self.assertIn("évalués sans contrat Senelec : 2 sites, redevance EnerTrack 400 000 F", out.getvalue().replace("\u202f", " ").replace("\xa0", " "))
+        self.assertIn("(DKR_0021)", out.getvalue())
+
+    def test_site_sans_contrat_avec_un_cout_estime_a_une_marge(self):
+        """Un coût connu suffit : montant de l'estimation, ou provision du lot validé par le Grid Manager."""
+        from billing.models import ContractSiteLink
+        from estimation.models import EstimationBatch, EstimationResult
+
+        ContractSiteLink.objects.filter(site=self.site).delete()
+        b = EstimationBatch.objects.create(year=2026, month=11, status="DONE")
+        EstimationResult.objects.create(batch=b, site=self.site, montant_estime=D("150000"))
+        _run_financial_evaluation(2026, 11)
+        e = FinancialEvaluation.objects.get(site=self.site, year=2026, month=11)
+        self.assertEqual((e.marge, e.marge_statut, e.calculation_source), (D("100000"), "OK", "ESTIMATION_ONLY"))
 
     def test_api_liste_et_export(self):
         url = "/api/financial/ecarts-redevance/"

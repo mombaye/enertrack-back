@@ -37,6 +37,20 @@ class Command(BaseCommand):
             self.stdout.write(f"      sans redevance, {raison} : {len(ls)} sites, {_nb(sum(l['aktivco']['mois_entier'] or 0 for l in ls))} F facturés "
                               f"({', '.join(l['site_id'] for l in ls[:8])}{'…' if len(ls) > 8 else ''})")
 
+    def sans_contrat(self, lignes):
+        """Sites évalués sans contrat Senelec : ce que la règle du 31/12/2026 ajoute, et ceux qu'Aktivco ne facture pas pour le Grid."""
+        from billing.models import ContractSiteLink
+
+        lies = {s for s in ContractSiteLink.objects.values_list("site__site_id", flat=True)}
+        ls = [l for l in lignes if l["evalue"] and l["site_id"] not in lies]
+        if not ls:
+            return
+        self.stdout.write(f"      évalués sans contrat Senelec : {len(ls)} sites, redevance EnerTrack {_nb(sum(l['enertrack']['redevance'] or 0 for l in ls))} F")
+        non = [l for l in ls if l["cause"] in ("NON_FACTURE", "ABSENT_FACTURE")]
+        if non:
+            self.stdout.write(f"         dont non facturés par Aktivco pour le Grid : {len(non)} sites, {_nb(sum(l['enertrack']['redevance'] or 0 for l in non))} F "
+                              f"({', '.join(l['site_id'] for l in non[:20])}{'…' if len(non) > 20 else ''})")
+
     def handle(self, *a, **o):
         from financial.views import EcartsRedevanceView
 
@@ -76,6 +90,7 @@ class Command(BaseCommand):
             for k, v in sorted(r["causes"].items(), key=lambda c: -c[1]["sites"]):
                 w(f"      {EcartsRedevanceView.LIBELLES[k]:<42} {v['sites']:>5} sites" + (f"  {_nb(v['ecart'])} F" if v["ecart"] else ""))
             self.sans_redevance(r["lignes"])
+            self.sans_contrat(r["lignes"])
             w("   origine du load : " + ", ".join(f"{k} {n}" for k, n in sorted(r["loads"].items())) if r["loads"] else "   aucun load")
             for l in [l for l in r["lignes"] if l["ecart"]][:max(0, o["exemples"])]:
                 e, f = l["enertrack"], l["aktivco"]
