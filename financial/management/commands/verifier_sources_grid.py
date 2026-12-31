@@ -3,24 +3,28 @@
     python manage.py verifier_sources_grid                       # dernier mois terminé
     python manage.py verifier_sources_grid --mois 2026-11 --factures 300 --sites 40
     python manage.py verifier_sources_grid --sans-snowflake      # base seulement
+    python manage.py verifier_sources_grid --liste > sites_sans_mesure.csv    # sites sans mesure, un motif par site, pour Excel
 
 OK / KO, et INFO pour ce qui est à savoir. Un mois sans aucune donnée est dit tel quel, jamais compté comme juste.
 Code de sortie 1 s'il reste un KO.
 """
 from __future__ import annotations
 
-from collections import Counter
+import csv
+import io
+from collections import Counter, defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import Q
+from django.db.models import F, Max, Q
 from django.utils import timezone
 
 TOLERANCE = Decimal("0.005")       # écart relatif admis entre la valeur gardée et la relecture
 RETARD_MAX_J = 3
+TAILLE_LOT = 500
 
 
 def _egal(a, b) -> bool:
@@ -38,6 +42,7 @@ class Command(BaseCommand):
         parser.add_argument("--sites", type=int, default=40, help="sites relus dans le détail et la fiche 360")
         parser.add_argument("--factures", type=int, default=300, help="factures certifiées relues sur Snowflake")
         parser.add_argument("--sans-snowflake", action="store_true")
+        parser.add_argument("--liste", action="store_true", help="n'écrit que la liste des sites sans mesure, en CSV")
 
     def _l(self, etat, texte):
         self.n[etat] += 1
@@ -54,7 +59,10 @@ class Command(BaseCommand):
             d = (timezone.localdate().replace(day=1) - timedelta(days=1)).replace(day=1)
         self.an, self.mois, self.per = d.year, d.month, f"{d:%Y-%m}"
         self.o = o
+        if o["liste"]:
+            return self._liste()
         for titre, f in (("Connexion", self._connexion), (f"Conso & estimation · {self.per}", self._conso),
+                         (f"Sites Aktivco avec redevance Grid sans mesure · {self.per}", self._sans_mesure), (f"Solaire · {self.per}", self._solaire),
                          (f"Évaluation financière, détail d'un site · {self.per}", self._detail),
                          (f"Fiche site 360 · {self.per}", self._fiche), ("Factures & certification", self._certification),
                          ("Estimation", self._estimation), ("Sources & synchronisation", self._sources)):
@@ -109,10 +117,126 @@ class Command(BaseCommand):
                 f"ACM {q.filter(fms_acm_kwh__isnull=False).count()}, solaire {q.filter(solar_kwh__isnull=False).count()}, "
                 f"réseau {q.filter(grid_dispo_h_jour__isnull=False).count()}")
         attendus = Site.objects.filter(invoice_payment__iexact="Aktivco", grid_fee=True)
-        sans = sorted(attendus.exclude(pk__in=q.filter(conso).values("site_id")).values_list("site_id", flat=True))
-        self._l("INFO", f"{len(sans)} sites Aktivco avec redevance Grid sans mesure" + (f" ({', '.join(sans[:8])}{'…' if len(sans) > 8 else ''})" if sans else ""))
         hors = Site.objects.exclude(pk__in=attendus.values("pk")).exclude(pk__in=q.values("site_id")).count()
         self._l("INFO", f"{hors} autres sites (payeur différent ou sans redevance Grid) : non lus par la synchronisation, leur fiche affiche « n.d. »")
+
+    # ── Sites sans mesure : le motif de chacun ───────────────────────────────────────────────────────────────────────────────
+    def _jours_snowflake(self, sites):
+        """{site: (jours, jours avec énergie lue, jours > 0,1 kWh, jours où la présence du compteur est inconnue)}, ou None si non lu."""
+        if self.o["sans_snowflake"] or not sites:
+            return None
+        from certification.services.snowflake_service import SnowflakeService
+
+        fin = (date(self.an, self.mois, 28) + timedelta(days=4)).replace(day=1)
+        lus = {}
+        try:
+            sf = SnowflakeService()
+            conn = sf._connect()
+            try:
+                cur = conn.cursor()
+                for i in range(0, len(sites), TAILLE_LOT):
+                    lot = sites[i:i + TAILLE_LOT]
+                    cur.execute(f"""SELECT SITE_ID, COUNT(*), COUNT(GRID_ENERGY_CONSO_PER_DAY), COUNT_IF(GRID_ENERGY_CONSO_PER_DAY > 0.1),
+                                           COUNT_IF(METERING_AC_UNAVAILABILITY_H IS NULL)
+                                    FROM {sf.database}.{sf.schema}.GRID_REPORT
+                                    WHERE SITE_ID IN ({",".join(["%s"] * len(lot))}) AND DATE >= %s AND DATE < %s
+                                    GROUP BY SITE_ID""", (*lot, date(self.an, self.mois, 1), fin))
+                    lus.update({r[0]: tuple(int(x or 0) for x in r[1:5]) for r in cur.fetchall()})
+            finally:
+                conn.close()
+        except Exception as e:      # la liste reste utile sans ce détail
+            self.stderr.write(f"Détail des jours non lu sur Snowflake ({type(e).__name__}).")
+            return None
+        return lus
+
+    @staticmethod
+    def _motif(site, m, jours):
+        """Motif d'un site sans mesure Grid ni ACM. `jours` : détail Snowflake du site, None s'il n'a pas été lu."""
+        from financial.views import etat_reseau
+
+        if etat_reseau(m or {}, site["raccordement_grid"])["grid_etat"] == "HORS_RESEAU":
+            return "Déclaré hors réseau : mesure non attendue, redevance Grid à vérifier"
+        if m is None or m["grid_jours_mesures"] is None:
+            return "Aucun relevé du réseau sur Snowflake : raccordement à la supervision à vérifier"
+        if m["grid_jours_mesures"] == 0:
+            return "Compteur muet tout le mois : compteur ou communication à contrôler"
+        if m["grid_dispo_h_jour"] is None:
+            return "Moins de 3 jours relevés dans le mois"
+        if jours and jours[2]:
+            return "Réseau relevé, moins de 3 jours avec une consommation"
+        if m["grid_dispo_h_jour"] < 1:
+            if jours is None:
+                return "Réseau à moins de 1 h par jour (détail des jours non lu sur Snowflake)"
+            if jours[3] >= jours[0]:
+                return "Réseau à 0 h, sans preuve que le compteur marchait"
+            return "Réseau coupé (moins de 1 h par jour), compteur en marche"
+        if jours is None:
+            return "Réseau présent, aucune consommation lue : compteur à contrôler"
+        if not jours[1]:
+            return "Réseau présent, énergie jamais transmise : compteur à contrôler"
+        return "Réseau présent, énergie comptée à 0 kWh : compteur à contrôler"
+
+    def _sites_sans_mesure(self):
+        from core.models import Site
+        from financial.models import FinancialConsoMonthly as FC
+
+        conso = Q(fms_grid_kwh__isnull=False) | Q(fms_acm_kwh__isnull=False)
+        sites = list(Site.objects.filter(invoice_payment__iexact="Aktivco", grid_fee=True).exclude(
+            pk__in=self._mesures().filter(conso).values("site_id")).order_by("site_id").values("pk", "site_id", "name", "zone", "raccordement_grid"))
+        pks = [s["pk"] for s in sites]
+        par = {m["site_id"]: m for m in self._mesures().filter(site_id__in=pks).values(
+            "site_id", "grid_jours_mesures", "grid_dispo_h_jour", "grid_coupures", "acm_reculs")}
+        dernier = dict(FC.objects.filter(conso, site_id__in=pks).annotate(n=F("year") * 12 + F("month") - 1).order_by()
+                       .values_list("site_id").annotate(Max("n")))
+        jours = self._jours_snowflake([s["site_id"] for s in sites])
+        for s in sites:
+            m, j = par.get(s["pk"]), None if jours is None else jours.get(s["site_id"], (0, 0, 0, 0))
+            n = dernier.get(s["pk"])
+            s.update(motif=self._motif(s, m, j), mesure=m or {}, jours=j, dernier=None if n is None else f"{n // 12}-{n % 12 + 1:02d}")
+        return sites
+
+    def _sans_mesure(self):
+        sites = self._sites_sans_mesure()
+        if not sites:
+            return self._l("OK", "tous les sites attendus ont une mesure")
+        par = defaultdict(list)
+        for s in sites:
+            par[s["motif"]].append(s["site_id"])
+        self._l("INFO", f"{len(sites)} sites, dont {sum(s['dernier'] is None for s in sites)} jamais mesurés depuis que la synchronisation existe")
+        for motif, ids in sorted(par.items(), key=lambda x: (-len(x[1]), x[0])):
+            self.stdout.write(f"        {len(ids):4}  {motif} ({', '.join(ids[:5])}{'…' if len(ids) > 5 else ''})")
+        self.stdout.write("        Liste complète pour Excel : ajouter --liste > sites_sans_mesure.csv")
+
+    def _liste(self):
+        out = io.StringIO()
+        w = csv.writer(out, delimiter=";", lineterminator="\n")
+        w.writerow(["Site", "Nom", "Zone", "Mois", "Motif", "Raccordement", "Jours relevés", "Réseau (h/jour)", "Coupures",
+                    "Jours avec consommation", "Index ACM revenu en arrière", "Dernier mois mesuré"])
+        for s in self._sites_sans_mesure():
+            m, j = s["mesure"], s["jours"]
+            v = lambda x: "n.d." if x is None else str(x).replace(".", ",")  # noqa: E731
+            w.writerow([s["site_id"], s["name"], s["zone"], self.per, s["motif"], s["raccordement_grid"] or "n.d.", v(m.get("grid_jours_mesures")),
+                        v(m.get("grid_dispo_h_jour")), v(m.get("grid_coupures")), v(None if j is None else j[2]),
+                        f"{m['acm_reculs']} fois" if m.get("acm_reculs") else "", s["dernier"] or "jamais"])
+        self.stdout.write("\ufeff" + out.getvalue(), ending="")
+
+    def _solaire(self):
+        from financial.models import FinancialEvaluation
+        from financial.services.conso_service import solaire_mesure
+        from financial.views import _compute_solar_target
+
+        lignes = list(self._mesures().filter(solar_kwh__isnull=False).values_list("site_id", "site__site_id", "solar_kwh", "unavail_hours"))
+        if not lignes:
+            return self._l("INFO", "aucune valeur solaire ce mois")
+        typo = dict(FinancialEvaluation.objects.filter(year=self.an, month=self.mois).values_list("site_id", "typology"))
+        nd = [s for _, s, k, h in lignes if solaire_mesure(k, h)[0] is None]
+        zero = [(pk, s) for pk, s, k, h in lignes if k == 0 and solaire_mesure(k, h)[0] is not None]
+        equipes = sorted(s for pk, s in zero if _compute_solar_target(typo.get(pk), None, 30) is not None)
+        self._l("OK", f"{len(lignes) - len(nd) - len(zero)} sites produisent, {len(nd)} affichés « n.d. » (supervision absente 25 jours ou plus), "
+                f"{len(zero)} à 0 kWh avec une supervision")
+        if equipes:
+            self._l("INFO", f"{len(equipes)} de ces sites à 0 kWh ont un équipement solaire dans leur typologie : production à contrôler "
+                    f"({', '.join(equipes[:8])}{'…' if len(equipes) > 8 else ''})")
 
     def _echantillon(self):
         """Sites mesurés répartis sur toute la liste, pas seulement les premiers."""

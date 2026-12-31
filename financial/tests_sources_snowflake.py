@@ -1,4 +1,5 @@
 """31/12/2026 : les rubriques GRID lisent toutes la mesure mensuelle Snowflake (détail d'un site, fiche 360, sources)."""
+import csv
 from datetime import date, timedelta
 from decimal import Decimal
 from io import StringIO
@@ -13,7 +14,7 @@ from core.models import Site
 from esco.services import ecrans as ECR
 from esco.services.fraicheur import sources_import
 from esco.tests_ecrans_grid import EcransBase
-from financial.models import FinancialConsoMonthly, FinancialConsoSyncRun
+from financial.models import FinancialConsoMonthly, FinancialConsoSyncRun, FinancialEvaluation
 
 D = Decimal
 URL = "/api/financial/evaluations/{}/detail/"
@@ -93,6 +94,89 @@ class SourcesSnowflake(EcransBase):
         self.assertEqual(lire()["etat"], "EN_RETARD")
         CertificationResult.objects.update(fms_available=False)
         self.assertEqual((lire()["etat"], lire()["derniere_date"]), ("JAMAIS", None))
+
+    def test_solaire_a_zero_sans_supervision_est_nd_partout(self):
+        lire = lambda: (self.detail()[0][10], ECR._lignes_conso(2026, 10, site="DKR_0001")[0],  # noqa: E731
+                        ECR.historique_site("DKR_0001", aujourd_hui=date(2026, 12, 5))["lignes"][0])
+        for kwh, absence, attendu in ((0, 700, None), (0, 600, None), (0, 599, 0), (0, None, 0), (35, 700, 35), (None, 744, None)):
+            FinancialConsoMonthly.objects.update(solar_kwh=kwh, unavail_hours=absence)
+            detail, suivi, fiche = lire()
+            valeurs = [None if v is None else float(v) for v in (detail["solar_kwh"], suivi["solar_kwh"], fiche["solaire_kwh"])]
+            self.assertEqual(valeurs, [attendu] * 3, (kwh, absence))
+            motifs = {detail["solar_motif"], suivi["solar_motif"], fiche["solaire_motif"]}
+            self.assertEqual(len(motifs), 1)
+            self.assertEqual("Supervision solaire absente" in str(motifs.pop()), kwh == 0 and attendu is None, (kwh, absence))
+        FinancialConsoMonthly.objects.update(solar_kwh=0, unavail_hours=700)
+        detail, _, fiche = lire()
+        self.assertIn("absente 29 jours", detail["solar_motif"])
+        self.assertEqual((detail["unavail_hours"], fiche["part_solaire_pct"]), (700.0, None))
+        self.assertEqual(FinancialConsoMonthly.objects.get().solar_kwh, 0)                             # la valeur lue sur Snowflake reste en base
+        self.assertEqual(ECR.conso_synthese((2026, 10))["kpis"]["nb_solaire"], 0)
+        texte = self.api.get("/api/financial/suivi-conso/", {"year_start": 2026, "month_start": 10, "year_end": 2026, "month_end": 10, "export": "csv",
+                                                             "columns": "site_id,solar_kwh,solar_motif"}).content.decode("utf-8-sig")
+        self.assertIn("DKR_0001,,Supervision solaire absente 29 jours", texte)
+
+    def test_sites_sans_mesure_par_motif(self):
+        cas = {  # site: (raccordement, jours relevés, h/jour, détail Snowflake, motif attendu)
+            "DKR_0201": ("Off Grid", 30, 0, (30, 30, 0, 0), "Déclaré hors réseau"),
+            "DKR_0202": ("On Grid", None, None, None, "Aucun relevé du réseau"),
+            "DKR_0203": ("On Grid", 0, None, (30, 0, 0, 0), "Compteur muet"),
+            "DKR_0204": ("On Grid", 2, None, (2, 2, 0, 0), "Moins de 3 jours relevés"),
+            "DKR_0205": ("On Grid", 30, 0, (30, 30, 0, 0), "Réseau coupé"),
+            "DKR_0206": ("On Grid", 30, 0, (30, 30, 0, 30), "Réseau à 0 h, sans preuve"),
+            "DKR_0207": ("On Grid", 30, 22, (30, 0, 0, 0), "énergie jamais transmise"),
+            "DKR_0208": ("On Grid", 30, 22, (30, 30, 0, 0), "énergie comptée à 0 kWh"),
+            "DKR_0209": ("On Grid", 30, 22, (30, 30, 2, 0), "moins de 3 jours avec une consommation"),
+            "DKR_0210": ("", "pas de ligne", None, None, "Aucun relevé du réseau"),
+        }
+        Site.objects.update(invoice_payment="Sonatel")
+        for sid, (racc, jours, dispo, _, _) in cas.items():
+            s = Site.objects.create(site_id=sid, name=f"Site; {sid}", zone="DKR", raccordement_grid=racc, invoice_payment="Aktivco", grid_fee=True)
+            if jours != "pas de ligne":
+                FinancialConsoMonthly.objects.create(site=s, year=2026, month=10, grid_jours_mesures=jours, grid_dispo_h_jour=dispo,
+                                                     acm_reculs=2 if sid == "DKR_0208" else None)
+        mesure = Site.objects.create(site_id="DKR_0299", name="Mesuré", zone="DKR", invoice_payment="Aktivco", grid_fee=True)
+        FinancialConsoMonthly.objects.create(site=mesure, year=2026, month=10, fms_acm_kwh=5)
+        FinancialConsoMonthly.objects.create(site=Site.objects.get(site_id="DKR_0203"), year=2025, month=12, fms_grid_kwh=80)
+
+        def liste(*a):
+            out = StringIO()
+            call_command("verifier_sources_grid", "--mois", "2026-10", "--liste", *a, stdout=out, stderr=StringIO())
+            t = out.getvalue()
+            self.assertTrue(t.startswith("\ufeffSite;"))
+            return {x["Site"]: x for x in csv.DictReader(StringIO(t[1:]), delimiter=";")}
+
+        with mock.patch("certification.services.snowflake_service.SnowflakeService._connect") as conn:
+            conn.return_value.cursor.return_value.fetchall.return_value = [(s, *c[3]) for s, c in cas.items() if c[3]]
+            lignes = liste()
+            requete, valeurs = conn.return_value.cursor.return_value.execute.call_args[0]
+        self.assertTrue(requete.strip().startswith("SELECT"))
+        self.assertEqual(valeurs[-2:], (date(2026, 10, 1), date(2026, 11, 1)))
+        self.assertEqual(sorted(lignes), sorted(cas))                                                # le site mesuré n'y est pas
+        for sid, c in cas.items():
+            self.assertIn(c[4], lignes[sid]["Motif"], sid)
+        self.assertEqual((lignes["DKR_0203"]["Dernier mois mesuré"], lignes["DKR_0205"]["Dernier mois mesuré"]), ("2025-12", "jamais"))
+        self.assertEqual((lignes["DKR_0208"]["Index ACM revenu en arrière"], lignes["DKR_0208"]["Réseau (h/jour)"], lignes["DKR_0202"]["Réseau (h/jour)"]),
+                         ("2 fois", "22,00", "n.d."))
+        self.assertEqual(lignes["DKR_0201"]["Nom"], "Site; DKR_0201")
+        # Snowflake coupé : la liste sort quand même, avec ce que la base sait
+        with mock.patch("certification.services.snowflake_service.SnowflakeService._connect", side_effect=RuntimeError("compte secret")):
+            self.assertIn("détail des jours non lu", liste()["DKR_0206"]["Motif"])
+        self.assertIn("aucune consommation lue", liste("--sans-snowflake")["DKR_0207"]["Motif"])      # jamais « 0 kWh » sans l'avoir lu
+
+        t = self.verifier("--sans-snowflake")[1]
+        self.assertIn("10 sites, dont 9 jamais mesurés", t)
+        self.assertIn("   2  Aucun relevé du réseau sur Snowflake", t)
+
+    def test_bloc_solaire_de_la_commande(self):
+        for i, (kwh, absence, typo) in enumerate(((90, 0, "D2_GG S1"), (0, 700, "D2_GG S1"), (0, 10, "D2_GG S1"), (0, 10, "A_Ax_PS")), 1):
+            s = Site.objects.create(site_id=f"DKR_030{i}", name="S", zone="DKR")
+            FinancialConsoMonthly.objects.create(site=s, year=2026, month=10, solar_kwh=kwh, unavail_hours=absence)
+            FinancialEvaluation.objects.create(site=s, year=2026, month=10, typology=typo)
+        t = self.verifier("--sans-snowflake")[1]
+        self.assertIn("2 sites produisent, 1 affichés « n.d. »", t)                                   # DKR_0001 produit aussi
+        self.assertIn("2 à 0 kWh avec une supervision", t)
+        self.assertIn("1 de ces sites à 0 kWh ont un équipement solaire dans leur typologie : production à contrôler (DKR_0303)", t)
 
     def verifier(self, *a):
         out = StringIO()

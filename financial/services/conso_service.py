@@ -26,6 +26,17 @@ COMPTEUR_MUET_H = 23   # heures sans mesure AC dans la journée à partir desque
 RECUL_MIN_KWH = 0.5    # baisse de l'index AC à partir de laquelle il est considéré comme revenu en arrière
 # Validé le 30/12/2026 : ce que l'écran doit signaler avec la mesure (jours mesurés, index revenu en arrière)
 CHAMPS_MESURE = ("grid_mode", "grid_jours_conso", "acm_reculs")
+# 31/12/2026 : supervision solaire absente 25 jours ou plus dans le mois. Snowflake donne alors 0 kWh, qui n'est pas une production
+# mesurée (189 sites en novembre 2026).
+SOLAIRE_ABSENT_H = 25 * 24
+
+
+def solaire_mesure(kwh, absence_h) -> tuple:
+    """(production, motif) : un 0 kWh sans supervision devient n.d. avec son motif. Un 0 supervisé et toute production lue restent."""
+    if kwh is None or float(kwh) != 0 or absence_h is None or float(absence_h) < SOLAIRE_ABSENT_H:
+        return kwh, None
+    jours = min(int(float(absence_h) // 24), 31)
+    return None, f"Supervision solaire absente {jours} jours dans le mois : production non mesurée (Snowflake affiche 0)."
 
 
 class FinancialConsoService:
@@ -51,6 +62,7 @@ class FinancialConsoService:
                 "fms_acm_kwh":   Decimal|None,
                 "solar_kwh":     float|None,
                 "unavail_hours": float|None,
+                "solar_motif":   str|None, pourquoi le solaire est n.d. (supervision absente)
                 "grid_mode", "grid_jours_conso", "acm_reculs": comment la mesure a été obtenue
                 "grid_jours_mesures", "grid_dispo_h_jour", "grid_coupures", "grid_coupures_min": état du réseau, None si non mesuré
             }}
@@ -72,10 +84,12 @@ class FinancialConsoService:
         result: dict[tuple, dict] = {}
         for row in qs:
             key = (row["site__site_id"], row["year"], row["month"])
+            solaire, motif_solaire = solaire_mesure(row["solar_kwh"], row["unavail_hours"])
             result[key] = {
                 "fms_grid_kwh":  row["fms_grid_kwh"],
                 "fms_acm_kwh":   row["fms_acm_kwh"],
-                "solar_kwh":     float(row["solar_kwh"]) if row["solar_kwh"] is not None else None,
+                "solar_kwh":     float(solaire) if solaire is not None else None,
+                "solar_motif":   motif_solaire,
                 "unavail_hours": float(row["unavail_hours"]) if row["unavail_hours"] is not None else None,
                 **{c: row[c] for c in (*CHAMPS_MESURE, *CHAMPS_RESEAU)},
             }

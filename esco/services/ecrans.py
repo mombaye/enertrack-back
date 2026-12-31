@@ -256,7 +256,7 @@ def historique_site(site_id: str, nb: int = 6, aujourd_hui: date | None = None) 
                        "mesure_motif": r.get("fms_acm_motif") if fms is None else None,
                        **{c: r.get(c) for c in ("grid_dispo_h_jour", "grid_coupures", "grid_motif")},
                        "ecart_pct": round((fms / fac - 1) * 100, 1) if fac and fms is not None else None,
-                       "solaire_kwh": sol, "solaire_cible_kwh": cible, "litres_ge": litres.get(p), "cout_kwh": _num(r.get("cout_moyen_kwh")),
+                       "solaire_kwh": sol, "solaire_motif": r.get("solar_motif"), "solaire_cible_kwh": cible, "litres_ge": litres.get(p), "cout_kwh": _num(r.get("cout_moyen_kwh")),
                        "part_solaire_pct": round(100 * sol / (sol + fac), 1) if sol is not None and fac is not None and sol + fac > 0 else None,
                        "certification": certif.get(p)})
     return {"site_id": site_id, "lignes": lignes[:nb]}

@@ -426,7 +426,12 @@ class Command(BaseCommand):
             self.note("À VOIR", f"{len(chevauche)} contrat(s) avec des factures qui se chevauchent : la conso facturée peut être comptée deux fois", chevauche)
 
         # Mesures : ce que l'écran montre est la valeur enregistrée, sinon celle du lot d'estimation
-        base = {x["site__site_id"]: x for x in FinancialConsoMonthly.objects.filter(year=an, month=m).values("site__site_id", "fms_grid_kwh", "fms_acm_kwh", "solar_kwh")}
+        from financial.services.conso_service import solaire_mesure
+
+        base = {x["site__site_id"]: x for x in FinancialConsoMonthly.objects.filter(year=an, month=m).values(
+            "site__site_id", "fms_grid_kwh", "fms_acm_kwh", "solar_kwh", "unavail_hours")}
+        for x in base.values():
+            x["solar_kwh"] = solaire_mesure(x["solar_kwh"], x["unavail_hours"])[0]          # 0 sans supervision : n.d. à l'écran
         faux = [(s, lib, f"{c} : écran {_n(r[c])}, enregistré {_n(base[s][c])}") for s, r in lignes.items() if s in base
                 for c in ("fms_grid_kwh", "fms_acm_kwh", "solar_kwh") if base[s][c] is not None and not pareil(f(r[c]), base[s][c], 0.002)]
         self.verdict(faux, sum(1 for s in lignes if s in base), "mesures affichées = mesures enregistrées")

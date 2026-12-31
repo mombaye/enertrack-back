@@ -2035,6 +2035,7 @@ class SiteMargeDetailView(APIView):
             row["fms_grid_ramene"] = grid is not None and m.get("grid_mode") == "extrapol"
             row["fms_acm_motif"]   = motif_acm(m["acm_reculs"]) if m.get("acm_reculs") else None
             row["solar_kwh"]       = m.get("solar_kwh")
+            row["solar_motif"]     = m.get("solar_motif")
             row["unavail_hours"]   = m.get("unavail_hours")
             row.update(etat_reseau(m, site.raccordement_grid))
 
@@ -2241,6 +2242,7 @@ class SiteMargeDetailView(APIView):
                         "cible_kwh":        row.get("cible_kwh"),
                         # Solar
                         "solar_kwh":           row.get("solar_kwh"),
+                        "solar_motif":         row.get("solar_motif"),
                         "solar_target_kwh":    row.get("solar_target_kwh"),  # ← NEW
                         "unavail_hours":       row.get("unavail_hours"),
                     }
@@ -2815,6 +2817,7 @@ class SuiviConsoView(APIView):
 
                 # Solaire
                 "solar_kwh": fmt(efms.get("solar_kwh")),
+                "solar_motif": efms.get("solar_motif"),
                 "solar_target": fmt(solar_target),
                 "unavail_hours": efms.get("unavail_hours"),
 
@@ -2891,6 +2894,7 @@ class SuiviConsoView(APIView):
                 ("fms_acm_motif", "ACM : motif si vide"),
                 ("load_repris_de", "Load repris du mois"),
                 ("load_origine", "Origine du load"),
+                ("solar_motif", "Solaire : motif si vide"),
             ]
             DEFAULT_EXPORT_KEYS = [
                 "site_id", "site_name", "zone", "year", "month", "nb_jours",
