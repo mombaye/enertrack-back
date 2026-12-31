@@ -1,31 +1,17 @@
 # financial/services/conso_service.py
 """
-FinancialConsoService
-─────────────────────
-Récupère les consommations (FMS/ACM) et la production solaire
-pour un site sur une plage de mois.
+FinancialConsoService : consommations mesurées (Grid, compteur AC), production solaire et état du réseau, par site et par mois.
 
-Stratégie par mois :
-  1. LOCAL  → CertificationResult (déjà calculé lors d'un batch de certification)
-  2. SYNC   → FinancialConsoMonthly (synchronisé depuis Snowflake par la commande
-              `sync_financial_conso` — plus AUCUN appel Snowflake live dans le
-              chemin de requête HTTP, cf. migration perf du 2026-07)
+Source unique : Snowflake. `sync_financial_conso` lit Snowflake (`_fetch_remote_bulk`) et remplit FinancialConsoMonthly ; les
+écrans lisent cette table par `fetch_bulk_for_list`, jamais Snowflake en direct. Conso & estimation, le détail d'un site en
+Évaluation financière, la fiche site 360 et Pilotage ESCO affichent donc la même mesure pour un même site et un même mois.
 
-Depuis le 2026-08 : plus AUCUNE source SQL Server — le Solaire venait de
-SQL2-ProdDB.silver.fact_solar_mth (en pratique injoignable, jamais mis à
-jour dans cet environnement) et a été remplacé par une table Snowflake
-équivalente, sur la même base que Grid/ACM (voir `_fetch_remote_bulk`).
-
-`_fetch_remote_bulk` (les requêtes live Snowflake, chunkées 400 sites)
-n'est plus appelée que par la commande de synchronisation
-`financial/management/commands/sync_financial_conso.py` — jamais depuis une vue.
-
-Retourne un dict {month: ConsoMonthData} consommable directement dans SiteMargeDetailView.
+31/12/2026 : le détail d'un site prenait d'abord la mesure de la certification. Elle porte sur la période d'une facture, rangée au
+mois de son échéance, et non sur le mois consommé : cette lecture est retirée (la certification garde son propre onglet).
 """
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 from typing import Optional
@@ -42,102 +28,9 @@ RECUL_MIN_KWH = 0.5    # baisse de l'index AC à partir de laquelle il est consi
 CHAMPS_MESURE = ("grid_mode", "grid_jours_conso", "acm_reculs")
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# DATA CLASSES
-# ─────────────────────────────────────────────────────────────────────────────
-
-@dataclass
-class ConsoMonthData:
-    month:              int
-    period_label:       str               # "2025-03"
-
-    # FMS / ACM
-    conso_fms_kwh:      Optional[Decimal] = None   # Grid Report (FMS)
-    conso_acm_kwh:      Optional[Decimal] = None   # AC Meter
-    ratio_fms:          Optional[Decimal] = None   # ratio FMS / Sénélec
-    fms_available:      bool              = False
-    acm_available:      bool              = False
-    fms_source:         str               = "none"  # "local" | "synced" | "none"
-    acm_source:         str               = "none"
-
-    # Solar
-    solar_kwh:          Optional[float]   = None
-    unavail_hours:      Optional[float]   = None
-    solar_source:       str               = "none"  # "synced" | "none"
-
-    # Meta
-    date_debut:         Optional[date]    = None
-    date_fin:           Optional[date]    = None
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# SERVICE
-# ─────────────────────────────────────────────────────────────────────────────
-
 class FinancialConsoService:
-    """
-    Usage dans SiteMargeDetailView :
-
-        svc = FinancialConsoService(site_id, year, month_start, month_end)
-        conso_map = svc.fetch()   # → dict[int, ConsoMonthData]
-
-        for row in billing_rows:
-            data = conso_map.get(row["month"], ConsoMonthData(row["month"], row["period"]))
-            row["conso_fms_kwh"]   = str(data.conso_fms_kwh) if data.conso_fms_kwh else None
-            row["conso_acm_kwh"]   = str(data.conso_acm_kwh) if data.conso_acm_kwh else None
-            row["ratio_fms"]       = str(data.ratio_fms)     if data.ratio_fms     else None
-            row["fms_available"]   = data.fms_available
-            row["acm_available"]   = data.acm_available
-            row["solar_kwh"]       = data.solar_kwh
-            row["unavail_hours"]   = data.unavail_hours
-            row["conso_fms_source"] = data.fms_source
-    """
-
     # Timeout pour les requêtes SQL Remote (en secondes) — utilisé par _fetch_remote_bulk
     REMOTE_TIMEOUT = 10
-
-    def __init__(
-        self,
-        site_id: str,
-        year: int,
-        month_start: int,
-        month_end: int,
-        billing_rows: list[dict] | None = None,
-    ):
-        self.site_id     = site_id
-        self.year        = year
-        self.month_start = month_start
-        self.month_end   = month_end
-        # billing_rows fournit les nb_jours et period par mois
-        self._billing_index: dict[int, dict] = {
-            r["month"]: r for r in (billing_rows or [])
-        }
-
-    # ── Public entry point ────────────────────────────────────────────────────
-
-    def fetch(self) -> dict[int, ConsoMonthData]:
-        """
-        Retourne un dict {month → ConsoMonthData} pour tous les mois de la plage.
-        """
-        months = list(range(self.month_start, self.month_end + 1))
-        result: dict[int, ConsoMonthData] = {}
-
-        # Initialise les entrées vides
-        for m in months:
-            label = f"{self.year}-{m:02d}"
-            result[m] = ConsoMonthData(month=m, period_label=label)
-
-        # ── ÉTAPE 1 : données locales (CertificationResult) ───────────────────
-        missing_months = self._fill_from_local(result, months)
-
-        # ── ÉTAPE 2 : FinancialConsoMonthly (synchronisé) pour les mois manquants ──
-        if missing_months:
-            self._fill_from_sync(result, missing_months)
-
-        # ── ÉTAPE 3 : production solaire (synchronisée) ────────────────────────
-        self._fill_solar(result, months)
-
-        return result
 
     @staticmethod
     def fetch_bulk_for_list(
@@ -465,158 +358,6 @@ class FinancialConsoService:
                 ligne["grid_dispo_h_jour"] = Decimal(str(dispo)).quantize(Decimal("0.01")) if assez and dispo is not None else None
                 ligne["grid_coupures"] = int(coupures) if assez and coupures is not None else None
                 ligne["grid_coupures_min"] = int(round(float(minutes))) if assez and minutes is not None else None
-
-    # ── ÉTAPE 1 : local ──────────────────────────────────────────────────────
-
-    def _fill_from_local(
-        self, result: dict[int, ConsoMonthData], months: list[int]
-    ) -> list[int]:
-        """
-        Lit les CertificationResult existants.
-        Retourne la liste des mois pour lesquels aucune donnée n'a été trouvée.
-        """
-        try:
-            from certification.models import CertificationResult
-
-            cert_qs = (
-                CertificationResult.objects
-                .filter(
-                    site__site_id=self.site_id,
-                    cert_batch__echeance_year=self.year,
-                    cert_batch__echeance_month__gte=self.month_start,
-                    cert_batch__echeance_month__lte=self.month_end,
-                )
-                .select_related("cert_batch")
-                .order_by("cert_batch__echeance_month", "-computed_at")
-            )
-
-            # Grouper par mois — garder seulement le plus récent par mois
-            seen = set()
-            for c in cert_qs:
-                m = c.cert_batch.echeance_month
-                if m in seen:
-                    continue
-                seen.add(m)
-
-                data = result[m]
-
-                # FMS (Grid)
-                if c.conso_fms_periode is not None:
-                    data.conso_fms_kwh  = c.conso_fms_periode
-                    data.fms_available  = True
-                    data.fms_source     = "local"
-
-                # ACM
-                acm_val = getattr(c, "conso_acm_periode", None)
-                if acm_val is not None:
-                    data.conso_acm_kwh  = acm_val
-                    data.acm_available  = True
-                    data.acm_source     = "local"
-
-                # Ratio FMSA
-                if c.ratio_fms_periode is not None:
-                    data.ratio_fms = c.ratio_fms_periode
-
-                # Flags disponibilité
-                data.fms_available = data.fms_available or bool(c.fms_available)
-                data.acm_available = data.acm_available or bool(c.acm_available)
-
-        except Exception as e:
-            logger.warning("[ConsoService] Erreur lecture CertificationResult : %s", e)
-
-        # Mois sans aucune donnée locale (ni FMS ni ACM)
-        missing = [
-            m for m in months
-            if result[m].fms_source == "none" and result[m].acm_source == "none"
-        ]
-        return missing
-
-    # ── ÉTAPE 2 : FinancialConsoMonthly (synchronisé) ───────────────────────
-
-    def _fill_from_sync(
-        self, result: dict[int, ConsoMonthData], months: list[int]
-    ) -> None:
-        """
-        Pour chaque mois manquant, lit FinancialConsoMonthly (Postgres) —
-        alimentée par `sync_financial_conso`, plus aucun appel Snowflake ici.
-        """
-        from financial.models import FinancialConsoMonthly
-
-        rows = FinancialConsoMonthly.objects.filter(
-            site__site_id=self.site_id,
-            year=self.year,
-            month__in=months,
-        )
-
-        for row in rows:
-            data = result.get(row.month)
-            if data is None:
-                continue
-
-            bill_row = self._billing_index.get(row.month, {})
-            data.date_debut, data.date_fin = self._month_bounds(row.month, bill_row)
-
-            if row.fms_acm_kwh is not None:
-                data.conso_acm_kwh = row.fms_acm_kwh
-                data.acm_available = True
-                data.acm_source = "synced"
-
-            if row.fms_grid_kwh is not None:
-                data.conso_fms_kwh = row.fms_grid_kwh
-                data.fms_available = True
-                data.fms_source = f"synced:{row.grid_mode}"
-
-                facturee_str = bill_row.get("energie")
-                if facturee_str:
-                    try:
-                        conso_fact = Decimal(str(facturee_str))
-                        if conso_fact > 0:
-                            data.ratio_fms = (data.conso_fms_kwh / conso_fact).quantize(
-                                Decimal("0.001")
-                            )
-                    except Exception:
-                        pass
-
-    # ── ÉTAPE 3 : solar ──────────────────────────────────────────────────────
-
-    def _fill_solar(
-        self, result: dict[int, ConsoMonthData], months: list[int]
-    ) -> None:
-        """Lit solar_kwh/unavail_hours depuis FinancialConsoMonthly (Postgres)."""
-        from financial.models import FinancialConsoMonthly
-
-        rows = FinancialConsoMonthly.objects.filter(
-            site__site_id=self.site_id,
-            year=self.year,
-            month__in=months,
-        )
-
-        for row in rows:
-            data = result.get(row.month)
-            if data is None:
-                continue
-            data.solar_kwh     = float(row.solar_kwh) if row.solar_kwh is not None else None
-            data.unavail_hours = float(row.unavail_hours) if row.unavail_hours is not None else None
-            data.solar_source  = "synced" if data.solar_kwh is not None else "none"
-
-    # ── Helper : bornes d'un mois ─────────────────────────────────────────────
-
-    def _month_bounds(
-        self, month: int, bill_row: dict
-    ) -> tuple[Optional[date], Optional[date]]:
-        """
-        Retourne (date_debut, date_fin) pour le mois.
-        Préfère les dates réelles de la facture si disponibles.
-        """
-        import calendar as _cal
-
-        try:
-            last_day = _cal.monthrange(self.year, month)[1]
-            d_start  = date(self.year, month, 1)
-            d_end    = date(self.year, month, last_day)
-            return d_start, d_end
-        except Exception:
-            return None, None
 
 
 def _period_filter(year_start: int, month_start: int, year_end: int, month_end: int):

@@ -16,7 +16,7 @@ from esco.services.fraicheur import A_JOUR, EN_RETARD, JAMAIS, fraicheur_esco
 # clé → (mode, fréquence attendue)
 MODES = {
     "factures_senelec": ("Fichier", "Mensuelle"),
-    "efms": ("Connecteur", "Quotidienne"),
+    "efms": ("Connecteur", "À chaque campagne de certification"),
     "closing_carburant": ("Fichier", "Mensuelle"),
     "estimation": ("Calcul", "Mensuelle"),
     "evaluation_financiere": ("Calcul", "Après import des factures"),

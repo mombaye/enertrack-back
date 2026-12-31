@@ -1,5 +1,5 @@
 """Fraîcheur des sources pour l'accueil Pilotage ESCO : les synchronisations automatiques (core.sync_freshness, inchangé)
-+ les sources par import ou par calcul (factures Sénélec, eFMS, closing carburant, estimation, évaluation financière).
++ les sources par import ou par calcul (factures Sénélec, mesures de certification, closing carburant, estimation, évaluation financière).
 
 Lecture seule. L'alerte horaire existante (core.check_sync_freshness) n'est pas modifiée : ces sources-ci dépendent
 d'imports humains et ne déclenchent pas d'alerte, elles sont seulement affichées.
@@ -15,7 +15,7 @@ from django.utils import timezone
 A_JOUR, EN_RETARD, JAMAIS = "A_JOUR", "EN_RETARD", "JAMAIS"
 
 # clé → âge maximal en jours (réglable par ESCO_FRAICHEUR_MAX_JOURS)
-SEUILS_DEFAUT = {"factures_senelec": 35, "efms": 2, "closing_carburant": 45, "estimation": 40, "evaluation_financiere": 2}
+SEUILS_DEFAUT = {"factures_senelec": 35, "efms": 40, "closing_carburant": 45, "estimation": 40, "evaluation_financiere": 2}
 
 
 def _seuil(cle):
@@ -37,7 +37,7 @@ def _mois_libelle(d: date | None):
 
 def sources_import(maintenant=None) -> list[dict]:
     from billing.models import ImportBatch
-    from certification.models import EfmsConnectionLog
+    from certification.models import CertificationBatch
     from estimation.models import EstimationBatch
     from financial.models import FinancialEvaluation
     from fuel_tracking.models import FuelImportBatch
@@ -48,8 +48,12 @@ def sources_import(maintenant=None) -> list[dict]:
          .order_by("-imported_at").first())
     lignes.append(_ligne("factures_senelec", "Factures Sénélec", b and (b.task_updated_at or b.imported_at),
                          b and b.source_filename, maintenant=maintenant))
-    e = EfmsConnectionLog.objects.filter(status=EfmsConnectionLog.Status.SUCCESS).order_by("-attempted_at").first()
-    lignes.append(_ligne("efms", "eFMS (mesures de certification)", e and e.attempted_at, maintenant=maintenant))
+    # eFMS n'existe plus depuis le 14/12/2026 (son journal n'était plus alimenté : ligne toujours « en retard »). La certification lit
+    # Snowflake à chaque campagne : dernière campagne terminée ayant au moins une mesure.
+    e = (CertificationBatch.objects.filter(status=CertificationBatch.Status.DONE, finished_at__isnull=False, results__fms_available=True)
+         .order_by("-finished_at").first())
+    lignes.append(_ligne("efms", "Mesures de certification (Snowflake)", e and e.finished_at,
+                         periode=e.echeance_label if e and e.echeance_year else None, maintenant=maintenant))
     c = (FuelImportBatch.objects.filter(source_type=FuelImportBatch.SourceType.CLOSING, status=FuelImportBatch.Status.ACCEPTED)
          .order_by("-declared_period_end", "-received_at").first())
     lignes.append(_ligne("closing_carburant", "Closing carburant", c and (c.processed_at or c.received_at),

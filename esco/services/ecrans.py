@@ -186,9 +186,9 @@ def _diagnostic(fac, fms, target) -> str:
     if fac is None:
         return "Facture non reçue"
     if fms is None:
-        return "Pas de mesure eFMS"
+        return "Pas de mesure Snowflake"
     if fms == 0 and fac > 0:
-        return "Compteur eFMS muet"
+        return "Compteur muet"
     if fac == 0:
         return "Facture à 0 kWh"
     if fms < fac / 2:
@@ -214,13 +214,14 @@ def _lignes_conso(y: int, m: int, zone: str = "", site: str = "", depuis: tuple[
 
 
 def _efms(r: dict):
-    """Mesure eFMS d'une ligne : Grid, sinon ACM (même règle que l'écran Suivi Conso)."""
+    """Mesure Snowflake d'une ligne : Grid, sinon ACM (même règle que l'écran Suivi Conso)."""
     grid, acm = _num(r["fms_grid_kwh"]), _num(r["fms_acm_kwh"])
     return (grid or acm) if (grid or acm) else (grid if grid is not None else acm)
 
 
 def historique_site(site_id: str, nb: int = 6, aujourd_hui: date | None = None) -> dict:
-    """Historique énergie d'un site (fiche 360) : facturé, eFMS, solaire, litres du groupe, coût du kWh et certification, par mois."""
+    """Historique énergie d'un site (fiche 360) : facturé, mesuré et réseau (Snowflake), solaire, litres du groupe, coût du kWh et
+    certification, par mois. Les clés « efms_* » gardent leur nom dans l'API ; la donnée vient de Snowflake."""
     from billing.models import MonthlySynthesis as MS
     from certification.models import CertificationResult as CR
     from fuel_tracking.models import FuelConsommationMonthly
@@ -251,6 +252,9 @@ def historique_site(site_id: str, nb: int = 6, aujourd_hui: date | None = None) 
         if fac is None and fms is None and sol is None and p not in litres:
             continue
         lignes.append({"periode": p, "facturee_kwh": fac, "efms_kwh": fms,
+                       "mesure_source": None if fms is None else "Grid" if fms == _num(r["fms_grid_kwh"]) else "ACM",
+                       "mesure_motif": r.get("fms_acm_motif") if fms is None else None,
+                       **{c: r.get(c) for c in ("grid_dispo_h_jour", "grid_coupures", "grid_motif")},
                        "ecart_pct": round((fms / fac - 1) * 100, 1) if fac and fms is not None else None,
                        "solaire_kwh": sol, "solaire_cible_kwh": cible, "litres_ge": litres.get(p), "cout_kwh": _num(r.get("cout_moyen_kwh")),
                        "part_solaire_pct": round(100 * sol / (sol + fac), 1) if sol is not None and fac is not None and sol + fac > 0 else None,

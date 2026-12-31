@@ -118,7 +118,7 @@ class Command(BaseCommand):
             default="safe",
             help=(
                 "none = pas de requête SQL Server distante. "
-                "safe = requêtes eFMS/Solar en lots limités avec pause."
+                "safe = lecture des mesures en lots limités avec pause."
             ),
         )
         parser.add_argument(
@@ -323,7 +323,7 @@ class Command(BaseCommand):
         self.stdout.write(f"Lignes évaluation financière : {len(eval_index)}")
 
         # ─────────────────────────────────────────────────────────────
-        # 5) Remote SQL Server : eFMS/ACM/Solar en mode SAFE
+        # 5) Mesures Snowflake synchronisées : Grid/ACM/Solaire, en mode SAFE
         # ─────────────────────────────────────────────────────────────
         remote_index: dict[tuple[str, int, int], dict[str, Any]] = {}
 

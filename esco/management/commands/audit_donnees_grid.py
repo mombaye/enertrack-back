@@ -149,7 +149,7 @@ class Command(BaseCommand):
         ligne("Facture Sénélec", MonthlySynthesis.objects.filter(**per, source__site__site_id__in=tous)
               .values_list("source__site__site_id", flat=True))
         fc = FC.objects.filter(**per, **dans)
-        ligne("Mesure eFMS ou ACM", fc.filter(Q(fms_grid_kwh__isnull=False) | Q(fms_acm_kwh__isnull=False))
+        ligne("Mesure Grid ou ACM (Snowflake)", fc.filter(Q(fms_grid_kwh__isnull=False) | Q(fms_acm_kwh__isnull=False))
               .values_list("site__site_id", flat=True))
         ligne("Production solaire", fc.filter(solar_kwh__isnull=False).values_list("site__site_id", flat=True))
         ligne("Heures d'indisponibilité", fc.filter(unavail_hours__isnull=False).values_list("site__site_id", flat=True))

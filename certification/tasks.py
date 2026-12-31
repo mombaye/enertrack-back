@@ -450,7 +450,7 @@ def _certify_result(result, efms) -> dict:
             else:
                 grid_30j = grid_p * 30 / Decimal(str(nb_jours)) if nb_jours else None
         except EfmsConnectionError as e:
-            result.fms_error = f"eFMS inaccessible: {e}"
+            result.fms_error = f"Snowflake inaccessible : {e}"
         except EfmsQueryError as e:
             result.fms_error = str(e)
 
@@ -479,7 +479,7 @@ def _certify_result(result, efms) -> dict:
             try:
                 acm_p, acm_30j = efms.get_conso_acm(site_id, date_debut, date_fin)
             except EfmsConnectionError as e:
-                result.acm_error = f"eFMS inaccessible: {e}"
+                result.acm_error = f"Snowflake inaccessible : {e}"
             except EfmsQueryError as e:
                 result.acm_error = str(e)
 

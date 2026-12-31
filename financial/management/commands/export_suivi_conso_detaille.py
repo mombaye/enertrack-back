@@ -399,7 +399,7 @@ class Command(BaseCommand):
         self.stdout.write(f"Lignes évaluation financière : {len(eval_index)}")
 
         # ─────────────────────────────────────────────────────────────
-        # 5) Remote SQL Server : eFMS/ACM/Solar en safe mode
+        # 5) Mesures Snowflake synchronisées : Grid/ACM/Solaire, en mode SAFE
         # ─────────────────────────────────────────────────────────────
         remote_index: dict[tuple[str, int, int], dict[str, Any]] = {}
 
@@ -692,7 +692,7 @@ class Command(BaseCommand):
             "Année",
             "Nb lignes",
             "Facturée kWh",
-            "eFMS kWh",
+            "Mesuré Snowflake kWh",
             "Solaire kWh",
             "Solar Target kWh",
             "Estimée kWh",
@@ -876,7 +876,7 @@ class Command(BaseCommand):
         groups = [
             ("Site", 1, 4, st["blue_dark"]),
             ("Facturée", 5, 7, st["blue"]),
-            ("eFMS / ACM", 8, 11, st["teal"]),
+            ("Mesures Snowflake", 8, 11, st["teal"]),
             ("Solaire", 12, 14, st["solar"]),
             ("Estimation", 15, 16, st["estim"]),
             ("Target", 17, 22, st["blue"]),

@@ -27,7 +27,7 @@ from core.models import Site
 
 from .models import FinancialFeeRule, FinancialEvaluation, SiteMonthlyLoad
 from billing.models import MonthlySynthesis as BillingMonthlySynthesis
-from financial.services.conso_service import FinancialConsoService, ConsoMonthData
+from financial.services.conso_service import FinancialConsoService
 from financial.services.loads import PROVISOIRES
 
 
@@ -1952,7 +1952,7 @@ class SiteMargeDetailView(APIView):
                         year=year,
                         month__gte=month_start,
                         month__lte=month_end,
-                        source__payment_status__in=["PAID"],
+                        source__payment_status__in=["PAID", "UNPAID"],   # mêmes factures que le Suivi Conso
                     )
                     .values("month")
                     .annotate(total_conso=Sum("conso"))
@@ -1965,10 +1965,23 @@ class SiteMargeDetailView(APIView):
                 conso_kwh = conso_kwh_by_month.get(row["month"])
                 row["conso_kwh"] = str(conso_kwh) if conso_kwh else None
 
+        # ── Mesures Snowflake du mois : la même lecture que Suivi Conso (FinancialConsoMonthly) ──
+        mesures = {
+            m: v for (_, _, m), v in FinancialConsoService.fetch_bulk_for_list(
+                [site.site_id], year, month_start, year, month_end).items()
+        }
+        # Un mois mesuré sans facture (site sans contrat Senelec, facture pas encore reçue) a aussi sa ligne de comparaison.
+        factures = {row["month"] for row in billing_rows}
+        conso_rows = sorted(billing_rows + [
+            {"period": f"{year}-{m:02d}", "year": year, "month": m, "nb_jours": calendar.monthrange(year, m)[1]}
+            for m, v in mesures.items()
+            if m not in factures and any(v[c] is not None for c in ("fms_grid_kwh", "fms_acm_kwh", "solar_kwh", "unavail_hours"))
+        ], key=lambda row: row["month"])
+
         # ── Étape A : conso_target depuis le catalogue (cible_kwh_j × nb_jours) ──
         eval_by_month = {ev.month: ev for ev in evals}
 
-        for row in billing_rows:
+        for row in conso_rows:
             ev   = eval_by_month.get(row["month"])
             rule = ev.fee_rule if ev else None
             nb_j = row.get("nb_jours") or 30
@@ -1991,7 +2004,7 @@ class SiteMargeDetailView(APIView):
 
         
         # Étape A2 : target solaire
-        for row in billing_rows:
+        for row in conso_rows:
             ev   = eval_by_month.get(row["month"])
             nb_j = row.get("nb_jours") or 30
 
@@ -2007,33 +2020,23 @@ class SiteMargeDetailView(APIView):
             solar_tgt = _compute_solar_target(typo_for_solar, load_for_solar, nb_j)
             row["solar_target_kwh"] = str(solar_tgt) if solar_tgt is not None else None
 
-        # ── Étape B : conso FMS/ACM + Solar via FinancialConsoService ────────
-        # Stratégie : Local (CertificationResult) → Remote eFMS → Solar SQL2
-        
-
-        conso_svc = FinancialConsoService(
-            site_id=site_id,
-            year=year,
-            month_start=month_start,
-            month_end=month_end,
-            billing_rows=billing_rows,
-        )
-        conso_map = conso_svc.fetch()   # dict[int, ConsoMonthData]
-
-        for row in billing_rows:
-            data: ConsoMonthData = conso_map.get(
-                row["month"],
-                ConsoMonthData(month=row["month"], period_label=row["period"])
-            )
-            row["conso_fms_kwh"]  = str(data.conso_fms_kwh)  if data.conso_fms_kwh  else None
-            row["conso_acm_kwh"]  = str(data.conso_acm_kwh)  if data.conso_acm_kwh  else None
-            row["ratio_fms"]      = str(data.ratio_fms)       if data.ratio_fms      else None
-            row["fms_available"]  = data.fms_available
-            row["acm_available"]  = data.acm_available
-            row["fms_source"]     = data.fms_source   # "local" | "remote:exact" | "remote:extrapol" | "none"
-            row["acm_source"]     = data.acm_source
-            row["solar_kwh"]      = data.solar_kwh
-            row["unavail_hours"]  = data.unavail_hours
+        # ── Étape B : mesures Grid / ACM / solaire et état du réseau ──────────
+        for row in conso_rows:
+            m = mesures.get(row["month"], {})
+            grid, acm, facturee = m.get("fms_grid_kwh"), m.get("fms_acm_kwh"), row.get("conso_kwh")
+            row["conso_fms_kwh"]   = str(grid) if grid is not None else None
+            row["conso_acm_kwh"]   = str(acm) if acm is not None else None
+            row["ratio_fms"]       = str((grid / Decimal(facturee)).quantize(Decimal("0.001"))) if grid is not None and facturee else None
+            row["fms_available"]   = grid is not None
+            row["acm_available"]   = acm is not None
+            row["fms_source"]      = f"synced:{m.get('grid_mode')}" if grid is not None else "none"
+            row["acm_source"]      = "synced" if acm is not None else "none"
+            row["fms_grid_jours"]  = m.get("grid_jours_conso") if grid is not None else None
+            row["fms_grid_ramene"] = grid is not None and m.get("grid_mode") == "extrapol"
+            row["fms_acm_motif"]   = motif_acm(m["acm_reculs"]) if m.get("acm_reculs") else None
+            row["solar_kwh"]       = m.get("solar_kwh")
+            row["unavail_hours"]   = m.get("unavail_hours")
+            row.update(etat_reseau(m, site.raccordement_grid))
 
         # ── Certification (résumé + détail — reste intact) ────────────────────
         cert_rows = []
@@ -2226,6 +2229,12 @@ class SiteMargeDetailView(APIView):
                         "fms_source":       row.get("fms_source", "none"),
                         "acm_source":       row.get("acm_source", "none"),
                         "ratio_fms":        row.get("ratio_fms"),
+                        "fms_grid_jours":   row.get("fms_grid_jours"),
+                        "fms_grid_ramene":  row.get("fms_grid_ramene", False),
+                        "fms_acm_motif":    row.get("fms_acm_motif"),
+                        # Réseau électrique (Snowflake GRID_REPORT)
+                        **{c: row.get(c) for c in ("grid_dispo_h_jour", "grid_coupures", "grid_coupures_min", "grid_jours_mesures",
+                                                   "grid_etat", "grid_motif")},
                         # Cible catalogue
                         "conso_target":     row.get("conso_target_kwh"),
                         "cible_kwh_j":      row.get("cible_kwh_j"),
@@ -2235,7 +2244,7 @@ class SiteMargeDetailView(APIView):
                         "solar_target_kwh":    row.get("solar_target_kwh"),  # ← NEW
                         "unavail_hours":       row.get("unavail_hours"),
                     }
-                    for row in billing_rows
+                    for row in conso_rows
                 ]
             },
             "diagnostics": diagnostics,
@@ -2562,7 +2571,7 @@ class SuiviConsoView(APIView):
         # site_scope_snowflake.py, pas encore facturé). Avant ce bloc, un tel
         # site×mois était invisible : all_keys ne venait que de billing/
         # estimation, FinancialConsoMonthly ne servait qu'à ENRICHIR des
-        # lignes déjà là (cf. bloc "4) eFMS / ACM / Grid / Solar" plus bas).
+        # lignes déjà là (cf. bloc « 4) Mesures Snowflake » plus bas).
         # ─────────────────────────────────────────────────────────────
         fcm_qs = FinancialConsoMonthly.objects.select_related("site").filter(
             period_q,
@@ -2668,7 +2677,7 @@ class SuiviConsoView(APIView):
             }
 
         # ─────────────────────────────────────────────────────────────
-        # 4) eFMS / ACM / Grid / Solar
+        # 4) Mesures Snowflake : Grid / ACM / Solaire / réseau
         # ─────────────────────────────────────────────────────────────
         efms_index = {}
         # Load du mois pas importé : dernier load connu, sinon mesuré par le Fuel, sinon facturé ; signalé sur la ligne. Même load que
@@ -2750,9 +2759,8 @@ class SuiviConsoView(APIView):
             else:
                 cout_nrj = None
 
-            # Priorité eFMS :
-            # - si remote SQL disponible : on l’utilise
-            # - sinon fallback sur les champs stockés dans EstimationResult
+            # Mesure Snowflake synchronisée d'abord ;
+            # sinon fallback sur les champs stockés dans EstimationResult
             remote_grid = efms.get("fms_grid_kwh")
             remote_acm = efms.get("fms_acm_kwh")
 
@@ -2796,7 +2804,7 @@ class SuiviConsoView(APIView):
                 "est_target_kwh": fmt(est.get("target_conso_kwh")),
                 "est_theorique_kwh": fmt(est.get("theorique_conso_kwh")),
 
-                # eFMS / ACM / Grid affichage principal
+                # Mesures Snowflake (Grid, ACM), affichage principal
                 "fms_grid_kwh": fmt(fms_grid),
                 "fms_acm_kwh": fmt(fms_acm),
                 "fms_grid_src": "remote" if remote_grid is not None else ("estimation" if est_grid is not None else None),
