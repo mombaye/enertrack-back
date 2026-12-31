@@ -675,6 +675,9 @@ FUEL_SITES_BOOSTES = os.getenv("FUEL_SITES_BOOSTES", "1").strip().lower() not in
 # Point 3 (17/12/2026) : sites dont la variation de stock est n.d. mais avec preuve de conso → conso estimée (théorique, sinon
 # Fuel Sensor) et stock estimé, affichés à part (jamais une variation ni un relevé). 0 = désactivé.
 FUEL_CONSO_ESTIMEE_SANS_VARIATION = os.getenv("FUEL_CONSO_ESTIMEE_SANS_VARIATION", "1").strip().lower() not in ("0", "false", "non", "no", "")
+# Jours sans relevé réel : ambre puis rouge (tableau « Sites à traiter », note de l'Energy Desk du 31/12/2026, seuils à confirmer)
+FUEL_URGENCE_AMBRE_J = int(os.getenv("FUEL_URGENCE_AMBRE_J", "31"))
+FUEL_URGENCE_ROUGE_J = int(os.getenv("FUEL_URGENCE_ROUGE_J", "46"))
 FUEL_ENOC_METHODE_FM = os.getenv("FUEL_ENOC_METHODE_FM", "1").lower() in ("1", "true", "yes", "on")
 # Option (à valider après simulation, 16/12/2026) : ticket validé non clôturé écarté s'il y a une livraison clôturée (intégrée) sur
 # le même site à ±N jours de sa validation (probable doublon de la même opération). 0 = désactivée.

@@ -59,6 +59,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import logging
+import re
 from datetime import date, datetime, timedelta
 
 from django.core.cache import cache
@@ -3234,6 +3235,7 @@ def _mesure_affichee(mu: dict | None, e: dict, var: float | None, var_motif: str
                                    + (" ; livraison non confirmée" if m.get("non_confirmee") else ""))
     return {"conso_declaree_l": var, "variation_mesuree_l": v, "variation_mesuree_motif": motif, "variation_mesuree_note": note,
             "theorique_mesuree_l": t, "delta_mesure_l": None if v is None or t is None else round(t - v, 3),
+            "variation_mesuree_base": None if v is None or m.get("stock_debut_l") is None else {k: m[k] for k in ("debut", "fin", "stock_debut_l", "entrees_l", "pertes_l", "stock_fin_l")},
             "theorique_comparee_l": mu.get("theorique_comparee_l"), "conso_comparee_l": mu.get("conso_comparee_l"),
             "taux_projection_l_j": mu.get("taux_projection_l_j"), "taux_projection_source": mu.get("taux_projection_source")}
 
@@ -3728,6 +3730,8 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
     if MU.appliquer(rows, *MU.periode_des_lignes(rows)):
         fuel_sensor_des_bornes(rows)
         fuel_sensor_recent(rows, *MU.periode_des_lignes(rows))
+        from fuel_tracking.services import lecture_tableau as LT
+
         for r in rows:
             if not r.get("moteur"):
                 continue
@@ -3738,6 +3742,7 @@ def enrich(rows: list[dict], fetch: bool = True, seuil: str | None = None, seuil
             r["analyse_mensuelle"] = MU.analyse_mensuelle(r, monthly_analysis(r, lines, seuil=seuil_mensuel))
             r["analyse_target"] = target_analysis(r, lines, *tsf[mk], seuil=seuil_target)
             r["estimation_stock"] = MU.estimation_stock(r, stock_estimate(r, lines))
+            r["incoherences"] = LT.incoherences(r)
         coherence_inventaire(rows)
     return err
 
@@ -4180,18 +4185,29 @@ TOTAL_FIELDS = {
     "estimation_theorique": ("prp_kva", "prp_kw", "tm_dg_on_h", "tm_rectifier_h", "tm_terrain_h", "tm_index_fms_h", "tm_controleur_h",
                              "tm_retenu_h",
                              "p_rect_kw", "p_ge_kw", "p_grid_kw", "p_load_dc_kw", "p_batt_kw", "p_retenue_kw", "p5_ge_kw", "tm_ge_status1_h",
-                             "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l"),
+                             "conso_theorique_l", "conso_ponderee_l", "conso_fuel_sensor_l", "conso_fuel_sensor_avant_l", "conso_retenue_l", "batterie_ah"),
     "stock_initial_terrain": ("terrain_l", "gardiennage_l", "fms_l", "retenue_l"),
     "stock_final_terrain": ("terrain_l", "gardiennage_l", "fms_l", "retenue_l"),
     "analyse_variation": ("conso_theorique_retenue_l", "variation_l", "delta_l", "conso_boost_l", "conso_declaree_l", "variation_mesuree_l", "delta_mesure_l"),
-    "analyse_mensuelle": ("conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l"),
+    "analyse_mensuelle": ("nb_jours", "conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l"),
     "analyse_target": ("target_l_j", "target_mois_l", "estimation_mois_l", "delta_l"),
     "estimation_stock": ("stock_debut_mois_l", "stock_fin_mois_l"),
     "conso_estimee": ("conso_l", "stock_final_l", "stock_initial_l"),
+    "dernier_releve": ("quantite_l", "fms_l"),
 }
+# Colonnes qui ne s'additionnent pas (note du 31/12/2026, F3) : moyenne seule, sur les sites qui ont une valeur
+MOYENNE_FIELDS = {
+    "stock_initial_sources": ("fms_fiabilite_pct",), "stock_final_sources": ("fms_fiabilite_pct",),
+    "estimation_theorique": ("tm_dg_on_visibilite_pct", "tm_rectifier_visibilite_pct", "tm_terrain_visibilite_pct", "tm_index_fms_visibilite_pct",
+                             "tm_controleur_visibilite_pct", "p_rect_min_kw", "p_rect_max_kw", "p_ge_min_kw", "p_ge_max_kw", "p_grid_min_kw", "p_grid_max_kw",
+                             "p5_ge_min_kw", "p5_ge_max_kw", "taux_charge", "cph_l_h", "cph_min_l_h", "cph_median_l_h", "cph_max_l_h"),
+    "analyse_variation": ("tolerance_l", "taux_projection_l_j"), "analyse_mensuelle": ("tolerance_l",), "analyse_target": ("tolerance_l",),
+}
+# CPH, puissances, taux, visibilités, index de compteur, seuils et L/jour : même règle que `estMoyenne` à l'écran (lectureTableau.tsx)
+NON_ADDITIF = re.compile(r"(_pct|_kw|_kva|_l_h|_l_j|\.taux_charge|\.tolerance_l|\.compteur_\w+_h)$")
 # Colonnes texte : « total » = nombre de sites renseignés (case vide / « n.d. » non comptée)
 TOTAL_COUNTS = {"estimation_theorique": ("fabricant_ge", "type_ge", "source_ge", "tm_source", "p_retenue_source"),
-                "stock_final_terrain": ("date",), "dernier_releve": ("date", "fms_date")}
+                "stock_final_terrain": ("date",), "dernier_releve": ("date", "fms_date"), "incoherences": ("codes",)}
 # Colonnes à deux valeurs : « total » = nombre de sites avec la valeur signalée (1ʳᵉ), `sites` = nombre de sites renseignés
 TOTAL_OUI = {"estimation_theorique": {"tm_terrain_controle": ("En écart", "Cohérent", "Non comparable")},
              "analyse_variation": {"grande_difference": ("Oui", "Non"), "certifiable_avec_seuil": ("Oui", "Non"),
@@ -4238,16 +4254,17 @@ def totals(rows: list[dict], enriched: bool = False) -> dict:
     if not enriched:
         rows = enriched_copy(rows)
     out: dict = {}
-    for bloc, champs in TOTAL_FIELDS.items():
-        for champ in champs:
-            vals = []
-            for r in rows:
-                v = (r.get(bloc) or {}).get(champ)
-                if isinstance(v, list):
-                    v = sum(x for x in v if x is not None) if any(x is not None for x in v) else None
-                if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):   # médianes en Decimal
-                    vals.append(float(v))
-            out.setdefault(bloc, {})[champ] = {"total": round(sum(vals), 2) if vals else None, "sites": len(vals)}
+    for bloc, champ, somme in [(b, c, s) for groupe, s in ((TOTAL_FIELDS, True), (MOYENNE_FIELDS, False)) for b, champs in groupe.items() for c in champs]:
+        vals = []
+        for r in rows:
+            v = (r.get(bloc) or {}).get(champ)
+            if isinstance(v, list):
+                v = sum(x for x in v if x is not None) if any(x is not None for x in v) else None
+            if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):   # médianes en Decimal
+                vals.append(float(v))
+        out.setdefault(bloc, {})[champ] = {"total": round(sum(vals), 2) if vals and somme else None, "sites": len(vals)}
+        if NON_ADDITIF.search(f"{bloc}.{champ}"):
+            out[bloc][champ]["moyenne"] = round(sum(vals) / len(vals), 4) if vals else None
     for bloc, champs in TOTAL_COUNTS.items():
         for champ in champs:
             n = sum(1 for r in rows if str((r.get(bloc) or {}).get(champ) or "").strip())
@@ -4259,4 +4276,10 @@ def totals(rows: list[dict], enriched: bool = False) -> dict:
                                                "oui": True, "valeur": flag}
             if len(others) > 1:   # valeurs signalées en plus (ex. « Variation négative »)
                 out[bloc][champ]["autres"] = {o: sum(1 for v in vals if v == o) for o in others[1:]}
+    from fuel_tracking.services.lecture_tableau import FERMEE
+
+    etats = [x["etat"] for r in rows if (x := r.get("fin_periode") or {}).get("etat")]
+    out["fin_periode"] = {"etat": {"total": etats.count(FERMEE), "sites": len(etats), "oui": True, "valeur": "fermée(s)"}}
+    cert = [c["statut"] for r in rows if (c := (r.get("analyse_variation") or {}).get("certification") or {}).get("statut")]
+    out["analyse_variation"]["certifies"] = {"total": cert.count("CERTIFIE"), "sites": len(cert), "oui": True, "valeur": "certifié(s)"}      # chiffre clé du bloc replié
     return out

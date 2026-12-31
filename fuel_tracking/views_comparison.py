@@ -6,7 +6,7 @@
   GET /api/fuel-tracking/consommations/periodes/        périodes disposant d'un bilan (+ défaut)
   GET /api/fuel-tracking/consommations/export/<kind>/   controle_complet | anomalies_fuel | bilan_certification (CSV)
 Paramètres : date_debut, date_fin (AAAA-MM-JJ, jours entiers 00:00:00 → 23:59:59), filtres pays, zone, site, typologie, configuration,
-typologie_energie, statut_bilan, statut_certification, source_stock, source_runtime, source_puissance, source_target, qualite (reserve|sans_reserve|anomalie), tri, page, page_size.
+typologie_energie, statut_bilan, statut_certification, source_stock, source_runtime, source_puissance, source_target, qualite (reserve|sans_reserve|anomalie), tri, tri_colonne (bloc.champ:asc|desc), page, page_size.
 """
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ class ConsommationsView(APIView):
             data = _cached_build(d_from, d_to, p)
         except CalculEnCours as e:
             return Response(e.reponse(), status=202)
-        rows = data.pop("rows")
+        rows = rows_filtrables = data.pop("rows")
         cf = CF.parse(p.get(CF.PARAM))
         if cf:   # filtres de colonnes « comme Excel » : sur les valeurs affichées, avant pagination
             idx = _cached_index(d_from, d_to, p, rows)
@@ -62,6 +62,9 @@ class ConsommationsView(APIView):
         unique = MU.concerne(d_to)      # décembre 2026 et après : statuts, écart au target et actions viennent du moteur unique
         if unique:
             rows = _filtre_statut(data, rows, p, d_from, d_to)
+        tri = CF.parse_tri(p.get(CF.TRI))
+        if tri:   # F4 : tri d'une colonne sur tous les sites du filtre, avant la pagination
+            rows = CF.trier(rows, _cached_index(d_from, d_to, p, rows_filtrables), tri)
         try:
             size = max(1, min(int(p.get("page_size", 50)), 1000))   # « Tous les sites » côté interface
             page = max(1, int(p.get("page", 1)))
@@ -97,6 +100,9 @@ class ConsommationsView(APIView):
         from fuel_tracking.services.stock_initial_sources import monthly_labels
 
         data["analyse_mensuelle"] = monthly_labels(d_from, d_to)   # mois N / N-1 des en-têtes (jamais figés)
+        from fuel_tracking.services.lecture_tableau import seuils_jours
+
+        data["seuils_urgence_j"] = dict(zip(("ambre", "rouge"), seuils_jours()))   # F6 : jours sans relevé réel
         data["periode"]["par_defaut"] = is_default
         return Response(data)
 
@@ -115,7 +121,7 @@ def _garder_statut(rows, p, d_from, d_to):
 def _sans_filtre(p, sauf=()) -> bool:
     """Aucun filtre de lignes : ni filtre du haut, ni filtre de colonne (un seuil ou un tri ne retire aucune ligne)."""
     params = p.dict() if hasattr(p, "dict") else dict(p)
-    return not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end", "colonne", "tri", "seuil", "seuil_target",
+    return not {k for k, v in params.items() if v not in (None, "") and k not in ("date_debut", "date_fin", "start", "end", "colonne", "tri", CF.TRI, "seuil", "seuil_target",
                                                                                   "seuil_mensuel", "page", "page_size", *sauf)}
 
 
@@ -322,11 +328,11 @@ def _cached_totals(d_from, d_to, p, rows):
     from fuel_tracking.services import ge_info as G
     from fuel_tracking.services import stock_initial_sources as S
 
-    params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size")}
+    params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.TRI)}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), _vchaine(d_to)],
                      default=str)
-    key = "fuel-conso-totaux-v44:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-totaux-v45:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -396,10 +402,10 @@ def _cached_index(d_from, d_to, p, rows):
     from fuel_tracking.services import ge_info as G
     from fuel_tracking.services import stock_initial_sources as S
 
-    params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne")}
+    params = {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, CF.TRI, "colonne")}
     base = FuelImportBatch.objects.filter(source_type="BASE_GE").order_by("-received_at").values_list("pk", flat=True).first()
     raw = json.dumps([str(d_from), str(d_to), sorted(params.items()), _data_version(), base, (G.cached() or {}).get("lu_le"), _vchaine(d_to)], default=str)
-    key = "fuel-conso-colonnes-v35:" + hashlib.sha1(raw.encode()).hexdigest()
+    key = "fuel-conso-colonnes-v36:" + hashlib.sha1(raw.encode()).hexdigest()
     try:
         hit = cache.get(key)
     except Exception:  # noqa: BLE001
@@ -460,7 +466,7 @@ class CalculEnCours(Exception):
 
 
 def _build_params(p) -> dict:
-    return {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, "colonne", "seuil", "seuil_target", "seuil_mensuel")}
+    return {k: v for k, v in (p.dict() if hasattr(p, "dict") else dict(p)).items() if k not in ("page", "page_size", CF.PARAM, CF.TRI, "colonne", "seuil", "seuil_target", "seuil_mensuel")}
 
 
 def _build_key(d_from, d_to, params: dict) -> str:

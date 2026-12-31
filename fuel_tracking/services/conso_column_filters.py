@@ -43,8 +43,12 @@ FILTER_KEYS = TOP + tuple(f"inventaire.{k}" for k in ("region", "indoor_outdoor"
                                                "conso_declaree_l", "variation_mesuree_l", "delta_mesure_l", "taux_projection_l_j", "taux_projection_source")) \
     + tuple(f"analyse_mensuelle.{k}" for k in ("nb_jours", "conso_moyenne_l_j", "estimation_mois_l", "equivalent_n1_l", "delta_l", "tolerance_l", "alerte")) \
     + tuple(f"analyse_target.{k}" for k in ("typologie_facturee", "puissance_facturee", "target_l_j", "target_mois_l", "estimation_mois_l", "delta_l", "tolerance_l", "alerte")) \
-    + tuple(f"estimation_stock.{k}" for k in ("stock_debut_mois_l", "stock_fin_mois_l"))
+    + tuple(f"estimation_stock.{k}" for k in ("stock_debut_mois_l", "stock_fin_mois_l")) \
+    + ("fin_periode.etat", "fin_periode.jours", "incoherences.codes") \
+    + tuple(f"{b}.alerte_detail" for b in ("analyse_variation", "analyse_mensuelle", "analyse_target"))
 PARAM = "filtres_colonnes"
+TRI = "tri_colonne"                                   # « bloc.champ:asc » ou « bloc.champ:desc »
+TRI_SUR = {"fin_periode.etat": "fin_periode.jours"}   # F4 : « Fin de période » se trie sur les jours sans relevé
 
 
 def _one(v) -> str:
@@ -121,6 +125,28 @@ def keep(idx: dict, filters: dict[str, set[str]], site_id: str, skip: str | None
     if vals is None:
         return not filters
     return all(accepte(vals.get(k, ""), allowed) for k, allowed in filters.items() if k != skip)
+
+
+def parse_tri(raw) -> tuple[str, bool] | None:
+    """Paramètre `tri_colonne` → (colonne, décroissant) ; colonne inconnue ou sens absent : aucun tri."""
+    col, _, sens = str(raw or "").partition(":")
+    return (TRI_SUR.get(col, col), sens == "desc") if col in FILTER_KEYS and sens in ("asc", "desc") else None
+
+
+def trier(rows: list[dict], idx: dict, tri: tuple[str, bool]) -> list[dict]:
+    """F4 : tous les sites du filtre, triés sur la valeur affichée d'une colonne, avant la pagination. Nombres d'abord, dans leur ordre, puis
+    textes (une date AAAA-MM-JJ se range d'elle-même) ; les cases vides restent à la fin dans les deux sens ; à égalité, ordre des sites."""
+    col, desc = tri
+    nombres, textes, vides = [], [], []
+    for r in rows:
+        v = (idx.get(r["site_id"]) or {}).get(col, "")
+        try:
+            nombres.append((float(v.split(" / ")[0]), r))
+        except ValueError:
+            (textes.append((v.lower(), r)) if v else vides.append(r))
+    cle = lambda x: x[0]  # noqa: E731
+    pleins = [x for liste in ((textes, nombres) if desc else (nombres, textes)) for x in sorted(liste, key=cle, reverse=desc)]
+    return [r for _, r in pleins] + vides
 
 
 def distinct(idx: dict, filters: dict[str, set[str]], site_ids, col: str) -> list[dict]:

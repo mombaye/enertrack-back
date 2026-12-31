@@ -463,12 +463,14 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
         r, panne = {"sites": {}, "sans_cuve": [], "type": None}, f"calcul des chaînes de stock indisponible ({e.__class__.__name__})"
     sc = set(r["sans_cuve"])
     from fuel_tracking.services import chaine_comptable as CC
+    from fuel_tracking.services.lecture_tableau import fin_de_periode
 
     vols = CC.vols_declares(d1, d2)["par_site"]        # déclarés, pas encore validés : la liste « à instruire » dit les mêmes litres que le total
     cartes = _refs_carte({m["ref"] for v in r["sites"].values() for m in v.get("mouvements") or [] if m["nature"] == cs.LIVRAISON and m["ref"]})
     for row in rows:
         if row.get("boost"):
             row.setdefault("stock", {})["action"] = AUCUNE_ACTION       # sans GE fixe : hors du bilan, rien à relever ni à qualifier
+            row["fin_periode"] = fin_de_periode(row, d2)
             continue
         s = str(row.get("site_id") or "").upper()
         v = r["sites"].get(s)
@@ -491,6 +493,7 @@ def appliquer(rows: list[dict], d1: date | None, d2: date | None) -> bool:
         row["tickets_refuses"] = t_.get("tickets_refuses") or {"motif_nd": v.get("motif")}
         row["moteur"].update(type=r["type"], vols_a_instruire_l=vols.get(s), hors_chaine=panne is None and s not in r["sites"])
         deb, fin = v.get("debut") or {}, v.get("fin") or {}
+        row["fin_periode"] = fin_de_periode(row, d2, sans_stock=deb.get("stock_l") is None, indisponible=panne or (v.get("motif") if v.get("mois_bloque") else None))
         for bloc, x in (("stock_initial_sources", deb), ("stock_final_sources", fin)):
             b = row.setdefault(bloc, {})
             b.update(date=x.get("jour") or b.get("date"), retenue_l=x.get("stock_l"), statut=x.get("libelle"), confiance=x.get("confiance"),

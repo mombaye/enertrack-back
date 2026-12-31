@@ -267,7 +267,9 @@ def _mesure(bs: list | None) -> dict | None:
     var = round(sum(float(b.variation_retenue_l) for b in bs), 3)
     # D1 : plusieurs bilans dans le mois, chacun a son seuil ; le site est dans le seuil si tous le sont
     parts = [{"variation_l": float(b.variation_retenue_l), "conso_theorique_l": None if b.conso_theorique_l is None else float(b.conso_theorique_l)} for b in bs]
-    return {**({"parts": parts} if len(bs) > 1 else {}), "variation_l": var, "conso_theorique_l": theo, "debut": min(b.debut_jour for b in bs).isoformat(), "fin": max(b.fin_jour for b in bs).isoformat(),
+    from fuel_tracking.services.lecture_tableau import base_variation
+
+    return {**({"parts": parts} if len(bs) > 1 else {}), **base_variation(bs), "variation_l": var, "conso_theorique_l": theo, "debut": min(b.debut_jour for b in bs).isoformat(), "fin": max(b.fin_jour for b in bs).isoformat(),
             "bilans": len(bs), "non_confirmee": any((b.motif or "") in (cs.NON_CONFIRMEE, cs.SANS_QUANTITE) for b in bs)}
 
 

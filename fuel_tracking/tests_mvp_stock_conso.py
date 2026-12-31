@@ -2751,11 +2751,11 @@ class TotalsRowTests(MvpBase):
         en.assert_called_once()
         self.assertFalse(en.call_args.kwargs.get("fetch", True))           # jamais d'appel Snowflake / ENOC pour les totaux
         self.assertEqual(t["stock_initial_sources"]["terrain_l"], {"total": 350.5, "sites": 2})
-        self.assertEqual(t["estimation_theorique"]["prp_kva"], {"total": 80.0, "sites": 2})
+        self.assertEqual(t["estimation_theorique"]["prp_kva"], {"total": 80.0, "sites": 2, "moyenne": 40.0})      # une puissance se lit en moyenne
         self.assertEqual(t["estimation_theorique"]["tm_terrain_h"], {"total": 7.5, "sites": 2})
         self.assertEqual(t["ravitaillement"]["eydon_l"], {"total": None, "sites": 0})
         self.assertEqual(t["estimation_theorique"]["type_ge"], {"total": 2, "sites": 2, "comptage": True})   # sites avec un type
-        self.assertEqual(t["estimation_theorique"]["p_ge_kw"], {"total": 5.0, "sites": 2})          # médianes Decimal comptées
+        self.assertEqual(t["estimation_theorique"]["p_ge_kw"], {"total": 5.0, "sites": 2, "moyenne": 2.5})          # médianes Decimal comptées
         self.assertEqual(t["estimation_theorique"]["tm_source"], {"total": 2, "sites": 2, "comptage": True})
         self.assertEqual(t["estimation_theorique"]["fabricant_ge"], {"total": 0, "sites": 0, "comptage": True})
         self.assertNotIn("stock_initial_sources", rows[0])                      # lignes affichées non modifiées
