@@ -248,6 +248,10 @@ class C8UneSeuleTheorique(Ecran, VraiMoteur):
         self.assertEqual(self.trois(r), (None, None, None))                                          # jamais 0 L
         self.assertIn("temps de marche non fiable", r["estimation_theorique"]["conso_theorique_motif"])
         self.assertEqual((r["analyse_variation"]["variation_mesuree_l"], r["analyse_variation"]["delta_mesure_l"]), (595, None))
+        # 31/12/2026 (KLD_2035, ZIG_1292) : la certification dit la même chose, jamais « À qualifier » contre 0 L
+        self.assertEqual((self.etat("DBL_0069")[0], self.motif("DBL_0069")), (cs.NON_CALCULABLE, f"conso théorique non calculable : {cs.TH_NON_FIABLE}"))
+        self.assertEqual((r["moteur"]["certification"], r["analyse_variation"]["grande_difference"]), (cs.NON_CALCULABLE, None))
+        self.assertTrue(self.de(self.audit(), "DBL_0069", DM.THEORIQUE))
 
     def test_c9_le_redresseur_n_est_jamais_le_temps_de_marche(self):
         for s, dg in (("BKL_1113", 5), ("SANS_DG", None)):

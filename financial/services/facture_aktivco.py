@@ -222,6 +222,34 @@ def fichier_non_lu(year: int, month: int, jour: date | None) -> dict | None:
             "sans_grid": ((b.summary or {}).get(MARQUE) or {}).get("sites") == 0}
 
 
+def raisons_sans_evaluation(codes) -> dict[str, str]:
+    """Pourquoi un site n'a pas d'évaluation financière : les conditions de `_run_financial_evaluation` qu'il ne remplit pas, avec les noms
+    de la Gestion des sites. 155 sites facturés étaient dans ce cas en octobre 2026 (constat du 31/12/2026)."""
+    from billing.models import ContractSiteLink
+    from core.models import Site
+
+    if not codes:
+        return {}
+    lies = {s.strip().upper() for s in ContractSiteLink.objects.values_list("site__site_id", flat=True)}
+    out = {}
+    for sid, payeur, grid in Site.objects.values_list("site_id", "invoice_payment", "grid_fee"):
+        code, payeur = sid.strip().upper(), (payeur or "").strip()
+        if code not in codes:
+            continue
+        m = ([] if code in lies else ["aucun contrat Senelec lié"]) + (
+            [] if payeur.lower() == "aktivco" else [f"« Paiement facture » = {payeur}, pas Aktivco" if payeur else "« Paiement facture » non renseigné"]) + (
+            [] if grid is True else ["« Redevance Grid » à Non" if grid is False else "« Redevance Grid » non renseignée"])
+        out[code] = " ; ".join(m) or "évaluation du mois à relancer"
+    return out
+
+
+def raison_sans_redevance(e: dict | None, sans_evaluation: str | None) -> str:
+    """Raison affichée pour un site facturé sans redevance dans EnerTrack. `e` : son évaluation du mois, s'il en a une."""
+    if e is None:
+        return sans_evaluation or "site absent de la Gestion des sites"
+    return "typologie absente" if not e["typology"] else "aucun load connu" if not e["load_w"] else "combinaison absente du catalogue"
+
+
 def ecarts_du_mois(year: int, month: int) -> dict:
     """Écart de redevance de chaque site du mois. Les totaux ne portent que sur les sites comparables (une redevance des deux côtés)."""
     from core.models import Site
@@ -232,6 +260,7 @@ def ecarts_du_mois(year: int, month: int) -> dict:
         "site__site_id", "site__name", "site__zone", "typology", "configuration", "load_w", "load_origine", "load_mois", "redevance")}
     factures = {c for c, x in f["sites"].items() if x["redevance"] or x["recalcule"]}
     noms = {s.strip().upper(): (s, n, z) for s, n, z in Site.objects.values_list("site_id", "name", "zone")} if factures - set(evs) else {}
+    raisons = raisons_sans_evaluation(factures - set(evs))
     lignes, causes = [], defaultdict(lambda: [0, Decimal("0")])
     for code in sorted(set(evs) | factures) if f["date_facture"] else []:
         e, x = evs.get(code), f["sites"].get(code)
@@ -240,7 +269,7 @@ def ecarts_du_mois(year: int, month: int) -> dict:
         causes[c["cause"]][1] += c["ecart"] or 0
         sid, nom, zone = (e["site__site_id"], e["site__name"], e["site__zone"]) if e else noms.get(code, (code, None, None))
         lignes.append({"site_id": sid, "site_name": nom, "zone": zone, "cause": c["cause"], "ecart": c["ecart"], "evalue": e is not None,
-                       "connu": e is not None or code in noms,
+                       "connu": e is not None or code in noms, "raison": raison_sans_redevance(e, raisons.get(code)) if c["cause"] == SANS_REDEVANCE else None,
                        "enertrack": {"redevance": e["redevance"], "typologie": e["typology"], "configuration": e["configuration"],
                                      "load_w": e["load_w"], "load_origine": e["load_origine"], "load_mois": e["load_mois"]} if e else None,
                        "aktivco": {k: x[k] for k in ("typologie", "configuration", "load_w", "prorata", "redevance", "mois_entier", "cible_kwh", "recalcule")}

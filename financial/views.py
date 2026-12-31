@@ -1713,14 +1713,14 @@ class EcartsRedevanceView(APIView):
         champs = ("redevance", "typologie", "configuration", "load_w")
         w.writerow(["Site ID", "Nom", "Zone", "Redevance EnerTrack (FCFA)", "Redevance facturée, mois entier (FCFA)", "Écart (FCFA)", "Cause",
                     "Typologie EnerTrack", "Configuration EnerTrack", "Load EnerTrack (W)", "Origine du load", "Typologie facturée",
-                    "Configuration facturée", "Puissance facturée (W)", "Prorata Grid", "Montant de la facture (FCFA)", "Cible facturée (kWh/mois)", "Origine du montant facturé"])
+                    "Configuration facturée", "Puissance facturée (W)", "Prorata Grid", "Montant de la facture (FCFA)", "Cible facturée (kWh/mois)", "Origine du montant facturé", "Raison de l'absence de redevance"])
         vide = lambda v: "" if v is None else v  # noqa: E731
         for l in r["lignes"]:
             e, a = l["enertrack"] or {}, l["aktivco"] or {}
             w.writerow([vide(v) for v in (
                 l["site_id"], l["site_name"], l["zone"], e.get("redevance"), a.get("mois_entier"), l["ecart"], self.LIBELLES[l["cause"]],
                 *(e.get(c) for c in champs[1:]), e.get("load_origine"), *(a.get(c) for c in champs[1:]), a.get("prorata"), a.get("redevance"),
-                a.get("cible_kwh"), "" if not a else "recalculé avec le catalogue" if a["recalcule"] else "facture")])
+                a.get("cible_kwh"), "" if not a else "recalculé avec le catalogue" if a["recalcule"] else "facture", l["raison"])])
         resp = HttpResponse(buf.getvalue(), content_type="text/csv; charset=utf-8-sig")
         resp["Content-Disposition"] = f'attachment; filename="ecarts_redevance_{r["periode"]}.csv"'
         return resp

@@ -220,6 +220,20 @@ class Ecarts(Base):
         self.assertEqual((r["date_facture"], r["loads"]), (date(2026, 10, 1), {"MOIS": 6}))
         self.assertEqual([l["site_id"] for l in r["lignes"][:2]], ["DKR_0001", "DKR_0003"])        # les plus gros écarts d'abord
 
+    def test_raison_des_sites_factures_sans_redevance(self):
+        """31/12/2026 : 155 sites facturés par Aktivco n'avaient pas d'évaluation, sans que l'écran dise pourquoi."""
+        from billing.models import ContractSiteLink
+
+        for code, k in (("DKR_0010", {"invoice_payment": "Sonatel"}), ("DKR_0011", {"grid_fee": False}), ("DKR_0012", {"invoice_payment": None, "grid_fee": None}),
+                        ("DKR_0013", {}), ("DKR_0014", {})):
+            self.creer(code, **k)
+        ContractSiteLink.objects.filter(site__site_id="DKR_0013").delete()
+        facture(date(2026, 10, 2), **{c: {"load_w": 2000} for c in ("DKR_0001", "DKR_0006", "DKR_0010", "DKR_0011", "DKR_0012", "DKR_0013", "DKR_0014", "DKR_0099")})
+        self.assertEqual({l["site_id"]: l["raison"] for l in FA.ecarts_du_mois(2026, 11)["lignes"] if l["raison"]}, {
+            "DKR_0006": "combinaison absente du catalogue", "DKR_0010": "« Paiement facture » = Sonatel, pas Aktivco", "DKR_0011": "« Redevance Grid » à Non",
+            "DKR_0012": "« Paiement facture » non renseigné ; « Redevance Grid » non renseignée", "DKR_0013": "aucun contrat Senelec lié",
+            "DKR_0014": "évaluation du mois à relancer", "DKR_0099": "site absent de la Gestion des sites"})
+
     def test_api_liste_et_export(self):
         url = "/api/financial/ecarts-redevance/"
         self.assertEqual(self.api.get(url, {"year": 2026, "month": 13}).status_code, 400)
@@ -227,7 +241,8 @@ class Ecarts(Base):
         self.assertEqual(self.api.get(url, {"year": 2026, "month": 11}).json()["sites_en_ecart"], 2)
         csv = self.api.get(url, {"year": 2026, "month": 11, "export": "csv"}).content.decode("utf-8-sig")
         self.assertIn("DKR_0001,DKR_0001,DKR,250000.000,200000.000,50000.000,Load différent,A_Ax_GG,OUTDOOR,2500,MOIS,A_Ax_GG,Outdoor,2000", csv)
-        self.assertTrue(csv.splitlines()[1].endswith(",facture"))
+        self.assertTrue(csv.splitlines()[1].endswith(",facture,"))
+        self.assertTrue(next(x for x in csv.splitlines() if x.startswith("DKR_0099,")).endswith(",facture,site absent de la Gestion des sites"))
         r = self.api.get(url, {"year": 2026, "month": 9}).json()                                     # aucune facture à cette date
         self.assertEqual((r["date_facture"], r["lignes"]), (None, []))
         l = {x["site_id"]: x for x in self.api.get("/api/financial/evaluations/", {"year": 2026, "month": 11}).json()["results"]}
@@ -296,7 +311,7 @@ class Synchronisation(TestCase):
         self.assertNotIn("archive absente", t)
         self.assertIn("2026-09 : aucune facture Aktivco", t)
         self.assertIn("Facturé, sans redevance dans EnerTrack", t)
-        self.assertRegex(t, r"sans redevance, (site inconnu dans EnerTrack|aucune évaluation ce mois-ci) : 1 sites, 200 000 F facturés \(DKR_0001\)")
+        self.assertRegex(t, r"sans redevance, (site absent de la Gestion des sites|évaluation du mois à relancer) : 1 sites, 200 000 F facturés \(DKR_0001\)")
 
     def test_fichier_disparu_renvoye(self):
         """Constat en production le 30/12/2026 : les copies d'archive des targets n'étaient plus sur le serveur."""

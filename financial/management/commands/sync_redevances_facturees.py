@@ -32,10 +32,7 @@ class Command(BaseCommand):
         for l in lignes:
             if l["cause"] != "SANS_REDEVANCE":
                 continue
-            e = l["enertrack"]
-            raison = ("site inconnu dans EnerTrack" if not l["connu"] else "aucune évaluation ce mois-ci" if not e else "typologie absente" if not e["typologie"]
-                      else "load absent" if not e["load_w"] else "combinaison absente du catalogue")
-            par.setdefault(raison, []).append(l)
+            par.setdefault(l["raison"], []).append(l)
         for raison, ls in sorted(par.items(), key=lambda x: -len(x[1])):
             self.stdout.write(f"      sans redevance, {raison} : {len(ls)} sites, {_nb(sum(l['aktivco']['mois_entier'] or 0 for l in ls))} F facturés "
                               f"({', '.join(l['site_id'] for l in ls[:8])}{'…' if len(ls) > 8 else ''})")

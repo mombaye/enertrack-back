@@ -559,9 +559,10 @@ def bilan_mesure(debut: Borne, fin: Borne | None, ctx: Contexte, au: date | None
     brute = debut.stock_l + e - fin.stock_l
     retenue = brute - p
     th = ctx.th_bilan(debut.jour, fin.jour, au)
-    # C9.2 : GE dit à l'arrêt (DBL_0069 : 0,1 h), mais la cuve s'est vidée
-    if th.hcph and retenue > SEUIL_FIXE_L and (th.litres <= 0 or (th.heures is not None and th.heures < MARCHE_MIN_H)):
-        th = ThBilan(None, th.manque, cause=TH_NON_FIABLE)
+    # C9.2 : GE dit à l'arrêt (DBL_0069 : 0,1 h), mais la cuve s'est vidée. Vrai aussi quand chaque jour est lu à 0 h (KLD_2035, ZIG_1292,
+    # 31/12/2026) : ces deux sites étaient « À qualifier » contre une théorique de 0 L que l'écran refusait déjà.
+    if th.litres is not None and retenue > SEUIL_FIXE_L and (th.litres <= 0 or (th.hcph and th.heures is not None and th.heures < MARCHE_MIN_H)):
+        th = ThBilan(None, th.manque or tuple(jours(debut.jour, fin.jour)), cause=TH_NON_FIABLE)
     if th.manque and fige:
         th = ThBilan(None, th.manque, cause=TH_ENVOYE) if theo_fige is None else th._replace(litres=theo_fige, cause="")
     nc = motif_flux(m for m in ctx.mouvements if debut.jour < m.jour <= fin.jour)
